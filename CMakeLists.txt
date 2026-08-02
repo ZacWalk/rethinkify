@@ -28,7 +28,7 @@ endif()
 include(FetchContent)
 FetchContent_Declare(libdesktop
     GIT_REPOSITORY https://github.com/ZacWalk/libdesktop.git
-    GIT_TAG        ca8fb6b441249096c2976814db1d064df4f13981
+    GIT_TAG        98d1cfdd1b93ccede39a8423db6f2e1a84f3e694
 )
 FetchContent_MakeAvailable(libdesktop)
 
