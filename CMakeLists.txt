@@ -28,11 +28,11 @@ endif()
 include(FetchContent)
 FetchContent_Declare(libdesktop
     GIT_REPOSITORY https://github.com/ZacWalk/libdesktop.git
-    GIT_TAG        98d1cfdd1b93ccede39a8423db6f2e1a84f3e694
+    GIT_TAG        8d3375e98c329ac28921797190efe800f25e7341
 )
 FetchContent_MakeAvailable(libdesktop)
 
-platform_add_app(dde UI
+libdesktop_add_app(dde
     SOURCES
         src/app.cpp
         src/app_commands.cpp
@@ -55,6 +55,7 @@ platform_add_app(dde UI
 )
 
 target_include_directories(dde PRIVATE src)
+target_link_libraries(dde PRIVATE libdesktop::ui)
 target_compile_options(dde PRIVATE /W3 /MP)
 
 target_link_options(dde PRIVATE
