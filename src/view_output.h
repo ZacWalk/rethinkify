@@ -58,14 +58,14 @@ public:
 		if (focused) _events.set_focus(view_focus::output);
 		read_only_doc_view::on_focus(focused, select_all);
 	}
-	void on_double_click(core::pointi loc, const platform::key_state keys) override
+	void on_double_click(const platform::pointer_event& e) override
 	{
 		if (buffer() && on_open_line)
 		{
-			const auto row = text_at(loc).y;
+			const auto row = text_at(e.loc).y;
 			if (on_open_line(row)) return;
 		}
-		read_only_doc_view::on_double_click(loc, keys);
+		read_only_doc_view::on_double_click(e);
 	}
 	bool on_key(const char32_t key, const platform::key_state keys) override
 	{
@@ -87,20 +87,20 @@ public:
 		}
 		if (key == platform::keys::RETURN && buffer() && on_open_line)
 		{
-			on_open_line(buffer()->selection()._start.y);
+			on_open_line(buffer()->selection().start.y);
 			return true;
 		}
 		if (key == platform::keys::F5 && keys.control) return false;
 		return read_only_doc_view::on_key(key, keys);
 	}
-	bool on_wheel(const core::pointi loc, const int delta, const platform::key_state keys) override
+	bool on_wheel(const platform::wheel_event& e) override
 	{
-		if (keys.control)
+		if (e.keys.control)
 		{
-			_events.on_zoom(delta > 0 ? 2 : -2, zoom_target::output);
+			_events.on_zoom(e.delta > 0 ? 2 : -2, zoom_target::output);
 			return true;
 		}
-		return read_only_doc_view::on_wheel(loc, delta, keys);
+		return read_only_doc_view::on_wheel(e);
 	}
 };
 using output_view_ptr = std::shared_ptr<output_view>;

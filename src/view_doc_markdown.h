@@ -10,5 +10,7 @@ using markdown_doc_view = ui::markdown_view;
 // in this application is built from one object.
 inline std::shared_ptr<markdown_doc_view> make_markdown_doc_view(app_events& events)
 {
-	return std::make_shared<markdown_doc_view>(events, events.styles(), &events);
+	auto view = std::make_shared<markdown_doc_view>(events, events.styles(), &events);
+	view->show_minimap(true);
+	return view;
 }

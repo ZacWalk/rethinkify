@@ -16,10 +16,10 @@ namespace dd
 		std::string id;
 		std::string kind; // gui, cli or library
 		std::string test_label;
-		bool on_windows = true; // false when its platforms name only other hosts
+		bool on_host = true; // false when dd does not build it for this host
 
-		// A static library has no entry point, so dd refuses to run or launch one
-		[[nodiscard]] bool runnable() const { return kind != "library" && on_windows; }
+		// A static library has no entry point, so dd refuses to run one.
+		[[nodiscard]] bool runnable() const { return kind != "library" && on_host; }
 	};
 
 	struct parameter
@@ -39,12 +39,12 @@ namespace dd
 		std::string description;
 		bool writes = true; // only an explicit effects = 'read' runs without asking
 		bool supports_dry_run = false;
-		bool on_windows = true;
+		bool on_host = true; // false when its platforms name only other hosts
 		std::vector<parameter> parameters;
 
 		// The parameters the menu cannot supply, as dd spells them: '--file'
 		[[nodiscard]] std::vector<std::string> needs() const;
-		[[nodiscard]] bool runnable() const { return on_windows && needs().empty(); }
+		[[nodiscard]] bool runnable() const { return on_host && needs().empty(); }
 	};
 
 	struct project
@@ -66,9 +66,12 @@ namespace dd
 		[[nodiscard]] std::string run_target() const;
 	};
 
-	// Reads the JSON the probe prints. ConvertTo-Json collapses a one-element array into
-	// the element, so every list here also accepts a single value.
-	[[nodiscard]] project parse_manifest(std::string_view json);
+	// dd's name for the platform it builds for here: x64-windows or x64-linux
+	[[nodiscard]] std::string_view host_platform();
+
+	// Reads the JSON the probe prints, for a host dd names as it names platforms. ConvertTo-Json
+	// collapses a one-element array into the element, so every list here also accepts a single value.
+	[[nodiscard]] project parse_manifest(std::string_view json, std::string_view host = host_platform());
 
 	// pwsh reads ./dd.psd1 from the root, so no path is ever spliced into PowerShell source
 	[[nodiscard]] tools::command manifest_probe(const core::file_path& pwsh, const core::file_path& root);

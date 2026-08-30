@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: "dde"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Zac"
+    family-names: "Walker"
+    alias: "ZacWalk"
+    website: "https://github.com/ZacWalk"
+repository-code: "https://github.com/ZacWalk/dde"
+abstract: >-
+  dde is the editor for dd projects. Open a folder that dd builds, edit it, and
+  build, test and run it from the keyboard, with the output streaming
+  into a pane beside the code and every error one key away. It is written in
+  C++20 on libdesktop, runs on Windows and Linux, and needs nothing third-party.
+keywords:
+  - "code editor"
+  - "text editor"
+  - "build tools"
+  - "C++20"
+  - "libdesktop"
+license: MIT

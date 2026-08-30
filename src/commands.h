@@ -1,7 +1,8 @@
-// commands.h — Unified command system: command definitions and menu accelerators
+// commands.h — The command table: each entry, the ui::command it makes and its name, and the set its keys run through
 #pragma once
 
 #include "app.h"
+#include "libdesktop/ui/menu_bar.h"
 
 namespace dde
 {
@@ -21,28 +22,6 @@ namespace dde
 		return platform::format_keyboard_accelerator({a});
 	}
 }
-
-struct command_def
-{
-	std::string description;
-	std::string menu_text;
-	int menu_id = 0;
-	platform::keyboard_accelerator_t accel{};
-	std::function<bool()> is_enabled;
-	std::function<bool()> is_checked;
-	std::function<void()> execute;
-	// second binding for the same command; the menu still shows accel
-	platform::keyboard_accelerator_t accel_alt{};
-	command_def() = default;
-	command_def(std::string description, std::string menu_text, int menu_id, platform::keyboard_accelerator_t accel,
-	            std::function<bool()> enabled, std::function<bool()> checked, std::function<void()> execute,
-	            platform::keyboard_accelerator_t accel_alt = {}) :
-		description(std::move(description)), menu_text(std::move(menu_text)), menu_id(menu_id), accel(accel),
-		is_enabled(std::move(enabled)), is_checked(std::move(checked)), execute(std::move(execute)),
-		accel_alt(accel_alt)
-	{
-	}
-};
 
 enum class command_id : int
 {
@@ -81,7 +60,6 @@ enum class command_id : int
 	dd_build,
 	dd_test,
 	dd_run,
-	dd_launch,
 	dd_config_debug,
 	dd_config_release,
 	dd_config_both,
@@ -99,15 +77,81 @@ enum class command_id : int
 	nav_switch_header_source,
 	nav_back,
 	nav_forward,
+	// The address box
+	nav_quick_open,
+	nav_command_palette,
+	nav_go_to_line,
+	nav_go_to_symbol,
+	nav_go_to_workspace_symbol,
+	file_open_recent,
+	dd_choose_repository,
+	// The Chrome-style main menu and what is new in it
+	file_open_folder,
+	view_zoom_in,
+	view_zoom_out,
+	view_zoom_reset,
+	view_full_screen,
+	app_menu,
+	// git, read alone: a file's changes against HEAD side by side
+	git_show_changes,
+	git_next_change,
+	git_previous_change,
+	git_refresh,
+	// A file, in the editor or the folder browser
+	file_rename,
+	file_new_folder,
+	file_reveal,
+	file_copy_path,
+	file_copy_relative_path,
+	// Text in the document
+	edit_find,
+	// A document whose file changed on disk underneath it
+	file_compare_disk,
+	file_reload,
+};
+
+// What a command is called where its text is not - its ui::command's id, by which an agent runs it, a test finds it and
+// a menu's copy of it leads back to the table: its command_id spelled out, "file_open_folder"
+[[nodiscard]] std::string_view command_name(command_id id);
+
+// What showing a file in the system's file browser is called there
+#ifdef _WIN32
+inline constexpr std::string_view reveal_menu_text = "Reveal in File &Explorer";
+#else
+inline constexpr std::string_view reveal_menu_text = "Open Containing &Folder";
+#endif
+
+// An entry of the command table: the ui::command it makes - its name, menu text, keys and what it runs - and what dde
+// keeps beside it
+struct command_def
+{
+	command_id id = command_id::none;
+	std::string description;
+	// What the command's update reads: whether it can run now, and whether it is checked
+	std::function<bool()> is_enabled;
+	std::function<bool()> is_checked;
+	ui::command_ptr command;
+
+	// accel_alt binds the command a second time; chord is the key a chord starts with, as VS Code's do: Ctrl+K, then
+	// accel
+	command_def(std::string description, std::string menu_text, command_id id, platform::keyboard_accelerator_t accel,
+	            std::function<bool()> enabled, std::function<bool()> checked, std::function<void()> execute,
+	            platform::keyboard_accelerator_t accel_alt = {}, platform::keyboard_accelerator_t chord = {});
 };
 
 class app_commands
 {
 	std::vector<command_def> _defs;
+	// The table's commands, which their keys run - an accelerator, or a chord's two keys - while they are enabled
+	ui::command_set _set;
+
 public:
-	void set_commands(std::vector<command_def> cmds) { _defs = std::move(cmds); }
+	void set_commands(std::vector<command_def> defs);
 	[[nodiscard]] const std::vector<command_def>& defs() const { return _defs; }
-	[[nodiscard]] const command_def* find_by_menu_id(int id) const;
+	[[nodiscard]] const command_def* find(command_id id) const;
+	// The entry a command's id names, as a menu's copy of the command carries it
+	[[nodiscard]] const command_def* find(std::string_view name) const;
+	[[nodiscard]] ui::command_set& set() { return _set; }
 };
 
 index_item_ptr find_item_recursively(const index_item_ptr& item, const core::file_path& path);

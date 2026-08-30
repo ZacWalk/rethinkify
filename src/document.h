@@ -13,13 +13,11 @@
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/controls.h"
 #include "libdesktop/ui/elements.h"
-#include "libdesktop/ui/menu_bar.h"
 #include "libdesktop/ui/views.h"
 #include "libdesktop/platform/dialogs.h"
 #include "libdesktop/platform/file.h"
 #include "libdesktop/platform/input.h"
 #include "libdesktop/platform/process.h"
-#include "libdesktop/platform/services.h"
 #include "libdesktop/platform/shell.h"
 #include "libdesktop/platform/tasks.h"
 #include "libdesktop/platform/text.h"
@@ -96,12 +94,14 @@ enum class file_encoding
 constexpr uint32_t max_document_load_size = 2 * 1024 * 1024;
 
 file_encoding detect_encoding(const uint8_t* header, size_t filesize, int& headerLen);
+// What a document with no line ending of its own is written with: the system's, CRLF on Windows and LF elsewhere
+line_endings default_line_endings();
 line_endings detect_line_endings(const uint8_t* buffer, int len);
 
 struct file_lines_info
 {
 	file_encoding enc = file_encoding::utf8;
-	line_endings endings = line_endings::crlf_style_dos;
+	line_endings endings = default_line_endings();
 };
 
 file_lines_info iterate_file_lines(const platform::file_ptr& handle,
@@ -111,7 +111,7 @@ struct loaded_file_data
 {
 	std::vector<ui::text_line> lines;
 	ui::text_bytes_ptr buffer;
-	line_endings endings = line_endings::crlf_style_dos;
+	line_endings endings = default_line_endings();
 	file_encoding encoding = file_encoding::utf8;
 	uint64_t disk_modified_time = 0;
 	bool truncated = false;
@@ -141,7 +141,7 @@ class document : public ui::text_buffer
 
 public:
 	document(document_events& events, std::string_view text = {}, bool is_modified = false,
-	         line_endings nCrlfStyle = line_endings::crlf_style_dos);
+	         line_endings nCrlfStyle = default_line_endings());
 	document(document_events& events, const core::file_path& path, uint64_t disk_modified_time, file_encoding encoding);
 	~document() override = default;
 
@@ -155,9 +155,10 @@ public:
 	[[nodiscard]] core::file_path path() const { return _path; }
 	void path(const core::file_path& path_in);
 
-	// Application commands that transform the whole document.
+	// Application commands that transform the whole document. JSON may carry comments and trailing commas, as
+	// VS Code's settings files do; reformat_json leaves a document that is not JSON alone and returns false.
 	[[nodiscard]] bool is_json() const;
-	void reformat_json();
+	bool reformat_json();
 	void sort_remove_duplicates();
 
 	// The Output pane is a bounded log: its middle goes without an undo record, since

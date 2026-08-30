@@ -11,12 +11,29 @@
 #include "document.h"
 #include "commands.h"
 #include "view_doc.h"
+#include "view_output.h"
 #include "app_state.h"
 
 std::vector<ui::command_ptr> app_state::popup_menu_items(ui::doc_view& view, const core::pointi& client_pt)
 {
 	std::vector<ui::command_ptr> items;
 	const auto& doc = view.buffer();
+	// The Output pane: its text to copy, the diagnostics in it, and the pane itself
+	if (_output_view && &view == static_cast<ui::doc_view*>(_output_view.get()))
+	{
+		items.push_back(command_menu_item(command_id::edit_copy));
+		items.push_back(command_menu_item(command_id::edit_select_all));
+		items.push_back(make_ui_separator());
+		items.push_back(command_menu_item(command_id::dd_next_diagnostic));
+		items.push_back(command_menu_item(command_id::dd_prev_diagnostic));
+		items.push_back(make_ui_separator());
+		items.push_back(command_menu_item(command_id::dd_stop));
+		auto clear = make_ui_command("C&lear Output", [this] { clear_output(); }, !tools_busy());
+		clear->icon = icon_index::erase;
+		items.push_back(std::move(clear));
+		items.push_back(command_menu_item(command_id::view_toggle_output, nullptr, nullptr, nullptr, "&Hide Output"));
+		return items;
+	}
 	// A read-only pane can copy and select, and that is all it can do.
 	if (!view.is_editable() || !doc)
 	{
@@ -27,19 +44,18 @@ std::vector<ui::command_ptr> app_state::popup_menu_items(ui::doc_view& view, con
 		return items;
 	}
 	const auto active = active_item();
-	auto definition = command_menu_item(command_id::nav_go_to_definition);
-	if (active && active->doc == doc && definition->enable)
+	const auto this_document = active && active->doc == doc;
+	// Cut, Copy and Paste first, one row of buttons as in the main menu
+	auto clipboard = make_ui_command({});
+	clipboard->buttons = {command_menu_item(command_id::edit_cut), command_menu_item(command_id::edit_copy),
+	                      command_menu_item(command_id::edit_paste)};
+	items.push_back(std::move(clipboard));
+	items.push_back(make_ui_separator());
+	// The document's file changed on disk underneath its edits: comparing the two, or taking the disk's
+	if (this_document && active->disk_conflict != 0 && !active->missing_on_disk)
 	{
-		// Copy keeps the selection; navigation uses the name actually clicked within it.
-		const auto target = view.text_at(client_pt);
-		definition->invoke = [doc, target, action = std::move(definition->invoke)]
-		{
-			doc->select(target);
-			if (action) action();
-		};
-		items.push_back(std::move(definition));
-		items.push_back(command_menu_item(command_id::nav_switch_header_source));
-		// separator
+		items.push_back(command_menu_item(command_id::file_compare_disk));
+		items.push_back(command_menu_item(command_id::file_reload));
 		items.push_back(make_ui_separator());
 	}
 	// Spelling suggestions for the word under the cursor
@@ -57,7 +73,7 @@ std::vector<ui::command_ptr> app_state::popup_menu_items(ui::doc_view& view, con
 			{
 				const text_selection word_sel(word_start, word_end);
 				for (const auto& suggestion : spell_suggest(word))
-					items.push_back(make_ui_command(suggestion, [doc, word_sel, suggestion]
+					items.push_back(make_ui_command(ui::escape_mnemonic(suggestion), [doc, word_sel, suggestion]
 					{
 						doc->select(word_sel);
 						undo_group ug(doc);
@@ -78,14 +94,36 @@ std::vector<ui::command_ptr> app_state::popup_menu_items(ui::doc_view& view, con
 	// Edit commands
 	items.push_back(command_menu_item(command_id::edit_undo));
 	items.push_back(command_menu_item(command_id::edit_redo));
-	// separator
 	items.push_back(make_ui_separator());
-	items.push_back(command_menu_item(command_id::edit_cut));
-	items.push_back(command_menu_item(command_id::edit_copy));
-	items.push_back(command_menu_item(command_id::edit_paste));
 	items.push_back(command_menu_item(command_id::edit_delete));
-	// separator
-	items.push_back(make_ui_separator());
 	items.push_back(command_menu_item(command_id::edit_select_all));
+	items.push_back(command_menu_item(command_id::edit_find));
+
+	auto definition = command_menu_item(command_id::nav_go_to_definition);
+	if (this_document && definition->enable)
+	{
+		// Copy keeps the selection; navigation uses the name actually clicked within it.
+		const auto target = view.text_at(client_pt);
+		definition->invoke = [doc, target, action = std::move(definition->invoke)]
+		{
+			doc->select(target);
+			if (action) action();
+		};
+		items.push_back(make_ui_separator());
+		items.push_back(std::move(definition));
+		items.push_back(command_menu_item(command_id::nav_switch_header_source));
+	}
+
+	// The document as a file: what git says changed in it, and where it is
+	if (this_document && !active->path.is_empty() && active->path.is_save_valid())
+	{
+		items.push_back(make_ui_separator());
+		if (shows_changes_of(active))
+			items.push_back(command_menu_item(command_id::git_show_changes, [this, active] { show_changes(active); }));
+		items.push_back(command_menu_item(command_id::file_copy_path, [this, active] { copy_item_path(active, false); }));
+		items.push_back(
+			command_menu_item(command_id::file_copy_relative_path, [this, active] { copy_item_path(active, true); }));
+		items.push_back(command_menu_item(command_id::file_reveal, [active] { reveal_item(active); }));
+	}
 	return items;
 }

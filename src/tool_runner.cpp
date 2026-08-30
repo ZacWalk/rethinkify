@@ -5,15 +5,6 @@
 
 namespace tools
 {
-	namespace
-	{
-		int64_t now_ms()
-		{
-			const auto since = std::chrono::steady_clock::now().time_since_epoch();
-			return std::chrono::duration_cast<std::chrono::milliseconds>(since).count();
-		}
-	}
-
 	runner::~runner()
 	{
 		if (_process) _process->terminate();
@@ -75,7 +66,7 @@ namespace tools
 		_current_id = next.id;
 		_launched = false;
 		_cancelling = false;
-		_started_ms = now_ms();
+		_started_ms = core::now_ms();
 		_head.clear();
 		_tail.clear();
 		_tail_next = 0;
@@ -149,7 +140,7 @@ namespace tools
 		r.started = _launched;
 		r.cancelled = _cancelling;
 		r.exit_code = exit_code;
-		r.elapsed_ms = now_ms() - _started_ms;
+		r.elapsed_ms = core::now_ms() - _started_ms;
 		r.dropped_lines = _dropped;
 		r.output = _head;
 
