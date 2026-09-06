@@ -1,13 +1,14 @@
-// app_changes.cpp — A file's changes against HEAD, side by side in the document pane's place: what git has of the file,
-// read with one read-only command, beside the document as it is, unsaved edits and all. Compare with Disk shows the
-// document the same way beside its file as it is on disk
+// app_changes.cpp — A file's changes since the checkpoint, side by side in the document pane's place: the baseline - the
+// text kept when the checkpoint was set, what git had at the checkpoint's commit, or HEAD before any checkpoint - beside
+// the document as it is, unsaved edits and all, with the review's findings on it. Compare with Disk shows the document
+// the same way beside its file as it is on disk
 
 #include "pch.h"
 
 #include "app_state.h"
 #include "view_list_files.h"
 #include "view_list_search.h"
-#include "view_output.h"
+#include "view_list_changes.h"
 
 namespace
 {
@@ -20,21 +21,32 @@ namespace
 	}
 }
 
-ui::element_ptr app_state::document_pane() const
+ui::element* app_state::document_pane() const
 {
-	if (_changes_shown && _diff_view) return std::static_pointer_cast<ui::element>(_diff_view);
-	return std::static_pointer_cast<ui::element>(_doc_view);
+	if (_explore_shown && _explore_view) return _explore_view.get();
+	if (_changes_shown && _diff_view) return _diff_view.get();
+	return _doc_view.get();
+}
+
+list_view* app_state::left_pane() const
+{
+	if (is_search(get_mode())) return _search_view.get();
+	if (_changes_panel && _changes_view) return _changes_view.get();
+	return _files_view.get();
 }
 
 void app_state::place_panes()
 {
-	if (_output_element)
-		_output_element->children(document_pane(), std::static_pointer_cast<ui::element>(_output_view));
+	auto* const list = left_pane();
+	if (_sidebar_root) _sidebar_root->set_body(list);
 	if (_panel_element)
-		_panel_element->children(is_search(get_mode()) ? std::static_pointer_cast<ui::element>(_search_view)
-		                                               : std::static_pointer_cast<ui::element>(_files_view),
-		                         _output_visible ? std::static_pointer_cast<ui::element>(_output_element)
-		                                         : document_pane());
+	{
+		ui::element* sidebar = _sidebar_root ? static_cast<ui::element*>(_sidebar_root.get()) : list;
+		_panel_element->children(sidebar, document_pane());
+		// The divider beside the sidebar is the scrollbar of the panel under its tabs
+		_panel_element->scrolled_view(list);
+	}
+	sync_sidebar_nav();
 }
 
 bool app_state::shows_changes_of(const index_item_ptr& item) const
@@ -62,16 +74,21 @@ void app_state::toggle_changes()
 	// The document's comparison with the disk gives way to its changes against HEAD
 	if (_changes_shown && !_changes_against_disk && (!file_list_has_focus() || target_item() == _changes_item))
 	{
+		record_location();
 		close_changes();
 		return;
 	}
-	if (const auto item = target_item()) show_changes(item);
+	if (const auto item = target_item())
+	{
+		record_location();
+		show_changes(item);
+	}
 }
 
 void app_state::make_diff_view()
 {
 	if (_diff_view) return;
-	_diff_view = std::make_shared<diff_view>(*this);
+	_diff_view = std::make_unique<diff_view>(*this);
 	_diff_view->on_close = [this]
 	{
 		close_changes();
@@ -79,24 +96,29 @@ void app_state::make_diff_view()
 	_diff_view->on_open_line = [this](const int line)
 	{
 		const auto shown = _changes_item;
+		record_location();
 		close_changes();
 		if (shown && line >= 0) open_path_and_select(shown, line, 0, 0);
+	};
+	_diff_view->on_mark_reviewed = [this]
+	{
+		if (_changes_item && !_changes_against_disk) mark_reviewed_and_next();
+	};
+	_diff_view->on_add_note = [this]
+	{
+		add_note();
 	};
 }
 
 void app_state::show_changes(const index_item_ptr& item)
 {
+	if (_explore_shown) show_explore(false);
 	if (!shows_changes_of(item))
 	{
 		set_message("Only a file in a git repository has changes to show.");
 		return;
 	}
-	if (!_git_searched)
-	{
-		_git_searched = true;
-		_git_path = platform::find_executable("git");
-	}
-	if (_git_path.is_empty())
+	if (find_git().is_empty())
 	{
 		set_message("git was not found on PATH.");
 		return;
@@ -173,23 +195,20 @@ void app_state::read_disk_changes(const index_item_ptr& item, const uint64_t gen
 	_changes_pending = true;
 
 	// The file as it is on disk now, read and lined up beside the document off the UI thread; a file gone has no lines
-	_executor.background([weak = weak_from_this(), model, path = item->path, generation]
+	auto read = [model, path = item->path]
 	{
 		const auto data = load_lines(path);
 		if (data.disk_modified_time == 0) model->head_missing = true;
 		for (const auto& line : data.lines) model->left.emplace_back(line.view());
 		if (!model->left.empty() && model->left.back().empty()) model->left.pop_back();
 		model->build();
-
-		if (const auto s = weak.lock())
-			s->_executor.foreground([weak, model, generation]
-			{
-				const auto app = weak.lock();
-				if (!app || generation != app->_changes_generation || !app->_changes_shown || !app->_diff_view) return;
-				app->_changes_pending = false;
-				app->_diff_view->set_model(model);
-				app->describe_changes(*model);
-			});
+	};
+	in_background(std::move(read), [this, model, generation]
+	{
+		if (generation != _changes_generation || !_changes_shown || !_diff_view) return;
+		_changes_pending = false;
+		_diff_view->set_model(model);
+		describe_changes(*model);
 	});
 }
 
@@ -216,6 +235,43 @@ void app_state::read_changes(const index_item_ptr& item, const uint64_t generati
 	model->unsaved = item->doc->is_modified();
 	model->highlight = highlight_for(item->doc);
 	_changes_pending = true;
+	show_findings_of(item->path);
+
+	// The text kept when the checkpoint was set is the baseline of a file that differed from HEAD then
+	std::string rev = "HEAD";
+	if (_checkpoint)
+	{
+		model->baseline = "checkpoint";
+		auto key = item->path.str();
+		std::ranges::replace(key, '\\', '/');
+		if (const auto kept = _checkpoint->texts.find(key); kept != _checkpoint->texts.end())
+		{
+			in_background(
+				[model, text = kept->second]
+			{
+				size_t pos = 0;
+				while (pos < text->size())
+				{
+					auto end = text->find('\n', pos);
+					if (end == std::string::npos) end = text->size();
+					auto line = std::string_view(*text).substr(pos, end - pos);
+					if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+					model->left.emplace_back(line);
+					pos = end + 1;
+				}
+				model->build();
+			}, [this, model, generation]
+			{
+				if (generation != _changes_generation || !_changes_shown || !_diff_view) return;
+				_changes_pending = false;
+				_diff_view->set_model(model);
+				describe_changes(*model);
+			});
+			return;
+		}
+		if (const auto head = _checkpoint->heads.find(repo.path.str()); head != _checkpoint->heads.end())
+			rev = head->second;
+	}
 
 	// HEAD's text, a line at a time as git writes it; a file not in HEAD has none
 	platform::child_process_callbacks callbacks;
@@ -224,34 +280,33 @@ void app_state::read_changes(const index_item_ptr& item, const uint64_t generati
 		model->left.emplace_back(line);
 	};
 	callbacks.on_stderr_line = [](std::string_view) {};
-	callbacks.on_exit = [weak = weak_from_this(), model, generation](const int code)
+	// The process may tell of its end once Rethinkify has gone, so it reaches Rethinkify through its scope
+	callbacks.on_exit = _scope.guard([this, model, generation](const int code)
 	{
-		const auto self = weak.lock();
-		if (!self || generation != self->_changes_generation) return;
+		if (generation != _changes_generation) return;
 		// Not destroyed inside its own callback
-		self->_changes_retired = std::move(self->_changes_process);
+		_changes_retired = std::move(_changes_process);
 		if (code != 0)
 		{
 			model->left.clear();
 			model->head_missing = true;
 		}
-		self->_executor.background([weak, model, generation]
+		in_background([model] { model->build(); }, [this, model, generation]
 		{
-			model->build();
-			if (const auto s = weak.lock())
-				s->_executor.foreground([weak, model, generation]
-				{
-					const auto app = weak.lock();
-					if (!app || generation != app->_changes_generation || !app->_changes_shown || !app->_diff_view)
-						return;
-					app->_changes_pending = false;
-					app->_diff_view->set_model(model);
-					app->describe_changes(*model);
-				});
+			if (generation != _changes_generation || !_changes_shown || !_diff_view) return;
+			_changes_pending = false;
+			_diff_view->set_model(model);
+			describe_changes(*model);
+			std::vector<int> changed_lines;
+			for (const auto& r : model->rows)
+				if ((r.kind == diff::row_kind::added || r.kind == diff::row_kind::changed) && r.right >= 0)
+					changed_lines.push_back(r.right);
+			update_changed_symbols_for(model->path, changed_lines);
 		});
-	};
+	});
 
-	_changes_process = spawn_git(_git_path, git::show_arguments(repo.path, relative), repo.path, std::move(callbacks));
+	_changes_process = spawn_git(_git_path, git::show_arguments(repo.path, relative, rev), repo.path,
+	                             std::move(callbacks), {});
 	if (!_changes_process)
 	{
 		_changes_pending = false;
@@ -262,7 +317,9 @@ void app_state::read_changes(const index_item_ptr& item, const uint64_t generati
 void app_state::describe_changes(const diff_model& model)
 {
 	const auto name = std::string(model.path.name().sv());
-	const auto against = _changes_against_disk ? std::string_view("the file on disk") : std::string_view("HEAD");
+	const auto against = _changes_against_disk ? std::string("the file on disk")
+	                     : _checkpoint         ? std::string("the checkpoint")
+	                                           : std::string("HEAD");
 	if (_changes_against_disk && model.head_missing)
 	{
 		set_message(std::format("{} is no longer on disk: Save writes it back. Escape goes back to the editor.", name));
@@ -271,14 +328,18 @@ void app_state::describe_changes(const diff_model& model)
 	if (model.added + model.removed == 0)
 	{
 		set_message(_changes_against_disk ? std::format("{}: the same as the file on disk.", name)
-		                                  : std::format("{}: no changes against HEAD.", name));
+		                                  : std::format("{}: no changes against {}.", name, against));
 		return;
 	}
 	const auto* next = get_commands().find(command_id::git_next_change);
 	const auto keys = next ? ui::accelerator_text(*next->command) : std::string{};
-	set_message(std::format("{}: +{} \xE2\x88\x92{} against {}{}. Escape goes back to the editor.", name, model.added,
-	                        model.removed, against,
-	                        keys.empty() ? std::string{} : std::format("; {} for the next change", keys)));
+	// A file in the review says how its one-key decisions go
+	const auto in_review = !_changes_against_disk && review_entry(model.path) != nullptr;
+	set_message(std::format("{}: +{} \xE2\x88\x92{} against {}{}. {}", name, model.added, model.removed, against,
+	                        keys.empty() ? std::string{} : std::format("; {} for the next change", keys),
+	                        in_review ? "Space marks it reviewed and opens the next, F writes a note, Escape goes back "
+	                                    "to the editor."
+	                                  : "Escape goes back to the editor."));
 }
 
 void app_state::close_changes()

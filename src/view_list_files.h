@@ -3,7 +3,9 @@
 
 #include "commands.h"
 #include "icons.h"
+#include "sidebar_charts.h"
 #include "view_list.h"
+#include "libdesktop/ui/edit_model.h"
 #include "libdesktop/ui/list_selection.h"
 
 // Every row here stands for an index_item; the shared list carries it as opaque
@@ -28,6 +30,9 @@ class file_list_view final : public list_view
 	bool _open_on_release = false;
 	index_item_ptr _drop_folder;
 	ui::edge_scroll _edge;
+	sidebar_overview _overview;
+	code::sidebar_filter _filter;
+	int _matched_filter_files = 0;
 
 	static bool is_row_selected(const std::vector<list_view_item_ptr>& items, const list_view_item_ptr& row,
 	                            const list_view* view)
@@ -75,7 +80,10 @@ protected:
 		(void)ui::list_view::context_commands(point);
 		take_focus(false);
 		const auto hit = selection_from_point({point.x, point.y + scroll_offset().y});
-		const auto single = [this, hit] { return hit && src_of(hit) && is_single_row_selected(); };
+		const auto single = [this, hit]
+		{
+			return hit && src_of(hit) && is_single_row_selected();
+		};
 		std::vector<ui::command_ptr> items;
 		auto new_file = make_ui_command("New &File", [this, hit]
 		{
@@ -90,9 +98,8 @@ protected:
 		items.push_back(_events.command_menu_item(command_id::file_reveal, nullptr, single));
 		// A row inside a Shift range keeps the range, so Copy Paths takes every row in it
 		items.push_back(single() ? _events.command_menu_item(command_id::file_copy_path)
-		                         : _events.command_menu_item(command_id::edit_copy, nullptr,
-		                                                     [hit] { return hit && src_of(hit); }, nullptr,
-		                                                     "Copy &Paths"));
+		                         : _events.command_menu_item(command_id::edit_copy, nullptr, [hit]
+		{ return hit && src_of(hit); }, nullptr, "Copy &Paths"));
 		items.push_back(_events.command_menu_item(command_id::file_copy_relative_path, nullptr, single));
 		items.push_back(make_ui_separator());
 		// Rename and Delete act on one row, the one selected, which inside a range need not be the row clicked
@@ -105,90 +112,181 @@ protected:
 		return items;
 	}
 
-	void on_pointer_down(const platform::pointer_event& e) override
+	bool on_event(const ui::control_event& event) override
 	{
-		_dragging = false;
-		_open_on_release = false;
-		_drop_folder.reset();
-		_edge.reset();
-		const auto in_column = scroll_column() > 0 && scroll_column_bounds().contains(e.loc);
-		_pressed = e.button == platform::pointer_button::left && !in_column && !_renaming_item
-		               ? selection_from_point({e.loc.x, e.loc.y + scroll_offset().y})
-		               : nullptr;
-		_press = e.loc;
-		// A row inside the selection keeps it, so the drag carries all of it; another becomes the selection alone
-		if (_pressed && !e.keys.shift)
+		return ui::dispatch_or(event, [this](const ui::control_event& e) { return list_view::on_event(e); },
+		                       [this](const ui::pointer_down_event& e)
 		{
-			take_focus(false);
-			if (!is_row_selected(_items, _pressed, this))
+			_dragging = false;
+			_open_on_release = false;
+			_drop_folder.reset();
+			_edge.reset();
+			const auto in_column = scroll_column() > 0 && scroll_column_bounds().contains(e.loc);
+			_pressed = e.button == platform::pointer_button::left && !in_column && !_renaming_item
+			               ? selection_from_point({e.loc.x, e.loc.y + scroll_offset().y})
+			               : nullptr;
+			_press = e.loc;
+			// A row inside the selection keeps it, so the drag carries all of it; another becomes the selection alone
+			if (_pressed && !e.keys.shift)
 			{
-				const auto found = std::ranges::find(_items, _pressed);
-				set_selected(static_cast<int>(found - _items.begin()));
+				take_focus(false);
+				if (!is_row_selected(_items, _pressed, this))
+				{
+					const auto found = std::ranges::find(_items, _pressed);
+					set_selected(static_cast<int>(found - _items.begin()));
+					invalidate();
+				}
+				_open_on_release = true;
+				return;
+			}
+			list_view::on_event(e);
+		},
+		                       [this](const ui::pointer_move_event& e)
+		{
+			if (_pressed && e.captured && !_dragging && ui::is_drag(_press, e.loc))
+			{
+				_dragging = true;
+				_open_on_release = false;
+			}
+			if (!_dragging)
+			{
+				list_view::on_event(e);
+				return;
+			}
+
+			// The list is carried along near its ends, so a folder out of sight can be reached
+			if (const auto step = _edge.step(e.loc.y, 0, view_extent().cy, scale()); step != 0)
+				scroll_to(scroll_offset().y + step);
+			const auto over = selection_from_point({e.loc.x, e.loc.y + scroll_offset().y});
+			const auto folder = drop_folder_at(over);
+			if (folder != _drop_folder)
+			{
+				_drop_folder = folder;
 				invalidate();
 			}
-			_open_on_release = true;
-			return;
-		}
-		list_view::on_pointer_down(e);
-	}
-
-	void on_pointer_move(const platform::pointer_event& e) override
-	{
-		if (_pressed && e.captured && !_dragging && ui::is_drag(_press, e.loc))
+		},
+		                       [this](const ui::pointer_up_event& e)
 		{
-			_dragging = true;
-			_open_on_release = false;
-		}
-		if (!_dragging)
-		{
-			list_view::on_pointer_move(e);
-			return;
-		}
-
-		// The list is carried along near its ends, so a folder out of sight can be reached
-		if (const auto step = _edge.step(e.loc.y, 0, view_extent().cy, scale()); step != 0)
-			scroll_to(scroll_offset().y + step);
-		const auto over = selection_from_point({e.loc.x, e.loc.y + scroll_offset().y});
-		const auto folder = drop_folder_at(over);
-		if (folder != _drop_folder)
-		{
-			_drop_folder = folder;
-			invalidate();
-		}
-	}
-
-	void on_pointer_up(const platform::pointer_event& e) override
-	{
-		if (std::exchange(_dragging, false))
-		{
-			const auto folder = std::exchange(_drop_folder, nullptr);
-			const auto sources = dragged_sources();
+			if (std::exchange(_dragging, false))
+			{
+				const auto folder = std::exchange(_drop_folder, nullptr);
+				const auto sources = dragged_sources();
+				_pressed.reset();
+				invalidate();
+				if (folder && !sources.empty()) _events.move_items(sources, folder);
+				return;
+			}
+			// Let go where it was pressed, the row opens: the file, or the folder opened or closed
+			if (std::exchange(_open_on_release, false) && _pressed &&
+			    selection_from_point({e.loc.x, e.loc.y + scroll_offset().y}) == _pressed)
+				select_list_item(_pressed, true);
 			_pressed.reset();
+			list_view::on_event(e);
+		},
+		                       [this](const ui::capture_lost_event& e)
+		{
+			_dragging = false;
+			_open_on_release = false;
+			_pressed.reset();
+			_drop_folder.reset();
 			invalidate();
-			if (folder && !sources.empty()) _events.move_items(sources, folder);
-			return;
-		}
-		// Let go where it was pressed, the row opens: the file, or the folder opened or closed
-		if (std::exchange(_open_on_release, false) && _pressed &&
-		    selection_from_point({e.loc.x, e.loc.y + scroll_offset().y}) == _pressed)
-			select_list_item(_pressed, true);
-		_pressed.reset();
-		list_view::on_pointer_up(e);
-	}
-
-	void on_capture_lost() override
-	{
-		_dragging = false;
-		_open_on_release = false;
-		_pressed.reset();
-		_drop_folder.reset();
-		invalidate();
-		list_view::on_capture_lost();
+			list_view::on_event(e);
+		},
+		                       [this](const ui::key_event& e) -> bool
+		{
+			if (_renaming_item)
+			{
+				// clang-format off
+				if (e.key == platform::key::enter) { commit_rename(); return true; }
+				if (e.key == platform::key::escape) { cancel_rename(); return true; }
+				if (e.keys.primary() && e.key == platform::key::a) { _rename_input.select_all(); return true; }
+				if (e.keys.primary() && e.key == platform::key::c) { (void)platform::set_clipboard(_rename_input.selected_text()); return true; }
+				if (e.keys.primary() && e.key == platform::key::v) { (void)_rename_input.paste_from_clipboard([] { return platform::clipboard_text(); }); _renaming_item->text = _rename_input.text(); return true; }
+				if (e.key == platform::key::backspace) _rename_input.backspace();
+				else if (e.key == platform::key::del) _rename_input.delete_forward();
+				else if (e.key == platform::key::left) _rename_input.move_left(e.keys.shift);
+				else if (e.key == platform::key::right) _rename_input.move_right(e.keys.shift);
+				else if (e.key == platform::key::home) _rename_input.move_home(e.keys.shift);
+				else if (e.key == platform::key::end) _rename_input.move_end(e.keys.shift);
+				else return true;
+				// clang-format on
+				_renaming_item->text = _rename_input.text();
+				_events.invalidate(invalid::files_layout);
+				return true;
+			}
+			if (_dragging && e.key == platform::key::escape)
+			{
+				_dragging = false;
+				_pressed.reset();
+				_drop_folder.reset();
+				invalidate();
+				return true;
+			}
+			if (_filter.active() && e.key == platform::key::escape)
+			{
+				clear_filter();
+				return true;
+			}
+			if (e.key == platform::key::enter)
+			{
+				if (selected_item()) on_item_selected(selected_item(), true);
+				return true;
+			}
+			return list_view::on_event(e);
+		}, [this](const ui::text_event& e) -> bool
+		{
+			if (!_renaming_item) return list_view::on_event(e);
+			_rename_input.insert(e.text);
+			_renaming_item->text = _rename_input.text();
+			_events.invalidate(invalid::files_layout);
+			return true;
+		});
 	}
 
 	platform::cursor cursor_at(const core::pointi point) const override
 	{
 		return _dragging ? platform::cursor::move : list_view::cursor_at(point);
+	}
+
+	// The overview keeps clear of the list's scrollbar, as the rows' cells do
+	int calc_prelude_height(const int width) const override
+	{
+		return _overview.calc_height(std::max(0, width - scrollbar_reserve()), scale(), _font_extent.cy);
+	}
+
+	void draw_prelude(render::draw_context& dc, const core::recti& prelude_rect) const override
+	{
+		auto area = prelude_rect;
+		area.right = std::max(area.left, area.right - scrollbar_reserve());
+		_overview.draw(dc, area, _events.styles());
+	}
+
+	bool on_prelude_pointer_down(const core::pointi pt, const ui::pointer_down_event& e) override
+	{
+		return _overview.on_pointer_down(pt, e);
+	}
+
+	bool on_prelude_pointer_move(const core::pointi pt, const ui::pointer_move_event& e) override
+	{
+		return _overview.on_pointer_move(pt, e);
+	}
+
+	bool on_prelude_pointer_up(const core::pointi pt, const ui::pointer_up_event& e) override
+	{
+		return _overview.on_pointer_up(pt, e);
+	}
+
+	void on_prelude_pointer_leave() override { _overview.on_pointer_leave(); }
+
+	bool on_prelude_wheel(const core::pointi pt, const ui::wheel_event& e) override
+	{
+		return _overview.on_wheel(pt, e);
+	}
+
+	void dispatch_event(const ui::element_event& event) override
+	{
+		if (event.type == ui::element_event_type::free_graphics_resources) _overview.free_graphics_resources();
+		list_view::dispatch_event(event);
 	}
 
 	void paint(render::draw_context& dc, const bool focused) const override
@@ -231,53 +329,6 @@ protected:
 		}
 	}
 
-	bool on_key(const char32_t key, const platform::key_state keys) override
-	{
-		if (_renaming_item)
-		{
-			// clang-format off
-			if (key == platform::keys::RETURN) { commit_rename(); return true; }
-			if (key == platform::keys::ESCAPE) { cancel_rename(); return true; }
-			if (keys.control && key == 'A') { _rename_input.select_all(); return true; }
-			if (keys.control && key == 'C') { (void)platform::set_clipboard(_rename_input.selected_text()); return true; }
-			if (keys.control && key == 'V') { (void)_rename_input.paste_from_clipboard([] { return platform::clipboard_text(); }); _renaming_item->text = _rename_input.text(); return true; }
-			if (key == platform::keys::BACK) _rename_input.backspace();
-			else if (key == platform::keys::DEL) _rename_input.delete_forward();
-			else if (key == platform::keys::LEFT) _rename_input.move_left(keys.shift);
-			else if (key == platform::keys::RIGHT) _rename_input.move_right(keys.shift);
-			else if (key == platform::keys::HOME) _rename_input.move_home(keys.shift);
-			else if (key == platform::keys::END) _rename_input.move_end(keys.shift);
-			else return true;
-			// clang-format on
-			_renaming_item->text = _rename_input.text();
-			_events.invalidate(invalid::files_layout);
-			return true;
-		}
-		if (_dragging && key == platform::keys::ESCAPE)
-		{
-			_dragging = false;
-			_pressed.reset();
-			_drop_folder.reset();
-			invalidate();
-			return true;
-		}
-		if (key == platform::keys::RETURN)
-		{
-			if (selected_item()) on_item_selected(selected_item(), true);
-			return true;
-		}
-		return ui::list_view::on_key(key, keys);
-	}
-
-	bool on_text(const std::string_view text) override
-	{
-		if (!_renaming_item) return ui::list_view::on_text(text);
-		_rename_input.insert(text);
-		_renaming_item->text = _rename_input.text();
-		_events.invalidate(invalid::files_layout);
-		return true;
-	}
-
 	// A row copies as the path it stands for, so a run of selected rows pastes as a list of files
 	[[nodiscard]] std::string row_text(const list_view_item& item) const override
 	{
@@ -290,11 +341,94 @@ protected:
 	{
 		if (item.is_group) return ui::list_view::item_text_color(item);
 		const auto source = item.as<index_item>();
-		return source && _events.is_path_modified(source) ? core::rgba(255, 80, 80) : ui::view_colors::text_color;
+		return source && _events.is_path_modified(source) ? core::rgba(255, 80, 80) : _events.styles().text;
 	}
 
 public:
-	explicit file_list_view(app_events& events) : list_view(events) {}
+	std::function<void(const core::file_path& path, bool changed)> on_open_file_request;
+	std::function<void(explore::color_mode color)> on_open_map;
+	std::function<void(uint32_t day)> on_filter_day_request;
+	std::function<void()> on_open_review;
+	// A project row's button: its bounds in the window, for a menu to drop under
+	std::function<void(size_t index, sidebar_overview::project_button button, core::recti window_bounds)> on_project;
+	std::function<void()> on_toggle_projects;
+
+	explicit file_list_view(app_events& events) : list_view(events)
+	{
+		_overview.on_invalidate = [this]
+		{
+			layout_list();
+			invalidate();
+		};
+		_overview.on_open_file = [this](const core::file_path& path, const bool changed)
+		{
+			if (on_open_file_request) on_open_file_request(path, changed);
+		};
+		_overview.on_open_map = [this](const explore::color_mode color)
+		{
+			if (on_open_map) on_open_map(color);
+		};
+		_overview.on_open_review = [this]
+		{
+			if (on_open_review) on_open_review();
+		};
+		_overview.on_filter_day = [this](const uint32_t day)
+		{
+			if (on_filter_day_request) on_filter_day_request(day);
+			else
+			{
+				_filter.day = day;
+				_filter.git_day_paths.clear();
+				populate();
+			}
+		};
+		_overview.on_clear_filter = [this]
+		{
+			clear_filter();
+		};
+		_overview.on_project =
+			[this](const size_t index, const sidebar_overview::project_button button, const core::recti prelude_bounds)
+		{
+			if (on_project)
+				on_project(index, button,
+				           prelude_bounds.offset(bounds.left, bounds.top + _header_height - scroll_offset().y));
+		};
+		_overview.on_toggle_projects = [this]
+		{
+			if (on_toggle_projects) on_toggle_projects();
+		};
+	}
+
+	sidebar_overview& overview() noexcept { return _overview; }
+	[[nodiscard]] const sidebar_overview& overview() const noexcept { return _overview; }
+	[[nodiscard]] const code::sidebar_filter& filter() const noexcept { return _filter; }
+
+	void set_overview_visible(const bool visible)
+	{
+		_overview.set_visible(visible);
+		layout_list();
+	}
+	[[nodiscard]] bool overview_visible() const noexcept { return _overview.visible(); }
+
+	void set_overview_data(sidebar_overview_data data)
+	{
+		_overview.set_data(std::move(data));
+		layout_list();
+	}
+
+	void set_filter(code::sidebar_filter f)
+	{
+		_filter = std::move(f);
+		populate();
+	}
+
+	void clear_filter()
+	{
+		if (!_filter.active()) return;
+		_filter.clear();
+		populate();
+	}
+
 	[[nodiscard]] bool is_renaming() const { return _renaming_item != nullptr; }
 	[[nodiscard]] bool is_dragging() const { return _dragging; }
 	[[nodiscard]] const index_item_ptr& drop_folder() const { return _drop_folder; }
@@ -412,6 +546,51 @@ private:
 		_path_to_item[item->path] = make_list_item(item);
 		for (const auto& child : item->children) map_index_items_recursive(child);
 	}
+	[[nodiscard]] bool matches_filter_file(const index_item& item) const
+	{
+		if (item.is_folder || item.is_deleted) return false;
+		if (_filter.file_category && code::classify_file(item.name) != *_filter.file_category) return false;
+		if (_filter.day != 0)
+		{
+			if (!_filter.git_day_paths.empty())
+			{
+				auto p = item.path.str();
+				std::ranges::replace(p, '\\', '/');
+				if (!_filter.git_day_paths.contains(p)) return false;
+			}
+			else if (code::ticks_to_day(item.modified_time) != _filter.day) return false;
+		}
+		return true;
+	}
+
+	// Collects matching files and their ancestor folders in one recursive pass while a sidebar filter is active.
+	bool build_filtered_items(std::vector<list_view_item_ptr>& items, const std::vector<index_item_ptr>& children,
+	                          const int depth)
+	{
+		bool any = false;
+		for (const auto& child : children)
+		{
+			const auto found = _path_to_item.find(child->path);
+			if (found == _path_to_item.end()) continue;
+			if (child->is_folder)
+			{
+				const auto insert_at = items.size();
+				found->second->depth = depth;
+				items.push_back(found->second);
+				if (build_filtered_items(items, child->children, depth + 1)) any = true;
+				else items.resize(insert_at);
+			}
+			else if (matches_filter_file(*child))
+			{
+				found->second->depth = depth;
+				items.push_back(found->second);
+				++_matched_filter_files;
+				any = true;
+			}
+		}
+		return any;
+	}
+
 	void build_folder_items(std::vector<list_view_item_ptr>& items, const std::vector<index_item_ptr>& children,
 	                        int depth)
 	{
@@ -442,7 +621,13 @@ public:
 		const auto root = _events.root_item();
 		if (root) map_index_items_recursive(root);
 		std::vector<list_view_item_ptr> items;
-		if (root) build_folder_items(items, root->children, 0);
+		_matched_filter_files = 0;
+		if (root)
+		{
+			if (_filter.active()) build_filtered_items(items, root->children, 0);
+			else build_folder_items(items, root->children, 0);
+		}
+		_overview.set_filter(_filter, _matched_filter_files);
 		_items = std::move(items);
 		update_selected();
 		layout_list();
@@ -488,4 +673,4 @@ public:
 		}
 	}
 };
-using folder_view_ptr = std::shared_ptr<file_list_view>;
+using folder_view_ptr = std::unique_ptr<file_list_view>;

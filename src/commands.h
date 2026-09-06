@@ -4,16 +4,16 @@
 #include "app.h"
 #include "libdesktop/ui/menu_bar.h"
 
-namespace dde
+namespace rethinkify
 {
 	namespace key_mod
 	{
 		constexpr uint32_t none = 0;
 		constexpr uint32_t shift = platform::keyboard_accelerator_t::shift;
-		constexpr uint32_t ctrl = platform::keyboard_accelerator_t::control;
+		constexpr uint32_t ctrl = platform::keyboard_accelerator_t::primary;
 		constexpr uint32_t alt = platform::keyboard_accelerator_t::alt;
 	}
-	inline platform::keyboard_accelerator_t accelerator(char32_t key, uint32_t state = 0)
+	inline platform::keyboard_accelerator_t accelerator(platform::key key, uint32_t state = 0)
 	{
 		return {.key = key, .key_state = state};
 	}
@@ -40,6 +40,7 @@ enum class command_id : int
 	edit_paste,
 	edit_delete,
 	edit_select_all,
+	edit_format_document,
 	edit_reformat,
 	edit_sort_remove_duplicates,
 	edit_calc_selection,
@@ -47,34 +48,39 @@ enum class command_id : int
 	app_about,
 	app_exit,
 	help_run_tests,
+	help_check_updates,
+	help_new_version,
 	edit_spell_check,
 	edit_search_files,
 	// View
 	view_word_wrap,
+	view_navigate_mode,
 	view_toggle_markdown,
 	view_refresh_folder,
 	view_next_result,
 	view_prev_result,
-	view_toggle_output,
-	// dd
-	dd_build,
-	dd_test,
-	dd_run,
-	dd_config_debug,
-	dd_config_release,
-	dd_config_both,
-	dd_format,
-	dd_clean,
-	dd_doctor,
-	dd_targets,
-	dd_dependencies,
-	dd_next_diagnostic,
-	dd_prev_diagnostic,
-	dd_stop,
-	dd_refresh,
+	view_toggle_changes,
+	view_explore,
+	view_sidebar_overview,
+	// Review: the checkpoint, the findings, notes for the agent
+	review_checkpoint,
+	review_clear_checkpoint,
+	review_next_finding,
+	review_previous_finding,
+	review_mark_reviewed,
+	review_add_note,
+	review_copy_prompt,
+	review_check_dependencies_online,
+	// Projects: a console in the folder of the document's project, running its command or not
+	project_run,
+	project_build,
+	project_test,
+	project_console,
 	// Navigate
 	nav_go_to_definition,
+	nav_find_references,
 	nav_switch_header_source,
+	nav_go_to_test,
 	nav_back,
 	nav_forward,
 	// The address box
@@ -84,7 +90,6 @@ enum class command_id : int
 	nav_go_to_symbol,
 	nav_go_to_workspace_symbol,
 	file_open_recent,
-	dd_choose_repository,
 	// The Chrome-style main menu and what is new in it
 	file_open_folder,
 	view_zoom_in,
@@ -96,6 +101,8 @@ enum class command_id : int
 	git_show_changes,
 	git_next_change,
 	git_previous_change,
+	git_next_changed_file,
+	git_previous_changed_file,
 	git_refresh,
 	// A file, in the editor or the folder browser
 	file_rename,
@@ -115,13 +122,12 @@ enum class command_id : int
 [[nodiscard]] std::string_view command_name(command_id id);
 
 // What showing a file in the system's file browser is called there
-#ifdef _WIN32
-inline constexpr std::string_view reveal_menu_text = "Reveal in File &Explorer";
-#else
-inline constexpr std::string_view reveal_menu_text = "Open Containing &Folder";
-#endif
+inline std::string_view reveal_menu_text()
+{
+	return platform::reveal_in_file_browser_label();
+}
 
-// An entry of the command table: the ui::command it makes - its name, menu text, keys and what it runs - and what dde
+// An entry of the command table: the ui::command it makes - its name, menu text, keys and what it runs - and what Rethinkify
 // keeps beside it
 struct command_def
 {

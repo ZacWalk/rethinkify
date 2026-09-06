@@ -2,7 +2,7 @@
 
 #pragma once
 
-// The system dde runs on, for the conventions dde follows: its line endings, where Delete sends a file and dd's
+// The system Rethinkify runs on, for the conventions Rethinkify follows: its line endings, where Delete sends a file and dd's
 // name for the host. How a path is spelled is core's question, core::windows_path_semantics.
 #ifdef _WIN32
 constexpr bool windows_host = true;

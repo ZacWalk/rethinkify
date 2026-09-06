@@ -3,6 +3,7 @@
 
 #include "commands.h"
 #include "view_list.h"
+#include "libdesktop/ui/edit_model.h"
 
 struct search_row
 {
@@ -42,9 +43,8 @@ protected:
 		if (hit && hit_src(hit))
 		{
 			// Copy first, where every right-click menu has it
-			items.push_back(_events.command_menu_item(command_id::edit_copy, nullptr,
-			                                          [hit] { return hit && hit_src(hit); }, nullptr,
-			                                          hit->is_group ? "Copy &Path" : "Copy &Location"));
+			items.push_back(_events.command_menu_item(command_id::edit_copy, nullptr, [hit]
+			{ return hit && hit_src(hit); }, nullptr, hit->is_group ? "Copy &Path" : "Copy &Location"));
 			items.push_back(make_ui_separator());
 			if (hit->is_group)
 			{
@@ -56,14 +56,13 @@ protected:
 				items.push_back(make_ui_command("&Open Result", [this, hit]
 				{
 					const auto row = row_of(hit);
+					_events.record_location();
 					_events.open_path_and_select(row.source, row.line_number, row.line_match_pos,
 					                             row.text_match_length);
 				}));
 			}
-			auto reveal = make_ui_command(std::string(reveal_menu_text), [source = hit_src(hit)]
-			{
-				platform::show_in_file_browser(source->path);
-			});
+			auto reveal = make_ui_command(std::string(reveal_menu_text()),
+			                              [source = hit_src(hit)] { platform::show_in_file_browser(source->path); });
 			reveal->icon = icon_index::reveal;
 			items.push_back(std::move(reveal));
 			items.push_back(make_ui_separator());
@@ -75,10 +74,10 @@ protected:
 		items.push_back(make_ui_separator());
 		items.push_back(make_ui_command("Collapse &All", [this] { expand_all(false); }, !_items.empty()));
 		items.push_back(make_ui_command("E&xpand All", [this] { expand_all(true); }, !_items.empty()));
-		items.push_back(_events.command_menu_item(command_id::view_refresh_folder, nullptr, nullptr, nullptr,
-		                                          "&Refresh Search"));
-		items.push_back(_events.command_menu_item(command_id::edit_search_files, nullptr, nullptr, nullptr,
-		                                          "Close &Search"));
+		items.push_back(
+			_events.command_menu_item(command_id::view_refresh_folder, nullptr, nullptr, nullptr, "&Refresh Search"));
+		items.push_back(
+			_events.command_menu_item(command_id::edit_search_files, nullptr, nullptr, nullptr, "Close &Search"));
 		return items;
 	}
 
@@ -101,87 +100,95 @@ protected:
 		if (!item->is_group)
 		{
 			const auto row = row_of(item);
+			_events.record_location();
 			_events.open_path_and_select(row.source, row.line_number, row.line_match_pos, row.text_match_length);
 		}
 	}
-	bool on_text(const std::string_view text) override
+	bool on_event(const ui::control_event& event) override
 	{
-		_input.insert(text);
-		trigger_search();
-		_header_height = calc_header_height();
-		layout_list();
-		_events.invalidate(invalid::search_layout);
-		invalidate();
-		return true;
-	}
-	bool on_key(const char32_t key, const platform::key_state keys) override
-	{
-		// clang-format off
-		if (keys.control && key == 'A') { _input.select_all(); invalidate(); return true; }
-		if (keys.control && key == 'C') { (void)platform::set_clipboard(_input.selected_text()); return true; }
-		if (keys.control && key == 'V') { (void)_input.paste_from_clipboard([] { return platform::clipboard_text(); }); trigger_search(); invalidate(); return true; }
-		if (key == platform::keys::BACK) _input.backspace();
-		else if (key == platform::keys::DEL) _input.delete_forward();
-		else if (key == platform::keys::LEFT) _input.move_left(keys.shift);
-		else if (key == platform::keys::RIGHT) _input.move_right(keys.shift);
-		else if (key == platform::keys::HOME) _input.move_home(keys.shift);
-		else if (key == platform::keys::END) _input.move_end(keys.shift);
-		else if (key == platform::keys::RETURN)
+		return ui::dispatch_or(event, [this](const ui::control_event& e) { return list_view::on_event(e); },
+		                       [this](const ui::text_event& e) -> bool
 		{
-			if (selected_item() && selected_item()->is_group) toggle_header_collapse(selected_item());
-			else _events.set_focus(view_focus::text);
+			_input.insert(e.text);
+			trigger_search();
+			_header_height = calc_header_height();
+			layout_list();
+			_events.invalidate(invalid::search_layout);
+			invalidate();
 			return true;
-		}
-		else if (key == platform::keys::ESCAPE) { _events.on_escape(); return true; }
-		else if (key == platform::keys::DOWN) { navigate_next(true, true); return true; }
-		else if (key == platform::keys::UP) { navigate_next(false, true); return true; }
-		else return ui::list_view::on_key(key, keys);
-		// clang-format on
-		trigger_search();
-		_header_height = calc_header_height();
-		layout_list();
-		_events.invalidate(invalid::search_layout);
-		invalidate();
-		return true;
-	}
-	void on_focus(const bool focused, const bool select_all) override
-	{
-		_query_focused = focused;
-		if (focused && select_all) _input.select_all();
-		list_view::on_focus(focused, select_all);
-	}
-	void on_placed(render::measure_context& mc) override
-	{
-		ui::list_view::on_placed(mc);
-		// After the base has measured the list font, which the count line is drawn in
-		_header_height = calc_header_height();
-		layout_list();
+		},
+		                       [this](const ui::key_event& e) -> bool
+		{
+			// clang-format off
+			if (e.keys.primary() && e.key == platform::key::a) { _input.select_all(); invalidate(); return true; }
+			if (e.keys.primary() && e.key == platform::key::c) { (void)platform::set_clipboard(_input.selected_text()); return true; }
+			if (e.keys.primary() && e.key == platform::key::v) { (void)_input.paste_from_clipboard([] { return platform::clipboard_text(); }); trigger_search(); invalidate(); return true; }
+			if (e.key == platform::key::backspace) _input.backspace();
+			else if (e.key == platform::key::del) _input.delete_forward();
+			else if (e.key == platform::key::left) _input.move_left(e.keys.shift);
+			else if (e.key == platform::key::right) _input.move_right(e.keys.shift);
+			else if (e.key == platform::key::home) _input.move_home(e.keys.shift);
+			else if (e.key == platform::key::end) _input.move_end(e.keys.shift);
+			else if (e.key == platform::key::enter)
+			{
+				if (selected_item() && selected_item()->is_group) toggle_header_collapse(selected_item());
+				else _events.set_focus(view_focus::text);
+				return true;
+			}
+			else if (e.key == platform::key::escape) { _events.on_escape(); return true; }
+			else if (e.key == platform::key::down) { navigate_next(true, true); return true; }
+			else if (e.key == platform::key::up) { navigate_next(false, true); return true; }
+			else return list_view::on_event(e);
+			// clang-format on
+			trigger_search();
+			_header_height = calc_header_height();
+			layout_list();
+			_events.invalidate(invalid::search_layout);
+			invalidate();
+			return true;
+		},
+		                       [this](const ui::focus_event& e)
+		{
+			_query_focused = e.focused;
+			if (e.focused && e.select_all) _input.select_all();
+			list_view::on_event(e);
+		}, [this](const ui::placed_event& e)
+		{
+			list_view::on_event(e);
+			// After the base has measured the list font, which the count line is drawn in
+			_header_height = calc_header_height();
+			layout_list();
+		});
 	}
 
 	int calc_header_height() const
 	{
 		const auto& styles = _events.styles();
-		const auto h = styles.edit_font.size + styles.edit_box_inner_pad * 2;
+		// The box holds a line in the list's own face
+		const auto h = _font_extent.cy + styles.edit_box_inner_pad * 2;
 		// The result count is drawn under the box once there is a search to count
 		return styles.edit_box_margin + h + styles.edit_box_margin + (_last_searched.empty() ? 0 : _font_extent.cy + 2);
 	}
 
 	void draw_header(render::draw_context& dc, const core::recti& header_rect) const override
 	{
-		dc.draw_rect(header_rect, core::color(ui::view_colors::tool_wnd_clr));
 		const auto& styles = _events.styles();
-		const auto face = render::make_font(styles.edit_font);
-		const auto box = core::recti(styles.edit_box_margin, styles.edit_box_margin,
-		                             header_rect.right - styles.edit_box_margin,
-		                             styles.edit_box_margin + styles.edit_font.size + styles.edit_box_inner_pad * 2);
-		// Edit box background
-		dc.draw_rect(box, core::color(ui::view_colors::main_wnd_clr));
-		// Placeholder text — centered in edit box
+		const auto& colors = palette::current();
+		dc.draw_rect(header_rect, core::color(styles.tool_background));
+		const auto face = render::make_font(styles.list_font);
+		// Clear of the scrollbar's column, which runs beside the header
+		const auto right = std::max(header_rect.left, header_rect.right - scroll_column());
+		const auto box = core::recti(styles.edit_box_margin, styles.edit_box_margin, right - styles.edit_box_margin,
+		                             styles.edit_box_margin + _font_extent.cy + styles.edit_box_inner_pad * 2);
+		// The box is a field like the address box, and shows when it has the keyboard as a field does
+		dc.draw_rounded_rect(box, core::color(colors.field), std::max(2, styles.padding_x / 2));
+		if (_query_focused)
+			dc.draw_border(box.inflate(-1), box, core::color(colors.accent), core::color(colors.accent));
 		const auto text = _input.text().empty() ? std::string_view("Search...") : std::string_view(_input.text());
-		const auto color = _input.text().empty() ? ui::view_colors::handle_hover_color : ui::view_colors::text_color;
+		const auto color = _input.text().empty() ? colors.text_faint : colors.text;
 		const auto text_top = box.top + styles.edit_box_inner_pad;
 		dc.draw_text(text, {box.left + styles.edit_box_inner_pad, text_top, box.right, box.bottom}, face,
-		             render::text_style::single_line, core::color(color), core::color(ui::view_colors::main_wnd_clr));
+		             render::text_style::single_line, core::color(color), {});
 		if (_query_focused)
 		{
 			const auto caret_text = std::string_view(_input.text()).substr(0, _input.caret());
@@ -189,7 +196,7 @@ protected:
 			                     dc.measure_text(caret_text, face, render::text_style::single_line, INT_MAX / 4).cx;
 			dc.draw_line({static_cast<double>(caret_x), static_cast<double>(text_top)},
 			             {static_cast<double>(caret_x), static_cast<double>(box.bottom - styles.edit_box_inner_pad)},
-			             core::color(ui::view_colors::text_color));
+			             core::color(colors.text));
 		}
 		// Draw result count below edit box
 		if (!_last_searched.empty())
@@ -197,10 +204,9 @@ protected:
 			const auto count = _result_count >= max_search_results
 			                       ? std::format("{} results (limit reached)", _result_count)
 			                       : std::format("{} results", _result_count);
-			dc.draw_text(count,
-			             {box.left + styles.edit_box_inner_pad, box.bottom + 2, header_rect.right, header_rect.bottom},
+			dc.draw_text(count, {box.left + styles.edit_box_inner_pad, box.bottom + 2, right, header_rect.bottom},
 			             render::make_font(styles.list_font), render::text_style::single_line,
-			             core::color(ui::view_colors::darker_text_color), core::color(ui::view_colors::tool_wnd_clr));
+			             core::color(colors.text_dim), {});
 		}
 	}
 
@@ -217,6 +223,14 @@ protected:
 public:
 	explicit search_list_view(app_events& events) : list_view(events) { traits.typing = true; }
 	[[nodiscard]] const std::string& search_text() const { return _input.text(); }
+	// Displays a query label (e.g. from Find References) without re-triggering a plain-text search.
+	void set_query_label(const std::string_view text)
+	{
+		_input.text(std::string(text));
+		_last_searched = _input.text();
+		_header_height = calc_header_height();
+		invalidate();
+	}
 	// Searches for text as though it had been typed in the box
 	void search_for(const std::string_view text)
 	{
@@ -375,4 +389,4 @@ public:
 		populate();
 	}
 };
-using search_view_ptr = std::shared_ptr<search_list_view>;
+using search_view_ptr = std::unique_ptr<search_list_view>;

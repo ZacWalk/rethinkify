@@ -15,7 +15,6 @@
 #include "libdesktop/platform/tasks.h"
 #include "libdesktop/platform/text.h"
 
-namespace colors = ui::view_colors;
 namespace table_layout = ui::table_layout;
 // A panel row. The panels hang their own object off its `data`.
 using list_view_item = ui::list_item;

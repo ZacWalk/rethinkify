@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Rethinkify
+Comment=Review AI-written code and navigate repositories
+Exec=rethinkify-64 %f
+Icon=rethinkify
+Categories=Development;IDE;
+Terminal=false

@@ -2,7 +2,7 @@
 
 #pragma once
 
-#include "tool_runner.h"
+#include "spawn.h"
 
 // A process a test drives by hand: it says lines and exits when told to
 class fake_process final : public platform::child_process
@@ -40,23 +40,26 @@ public:
 	}
 };
 
-// Hands out the fake processes, and records every command line it was asked to start
+// Hands out the fake processes, and records every command line and environment it was asked to start
 struct fake_spawner
 {
 	std::vector<fake_process*> live;
 	std::vector<std::string> launched;
+	std::vector<std::vector<std::string>> launched_envs;
 	bool refuse = false;
 
-	tools::runner::spawn_function function()
+	tools::spawn_function function()
 	{
 		return [this](const core::file_path& exe, const std::span<const std::string> args, const core::file_path&,
-		              platform::child_process_callbacks callbacks) -> platform::child_process_ptr
+		              platform::child_process_callbacks callbacks,
+		              const std::span<const std::string> env) -> platform::child_process_ptr
 		{
 			auto line = exe.str();
 
 			for (const auto& arg : args) line += " " + arg;
 
 			launched.push_back(line);
+			launched_envs.emplace_back(env.begin(), env.end());
 
 			if (refuse) return nullptr;
 

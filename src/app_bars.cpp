@@ -1,37 +1,38 @@
 // app_bars.cpp — The window's bars, as Diffractor, ImageWalker and Potato arrange theirs: the title bar - the name,
-// the history, the address box centred in it, and dd's actions beside the main menu, "..." - over the panes, and
-// the status bar under them, with the repository dd runs in, its configuration and
-// what dd is doing. The address box shows breadcrumbs of where the document is until it is typed in. And the one
-// accelerator dispatcher, which runs the command table's keys, chords included, through its command set.
+// the history, the address box centred in it, and the Review and Explore buttons beside the main menu, "..." - over
+// the panes, and the status bar under them, with the document's repository, the file's health and the editor's
+// options. The address box shows breadcrumbs of where the document is until it is typed in. And the one accelerator
+// dispatcher, which runs the command table's keys, chords included, through its command set.
 
 #include "pch.h"
 
 #include "app_state.h"
 #include "view_list_files.h"
 #include "view_list_search.h"
-#include "view_output.h"
+#include "view_list_changes.h"
 
 namespace
 {
-	// The title bar over the panes and the status bar under them
-	class dde_root_element final : public ui::element
+	// The title bar over the panes and the status bar under them: app_state's, declared before this, so they outlive it
+	class rethinkify_root_element final : public ui::element
 	{
-		ui::element_ptr _title;
-		ui::element_ptr _content;
-		ui::element_ptr _status;
+		ui::element& _title;
+		ui::element* _content;
+		ui::element& _status;
 
 	public:
-		dde_root_element(ui::element_ptr title, ui::element_ptr content, ui::element_ptr status) :
-			ui::element(ui::element_options{}), _title(std::move(title)), _content(std::move(content)),
-			_status(std::move(status))
+		rethinkify_root_element(ui::element& title, ui::element& content, ui::element& status) :
+			ui::element(ui::element_options{}), _title(title), _content(&content), _status(status)
 		{
 			padding = {0, 0};
 		}
 
+		void set_content(ui::element* const content) noexcept { _content = content; }
+
 		core::sizei measure(render::measure_context& mc, const int width_limit) const override
 		{
 			core::sizei result;
-			for (const auto& e : {_title, _content, _status})
+			for (auto* const e : {&_title, _content, &_status})
 			{
 				if (!e) continue;
 				const auto extent = e->measure(mc, width_limit);
@@ -44,60 +45,112 @@ namespace
 		void layout(render::measure_context& mc, const core::recti b) override
 		{
 			bounds = b;
-			const auto title = _title ? std::min(b.height(), _title->measure(mc, b.width()).cy) : 0;
-			const auto status = _status ? std::min(b.height() - title, _status->measure(mc, b.width()).cy) : 0;
-			if (_title) _title->layout(mc, {b.left, b.top, b.right, b.top + title});
+			const auto title = std::min(b.height(), _title.measure(mc, b.width()).cy);
+			const auto status = std::min(b.height() - title, _status.measure(mc, b.width()).cy);
+			_title.layout(mc, {b.left, b.top, b.right, b.top + title});
 			if (_content) _content->layout(mc, {b.left, b.top + title, b.right, b.bottom - status});
-			if (_status) _status->layout(mc, {b.left, b.bottom - status, b.right, b.bottom});
+			_status.layout(mc, {b.left, b.bottom - status, b.right, b.bottom});
 		}
 
 		void render(render::draw_context& dc, const core::pointi offset) const override
 		{
-			for (const auto& e : {_content, _title, _status})
-				if (e) e->render(dc, offset);
+			if (_content) _content->render(dc, offset);
+			_title.render(dc, offset);
+			_status.render(dc, offset);
+
+			// Crisp 1px hairline framing separating title bar, workspace panes, and status bar.
+			const auto b = bounds.offset(offset);
+			const auto line = core::color(palette::current().hairline);
+			const int ty = _title.bounds.bottom + offset.y;
+			const int sy = _status.bounds.top + offset.y;
+			if (ty > b.top && ty < b.bottom) dc.draw_rect({b.left, ty - 1, b.right, ty}, line);
+			if (sy > b.top && sy < b.bottom) dc.draw_rect({b.left, sy, b.right, sy + 1}, line);
 		}
 
 		// The order Tab visits their controls in: the title bar's, the panes', the status bar's
-		void visit_children(const std::function<void(const ui::element_ptr&)>& visit) const override
+		void visit_children(core::function_ref<void(ui::element&)> visit) const override
 		{
-			for (const auto& e : {_title, _content, _status})
-				if (e) visit(e);
+			visit(_title);
+			if (_content) visit(*_content);
+			visit(_status);
 		}
 	};
 
-	// Ninja's "12/345" as how far a build has got; nothing where it says nothing
-	std::optional<double> progress_fraction(const std::string_view progress)
-	{
-		const auto slash = progress.find('/');
-		if (slash == std::string_view::npos) return std::nullopt;
-		auto done = 0;
-		auto total = 0;
-		std::from_chars(progress.data(), progress.data() + slash, done);
-		std::from_chars(progress.data() + slash + 1, progress.data() + progress.size(), total);
-		if (total <= 0) return std::nullopt;
-		return std::clamp(static_cast<double>(done) / total, 0.0, 1.0);
-	}
 }
 
 void app_state::build_window_content()
 {
-	_output_element = std::make_shared<ui::split_element>(std::static_pointer_cast<ui::element>(_doc_view),
-	                                                      std::static_pointer_cast<ui::element>(_output_view),
-	                                                      ui::split_element::orientation::vertical,
-	                                                      _output_splitter._ratio, &_styles);
-	_panel_element = std::make_shared<ui::split_element>(std::static_pointer_cast<ui::element>(_files_view),
-	                                                     _output_visible
-	                                                         ? std::static_pointer_cast<ui::element>(_output_element)
-	                                                         : std::static_pointer_cast<ui::element>(_doc_view),
+	_sidebar_nav = std::make_unique<sidebar_nav_control>(_styles);
+	_sidebar_nav->on_select_panel = [this](const sidebar_panel_kind panel)
+	{
+		if (panel == sidebar_panel_kind::files)
+		{
+			if (is_search(get_mode())) set_mode(with_search(get_mode(), false));
+			if (_changes_panel) set_changes_panel(false);
+			else
+			{
+				place_panes();
+				if (_frame) _frame->layout();
+			}
+			set_focus(view_focus::list);
+		}
+		else if (panel == sidebar_panel_kind::review)
+		{
+			set_changes_panel(true);
+		}
+		else if (panel == sidebar_panel_kind::search)
+		{
+			if (_changes_panel) set_changes_panel(false);
+			if (!is_search(get_mode())) set_mode(with_search(get_mode(), true));
+			else
+			{
+				place_panes();
+				if (_frame) _frame->layout();
+			}
+			set_focus(view_focus::list);
+		}
+	};
+	_sidebar_root = std::make_unique<sidebar_root_element>(*_sidebar_nav, left_pane(), _styles);
+
+	_panel_element = std::make_unique<ui::split_element>(_sidebar_root.get(), document_pane(),
 	                                                     ui::split_element::orientation::vertical,
-	                                                     _panel_splitter._ratio, &_styles);
-	// The divider beside the files or the search results is their scrollbar, as Diffractor's beside its lists
+	                                                     _changes_panel ? _review_splitter._ratio
+	                                                                    : _panel_splitter._ratio,
+	                                                     _styles);
+	// The divider is also the scrollbar of the panel under the tabs, as Diffractor's sidebar has it: its upper part
+	// resizes the sidebar, the track below scrolls the panel
 	_panel_element->bar_scrolls_first(true);
-	_content_element = std::static_pointer_cast<ui::element>(_panel_element);
 	create_bars();
-	_root_element = std::make_shared<dde_root_element>(_title_bar, _content_element, _status_bar);
+	_root_element = std::make_unique<rethinkify_root_element>(*_title_bar, *_panel_element, *_status_bar);
+	sync_root_content();
+	sync_sidebar_nav();
 	update_breadcrumbs();
+	sync_status_bar_layout(true);
 	update_bars();
+}
+
+void app_state::sync_root_content()
+{
+	// Explore now lives inside document_pane() right beside the persistent Sidebar Navigation Root.
+	place_panes();
+	if (auto* root = dynamic_cast<rethinkify_root_element*>(_root_element.get()))
+		root->set_content(_panel_element.get());
+}
+
+void app_state::sync_sidebar_nav()
+{
+	if (!_sidebar_nav) return;
+	sidebar_nav_state st;
+	st.panel = is_search(get_mode()) ? sidebar_panel_kind::search
+	           : _changes_panel      ? sidebar_panel_kind::review
+	                                 : sidebar_panel_kind::files;
+	int unreviewed = 0;
+	if (_review)
+		for (const auto& f : _review->files)
+			if (!is_file_reviewed(f.path)) ++unreviewed;
+	st.to_review = unreviewed;
+	st.focused = list_has_focus();
+	_sidebar_nav->set_state(st);
 }
 
 ui::command_ptr app_state::bar_command(const command_id id, const icon_index icon)
@@ -112,18 +165,29 @@ ui::command_ptr app_state::bar_command(const command_id id, const icon_index ico
 void app_state::create_bars()
 {
 	_bar_commands.clear();
+	_update_command = bar_command(command_id::help_new_version, icon_index::lightbulb);
+	_update_command->visible = !_available_version.empty();
+	_update_command->highlight = true;
 	const auto back = bar_command(command_id::nav_back, icon_index::back);
 	const auto forward = bar_command(command_id::nav_forward, icon_index::forward);
-	const auto build = bar_command(command_id::dd_build, icon_index::build);
-	const auto test = bar_command(command_id::dd_test, icon_index::test);
-	const auto run = bar_command(command_id::dd_run, icon_index::run);
-	const auto stop = bar_command(command_id::dd_stop, icon_index::stop);
-	const auto output = bar_command(command_id::view_toggle_output, icon_index::output);
+	const auto search_btn = bar_command(command_id::edit_search_files, icon_index::find);
+	// The Review button counts what is left to review, so the next agent turn shows in the title bar
+	_review_command = bar_command(command_id::view_toggle_changes, icon_index::flag);
+	const auto explore = bar_command(command_id::view_explore, icon_index::history);
+
+	// Open Folder sits right beside Back/Forward in the Title Bar (with recent folders dropdown).
+	_folder_command = make_ui_command("Open Folder");
+	_folder_command->icon = icon_index::open_folder;
+	_folder_command->tooltip_text = "Open a folder or switch recent workspaces";
+	_folder_command->menu = [this]
+	{
+		return build_folder_menu();
+	};
 
 	// Settings and more: the main menu, behind "...", as Chrome's and Edge's
 	_menu_command = make_ui_command("Settings and More");
 	_menu_command->icon = icon_index::more;
-	_menu_command->tooltip_text = "Settings and more (Alt+F)";
+	_menu_command->tooltip_text = platform::alt_activates_menu_bar ? "Settings and more (Alt+F)" : "Settings and more";
 	_menu_command->menu = [this]
 	{
 		return main_menu();
@@ -131,15 +195,16 @@ void app_state::create_bars()
 
 	ui::toolbar_styles navigation;
 	navigation.button_extent = {30, 40};
-	_history_bar = ui::make_toolbar(navigation, {back, forward});
-	_history_compact = ui::make_toolbar(navigation, {back});
-	_actions_bar = ui::make_toolbar(navigation, {build, test, run, stop, nullptr, output});
-	// Short of room, dd's buttons give way: the menu holds them
-	_actions_compact = ui::make_toolbar(navigation, {});
+	_history_bar = ui::make_toolbar(navigation, {_update_command, back, forward, _folder_command});
+	_history_compact = ui::make_toolbar(navigation, {_update_command, back, _folder_command});
+	// Buttons as wide as what they say, as Review's count of what is left must be read
+	const ui::toolbar_styles actions;
+	_actions_bar = ui::make_toolbar(actions, {search_btn, nullptr, _review_command, explore});
+	_actions_compact = ui::make_toolbar(actions, {_review_command});
 
 	ui::toolbar_styles caption;
 	caption.button_extent = {40, 40};
-	_caption_commands = ui::make_caption_commands(_frame, [this]
+	_caption_commands = ui::make_caption_commands(window(), [this]
 	{
 		if (_frame) _frame->close();
 	});
@@ -154,74 +219,151 @@ void app_state::create_bars()
 	_menu_bar = ui::make_toolbar(caption, {_menu_command});
 
 	ui::title_bar_parts parts;
-	parts.leading = _history_bar;
-	parts.leading_compact = _history_compact;
-	parts.trailing = _actions_bar;
-	parts.trailing_compact = _actions_compact;
-	parts.menu = _menu_bar;
-	parts.caption = _caption_bar;
-	_title_bar = std::make_shared<ui::title_bar>(parts);
-	_title_bar->name(icon_index::none, g_app_name);
-	_title_bar->logo(platform::load_app_icon());
-	_title_bar->address(_address && _address->active() ? ui::control_ptr(_address->edit())
-	                                                   : ui::control_ptr(_breadcrumbs));
+	parts.leading = _history_bar.get();
+	parts.leading_compact = _history_compact.get();
+	parts.trailing = _actions_bar.get();
+	parts.trailing_compact = _actions_compact.get();
+	parts.menu = _menu_bar.get();
+	parts.caption = _caption_bar.get();
+	_title_bar = ui::make_title_bar(window(), parts, icon_index::none, g_app_name,
+	                                _address && _address->active() ? static_cast<ui::control*>(_address->edit())
+	                                                               : static_cast<ui::control*>(_breadcrumbs.get()),
+	                                _menu_command);
 
-	// The status bar: the repository dd runs in, with its branch and changes, and the configuration dd builds
+	// --- The status bar: what it reports, and the editor's options ---
 	_repository_command = make_ui_command("Repository");
 	_repository_command->icon = icon_index::branch;
-	_repository_command->tooltip_text = "The repository dd commands run in, its branch and its changes";
+	_repository_command->tooltip_text = "The document's repository, its branch and its uncommitted changes";
 	_repository_command->menu = [this]
 	{
 		std::vector<ui::command_ptr> items;
-		const auto* target = target_repository();
+		const auto* current = target_repository();
 		for (const auto& r : _repos)
 		{
 			const auto status = workspace::describe_status(r);
 			auto text = ui::escape_mnemonic(r.name);
 			if (!status.empty()) text += " \xE2\x80\x94 " + status;
-			auto item = make_ui_command(text, [this, path = r.path] { choose_repository(path); });
+			// A repository chosen here is shown in the folder browser, where its project's buttons are
+			auto item = make_ui_command(text, [this, path = r.path] { show_folder_in_files(path); });
 			item->checkable = true;
-			item->checked = target == &r;
+			item->checked = current == &r;
 			items.push_back(std::move(item));
 		}
 		if (items.empty()) items.push_back(make_ui_command("(No repository in this folder)", {}, false));
-		if (_repos.size() > 1)
-		{
-			items.push_back(make_ui_separator());
-			auto follow = make_ui_command("&Follow the Document", [this] { choose_repository({}); });
-			follow->checkable = true;
-			follow->checked = _dd_pick.is_empty();
-			items.push_back(std::move(follow));
-		}
 		items.push_back(make_ui_separator());
+		items.push_back(command_menu_item(command_id::view_toggle_changes));
 		items.push_back(make_ui_command("Refresh &Git Status", [this] { refresh_git(); }, !_repos.empty()));
 		return items;
 	};
 
-	_configuration_command = make_ui_command("Debug");
-	_configuration_command->tooltip_text = "The configuration dd builds and cleans";
-	_configuration_command->menu = [this]
+	// The file's Code Health and why, which jumps to its worst function
+	_file_health_command = make_ui_command("Health", [this]
 	{
-		return std::vector<ui::command_ptr>{command_menu_item(command_id::dd_config_debug),
-		                                    command_menu_item(command_id::dd_config_release),
-		                                    command_menu_item(command_id::dd_config_both)};
+		const auto item = active_item();
+		if (!item || !_latest_explore_model) return;
+		std::string norm = item->path.str();
+		std::ranges::replace(norm, '\\', '/');
+		if (const auto it = _latest_explore_model->path_to_file.find(norm);
+		    it != _latest_explore_model->path_to_file.end())
+		{
+			const auto& f = _latest_explore_model->files[it->second];
+			if (f.worst_fn_line > 0) open_location(f.path, static_cast<int>(f.worst_fn_line) - 1, 0);
+			else
+			{
+				_explore_focus_file = f.path;
+				make_explore_view();
+				_explore_view->set_lens(explore::lens::dependencies);
+				_explore_view->set_dep_scope(explore::dep_scope::active_file);
+				show_explore(true);
+			}
+		}
+	});
+	_file_health_command->tooltip_text = "The file's Code Health \xE2\x80\x94 click to go to its most complex function";
+
+	// The caret's place, which opens Go to Line
+	_cursor_command = make_ui_command("Ln 1, Col 1", [this] { open_address(nullptr, ":"); });
+	_cursor_command->tooltip_text = "Go to Line (Ctrl+G)";
+
+	// The code view's two modes: navigating, its names links a click follows, and editing
+	_navigate_command = make_ui_command("Navigate", [this]
+	{
+		if (!navigating()) set_navigating(true);
+	});
+	_navigate_command->icon = icon_index::navigate;
+	_navigate_command->toolbar_text = "Navigate";
+	_navigate_command->checkable = true;
+	_navigate_command->tooltip_text = "Navigate the code: a name that leads somewhere is a link a click follows, a "
+									  "right-click offers where else it goes, and the text does not change "
+									  "(Ctrl+Shift+E switches)";
+	_edit_command = make_ui_command("Edit", [this]
+	{
+		if (navigating()) set_navigating(false);
+	});
+	_edit_command->icon = icon_index::edit;
+	_edit_command->toolbar_text = "Edit";
+	_edit_command->checkable = true;
+	_edit_command->tooltip_text = "Edit the code (Ctrl+Shift+E switches)";
+
+	// The editor's options: Word Wrap, the file's changes, and its zoom
+	_wrap_command = make_ui_command("Wrap", [this] { toggle_word_wrap(); });
+	_wrap_command->icon = icon_index::word_wrap;
+	_wrap_command->toolbar_text = "Wrap";
+	_wrap_command->checkable = true;
+	_wrap_command->tooltip_text = "Toggle Word Wrap (Alt+Z)";
+
+	_diff_toggle_command = make_ui_command("Diff", [this]
+	{
+		record_location();
+		if (_changes_shown) close_changes();
+		else if (const auto item = active_item()) show_changes(item);
+	});
+	_diff_toggle_command->icon = icon_index::changes;
+	_diff_toggle_command->checkable = true;
+	_diff_toggle_command->tooltip_text = "The file's changes since the checkpoint, side by side, or the editor again";
+
+	_zoom_command = make_ui_command("100%");
+	_zoom_command->toolbar_text = "100%";
+	_zoom_command->tooltip_text = "Editor zoom level";
+	_zoom_command->menu = [this]
+	{
+		return std::vector<ui::command_ptr>{
+			command_menu_item(command_id::view_zoom_in),
+			command_menu_item(command_id::view_zoom_out),
+			command_menu_item(command_id::view_zoom_reset),
+		};
 	};
 
 	const ui::toolbar_styles plain;
-	// First, the folder dde works on: its name, and a menu to open another
-	_folder_command = make_ui_command("Open Folder");
-	_folder_command->icon = icon_index::open_folder;
-	_folder_command->tooltip_text = "Open a folder to work in";
-	_folder_command->menu = [this]
-	{
-		return build_folder_menu();
-	};
-	_folder_bar = ui::make_toolbar(plain, {_folder_command});
 	_repository_bar = ui::make_toolbar(plain, {_repository_command});
-	_configuration_bar = ui::make_toolbar(plain, {_configuration_command});
-	_status_bar = std::make_shared<ui::status_bar>();
-	_status_bar->leading({{_folder_bar}, {_repository_bar}});
-	_status_bar->trailing({{_configuration_bar}});
+	_file_health_bar = ui::make_toolbar(plain, {_file_health_command});
+	_mode_bar = ui::make_toolbar(plain, {_navigate_command, _edit_command});
+	_cursor_bar = ui::make_toolbar(plain, {_cursor_command});
+	_view_options_bar = ui::make_toolbar(plain, {_wrap_command, _diff_toggle_command, _zoom_command});
+	_status_bar = std::make_unique<ui::status_bar>();
+	sync_status_bar_layout(true);
+}
+
+// The status bar reports: in Explore, what the lens's hover says, Explore's own header holding its options
+void app_state::sync_status_bar_layout(const bool force)
+{
+	if (!_status_bar) return;
+	const bool exp = _explore_shown && _explore_view != nullptr;
+	if (!force && exp == _status_bar_explore_mode) return;
+	_status_bar_explore_mode = exp;
+	if (!exp)
+	{
+		_status_bar->leading({{_repository_bar.get()}});
+		_status_bar->trailing({{_file_health_bar.get(), 0, true},
+		                       {_mode_bar.get()},
+		                       {_cursor_bar.get(), 0, true},
+		                       {_view_options_bar.get(), 0, true}});
+	}
+	else
+	{
+		_status_bar->leading({{_repository_bar.get()}});
+		_status_bar->trailing({});
+	}
+	if (_frame) _frame->layout();
 }
 
 std::vector<ui::command_ptr> app_state::build_folder_menu()
@@ -235,7 +377,7 @@ std::vector<ui::command_ptr> app_state::build_folder_menu()
 	if (root && !root->path.is_empty())
 	{
 		items.push_back(make_ui_separator());
-		auto reveal = make_ui_command(std::string(reveal_menu_text), [root] { reveal_item(root); });
+		auto reveal = make_ui_command(std::string(reveal_menu_text()), [root] { reveal_item(root); });
 		reveal->icon = icon_index::reveal;
 		items.push_back(std::move(reveal));
 		auto copy = make_ui_command("Copy &Path", [this, root] { copy_item_path(root, false); });
@@ -262,7 +404,7 @@ void app_state::open_main_menu()
 		const auto corner = _frame->client_to_screen({_frame->client_extent().cx, 0});
 		bounds = {corner.x - 1, corner.y, corner.x, corner.y + 1};
 	}
-	track_menu(_frame, bounds, main_menu());
+	track_menu(window(), bounds, main_menu());
 }
 
 void app_state::set_full_screen(const bool full)
@@ -281,18 +423,13 @@ void app_state::update_bars()
 	{
 		const auto root = root_item();
 		const auto open = root && !root->path.is_empty();
-		// A drive's root has no name of its own, so it shows as its path
 		auto text = !open ? std::string("Open Folder") : std::string(root->path.name().sv());
 		if (text.empty()) text = root->path.str();
 		_folder_command->text = text;
+		// Icon-only button in the Title Bar beside Back/Forward; tooltip names the current folder.
 		_folder_command->tooltip_text =
-			open ? std::format("{}\nThe folder dde works in: open another, or one opened before", root->path.str())
+			open ? std::format("{}\nOpen another folder or switch recent workspaces", root->path.str())
 			     : std::string("Open a folder to work in");
-		if (std::exchange(_folder_command->toolbar_text, text) != text)
-		{
-			if (_folder_bar) _folder_bar->update_button_state(true, true);
-			resized = true;
-		}
 	}
 
 	if (_repository_command)
@@ -300,18 +437,19 @@ void app_state::update_bars()
 		const auto* target = target_repository();
 		auto text = target           ? target->name
 		            : _repos.empty() ? std::string("No repository")
-		                             : std::string("No repository chosen");
+		                             : std::format("{} repositories", _repos.size());
 		if (target)
 			if (const auto status = workspace::describe_status(*target); !status.empty()) text += "  " + status;
 		_repository_command->text = text;
 		if (std::exchange(_repository_command->toolbar_text, std::move(text)) != _repository_command->text)
 		{
-			// The button is measured for its text, so new text is a new size
 			if (_repository_bar) _repository_bar->update_button_state(true, true);
 			resized = true;
 		}
 	}
 
+	sync_sidebar_nav();
+	sync_status_bar_layout();
 	resized |= refresh_bar_states(false);
 	update_status();
 	if (resized && _frame) _frame->layout();
@@ -322,8 +460,6 @@ bool app_state::refresh_bar_states(const bool relayout)
 	auto changed = false;
 	auto resized = false;
 
-	// The buttons' states are the table's, and a dimmed button says why. The table's predicates are asked first, so a
-	// button is brought up to date - and why it is dimmed worked out - only as it changes
 	for (const auto& command : _bar_commands)
 	{
 		const auto* def = get_commands().find(command->id);
@@ -337,28 +473,184 @@ bool app_state::refresh_bar_states(const bool relayout)
 		changed = true;
 	}
 
-	if (_configuration_command)
+	// View-specific Code status bar items: active file health, cursor position, wrap, diff toggle, zoom.
+	if (!_explore_shown)
 	{
-		const std::string_view text = _dd_config == "both"      ? "Debug and Release"
-		                              : _dd_config == "release" ? "Release"
-		                                                        : "Debug";
-		if (_configuration_command->toolbar_text != text)
+		if (_file_health_command)
 		{
-			_configuration_command->toolbar_text = text;
-			resized = true;
+			std::string htext;
+			std::string htip = "Active file Code Health";
+			const auto item = active_item();
+			if (item && !item->is_folder && _latest_explore_model)
+			{
+				std::string norm = item->path.str();
+				std::ranges::replace(norm, '\\', '/');
+				if (const auto it = _latest_explore_model->path_to_file.find(norm);
+				    it != _latest_explore_model->path_to_file.end())
+				{
+					const auto& f = _latest_explore_model->files[it->second];
+					if (code::is_code_category(f.cat))
+					{
+						// The score with its biggest reason, so the colour is never all there is to go on
+						const auto why = explore::compute_health_breakdown(f);
+						std::string reason;
+						float biggest = 0.25f;
+						const auto consider = [&](const float penalty, std::string text)
+						{
+							if (penalty > biggest)
+							{
+								biggest = penalty;
+								reason = std::move(text);
+							}
+						};
+						consider(why.complexity, std::format("cx {} {}", f.max_complexity, f.worst_fn_name));
+						consider(why.nesting, std::format("nesting {}", f.max_nesting));
+						consider(why.size, code::format_bytes(f.bytes));
+						consider(why.coupling, std::format("{} imports", f.out_degree));
+						consider(why.cycle, "in a cycle");
+						consider(why.duplication, std::format("{} duplicate blocks", f.duplicate_blocks));
+						htext = reason.empty() ? std::format("Health {:.1f}", f.health_score)
+						                       : std::format("Health {:.1f} \xC2\xB7 {}", f.health_score, reason);
+						htip = !f.worst_fn_name.empty()
+						           ? std::format("{} \xC2\xB7 worst: {} (cx {}, L{}) \xE2\x80\x94 click to go there",
+						                         f.rel_path, f.worst_fn_name, f.max_complexity, f.worst_fn_line)
+						           : std::format("{} \xC2\xB7 Health {:.1f}/10 \xE2\x80\x94 click for its dependencies",
+						                         f.rel_path, f.health_score);
+						if (f.in_review && f.complexity_delta != 0)
+							htip += std::format("\nComplexity {:+} since {}", f.complexity_delta,
+							                    _checkpoint ? "the checkpoint" : "HEAD");
+					}
+				}
+			}
+			_file_health_command->tooltip_text = std::move(htip);
+			if (_file_health_command->toolbar_text != htext)
+			{
+				_file_health_command->toolbar_text = htext;
+				_file_health_command->text = htext.empty() ? std::string("Health") : htext;
+				resized = true;
+			}
 		}
-		if (_configuration_command->enable != dd_available())
+
+		if (_cursor_command)
 		{
-			_configuration_command->enable = dd_available();
-			changed = true;
+			std::string ctext;
+			if (const auto& d = doc(); d && !_changes_shown)
+			{
+				const auto pos = d->cursor_pos();
+				ctext = std::format("Ln {}, Col {}", pos.y + 1, pos.x + 1);
+			}
+			if (_cursor_command->toolbar_text != ctext)
+			{
+				_cursor_command->toolbar_text = ctext;
+				_cursor_command->text = ctext.empty() ? std::string("Line") : ctext;
+				resized = true;
+			}
+		}
+
+		if (_wrap_command)
+		{
+			const bool can_wrap = is_edit_text(get_mode()) && !_changes_shown;
+			const std::string wtext = can_wrap ? std::string("Wrap") : std::string{};
+			if (_wrap_command->toolbar_text != wtext)
+			{
+				_wrap_command->toolbar_text = wtext;
+				resized = true;
+			}
+			if (_wrap_command->checked != _word_wrap || _wrap_command->enable != can_wrap)
+			{
+				_wrap_command->checked = _word_wrap;
+				_wrap_command->enable = can_wrap;
+				changed = true;
+			}
+		}
+
+		// The code view's mode, which only the editor has: the changes and the previews are read alone
+		for (auto* const mode : {&_navigate_command, &_edit_command})
+		{
+			if (!*mode) continue;
+			const bool usable = is_edit_text(get_mode()) && !_changes_shown;
+			const bool on = (mode == &_navigate_command) == _navigating;
+			if ((*mode)->checked != on || (*mode)->enable != usable)
+			{
+				(*mode)->checked = on;
+				(*mode)->enable = usable;
+				changed = true;
+			}
+		}
+
+		if (_diff_toggle_command)
+		{
+			const auto item = active_item();
+			bool dirty = false;
+			if (item && shows_changes_of(item))
+			{
+				if (const int ri = workspace::repository_of(_repos, item->path); ri >= 0)
+				{
+					const auto& r = _repos[static_cast<size_t>(ri)];
+					if (r.status_known)
+					{
+						auto rel = item->path.str().substr(r.path.str().size());
+						std::ranges::replace(rel, '\\', '/');
+						while (!rel.empty() && rel.front() == '/') rel.erase(0, 1);
+						dirty = std::ranges::any_of(r.status.files,
+						                            [&](const auto& f) { return core::icmp(f.path, rel) == 0; });
+					}
+				}
+			}
+			const bool has_diff = _changes_shown || dirty;
+			const std::string dtext = has_diff ? (_changes_shown ? std::string("Source") : std::string("Diff"))
+			                                   : std::string{};
+			if (_diff_toggle_command->toolbar_text != dtext)
+			{
+				_diff_toggle_command->toolbar_text = dtext;
+				resized = true;
+			}
+			if (_diff_toggle_command->checked != _changes_shown || _diff_toggle_command->enable != has_diff)
+			{
+				_diff_toggle_command->checked = _changes_shown;
+				_diff_toggle_command->enable = has_diff;
+				changed = true;
+			}
+		}
+
+		if (_zoom_command)
+		{
+			const auto usual = std::max(1, ui::view_theme{}.text_font_height);
+			const int pct = std::max(25, (_styles.text_font_height * 100 + usual / 2) / usual);
+			const auto ztext = std::format("{}%", pct);
+			if (_zoom_command->toolbar_text != ztext)
+			{
+				_zoom_command->toolbar_text = ztext;
+				_zoom_command->text = ztext;
+				resized = true;
+			}
 		}
 	}
 
-	resized |= ui::update_caption_commands(_caption_commands, _frame);
+	if (_review_command)
+	{
+		int unreviewed = 0;
+		if (_review)
+			for (const auto& f : _review->files)
+				if (!is_file_reviewed(f.path)) ++unreviewed;
+		const auto text = unreviewed > 0 ? std::format("Review {}", unreviewed) : std::string{};
+		if (_review_command->toolbar_text != text)
+		{
+			_review_command->toolbar_text = text;
+			_review_command->tooltip_text =
+				unreviewed > 0
+					? std::format("{} files changed since the checkpoint are left to review (Ctrl+Shift+G)", unreviewed)
+					: std::string("Nothing left to review (Ctrl+Shift+G)");
+			resized = true;
+		}
+	}
+
+	resized |= ui::update_caption_commands(_caption_commands, window());
 
 	if (changed || resized)
-		for (const auto& bar : {_history_bar, _history_compact, _actions_bar, _actions_compact, _caption_bar,
-		                        _folder_bar, _repository_bar, _configuration_bar})
+		for (auto* const bar : {_history_bar.get(), _history_compact.get(), _actions_bar.get(), _actions_compact.get(),
+		                        _caption_bar.get(), _repository_bar.get(), _file_health_bar.get(), _mode_bar.get(),
+		                        _cursor_bar.get(), _view_options_bar.get()})
 			if (bar) bar->update_button_state(resized, resized);
 
 	if (resized && relayout && _frame) _frame->layout();
@@ -369,20 +661,48 @@ void app_state::update_status()
 {
 	if (!_status_bar) return;
 
-	if (tools_busy())
+	if (_explore_shown && _explore_view)
 	{
-		const auto progress = _tools->progress();
-		_status_bar->text(progress.empty() ? _status_text : std::format("{}  {}", _status_text, progress));
-		const auto fraction = progress_fraction(progress);
-		_status_bar->progress(fraction ? fraction : std::optional<double>(-1.0));
+		_status_bar->text(_explore_view->status_text());
+		_status_bar->progress(std::nullopt);
 	}
 	else
 	{
-		_status_bar->text(_status_text);
+		// What the application has to say: a match found, where a jump went, why something cannot be done
+		_status_bar->text(_message_bar_text);
 		_status_bar->progress(std::nullopt);
 	}
 
 	if (_frame) _frame->invalidate(_status_bar->bounds);
+}
+
+std::string app_state::active_symbol_at_caret() const
+{
+	if (!_cpp_index || _explore_shown || _changes_shown) return {};
+	const auto item = active_item();
+	const auto& d = doc();
+	if (!item || item->is_folder || !d || d->empty()) return {};
+	const auto fid = _cpp_index->find_file(item->path.str());
+	if (fid == 0) return {};
+
+	const uint32_t line = static_cast<uint32_t>(std::max(0, d->cursor_pos().y));
+	const auto syms = _cpp_index->in_file(fid);
+	const cpp::symbol* best = nullptr;
+	uint32_t best_span = std::numeric_limits<uint32_t>::max();
+	for (const auto& s : syms)
+	{
+		if (s.line <= line && s.end_line >= line && s.end_line > s.line)
+		{
+			const uint32_t span = s.end_line - s.line;
+			if (span < best_span)
+			{
+				best_span = span;
+				best = &s;
+			}
+		}
+	}
+	if (!best) return {};
+	return std::string(_cpp_index->name_of(*best));
 }
 
 void app_state::update_breadcrumbs()
@@ -391,12 +711,57 @@ void app_state::update_breadcrumbs()
 
 	std::vector<ui::breadcrumbs::crumb> crumbs;
 	_crumb_paths.clear();
+	_crumb_explore_nodes.clear();
+	_crumb_has_symbol = false;
 
 	const auto root = root_item() ? root_item()->path : core::file_path{};
+
+	// In Explore mode, the Navigation Address Bar reflects the Explore lens and zoomed folder path!
+	if (_explore_shown && _explore_view)
+	{
+		const std::string root_lbl =
+			root.is_empty() ? std::string("Workspace")
+			                : (root.name().sv().empty() ? root.str() : std::string(root.name().sv()));
+		crumbs.push_back({root_lbl});
+		_crumb_paths.push_back(root);
+		_crumb_explore_nodes.push_back(0); // clicking root zooms to workspace root
+
+		const auto lens = _explore_view->active_lens();
+		const char* lens_name = lens == explore::lens::changes        ? "Changes"
+		                        : lens == explore::lens::dependencies ? "Dependencies"
+		                        : lens == explore::lens::hotspots     ? "Hotspots"
+		                        : lens == explore::lens::trends       ? "Trends"
+		                                                              : "Map";
+		crumbs.push_back({std::format("Explore · {}", lens_name)});
+		_crumb_paths.push_back(root);
+		_crumb_explore_nodes.push_back(-2); // lens switcher
+
+		for (const auto& [name, node_idx] : _explore_view->zoom_crumbs())
+		{
+			crumbs.push_back({name});
+			_crumb_paths.push_back(root);
+			_crumb_explore_nodes.push_back(static_cast<int32_t>(node_idx));
+		}
+		if (lens == explore::lens::dependencies && _explore_view->active_dep_scope() == explore::dep_scope::active_file)
+		{
+			const auto& focus = !_explore_focus_file.is_empty()
+			                        ? _explore_focus_file
+			                        : (active_item() ? active_item()->path : core::file_path{});
+			if (!focus.is_empty())
+			{
+				crumbs.push_back({std::string(focus.name().sv())});
+				_crumb_paths.push_back(focus);
+				_crumb_explore_nodes.push_back(-1);
+			}
+		}
+
+		_breadcrumbs->crumbs(std::move(crumbs));
+		return;
+	}
+
 	const auto item = active_item();
 	const auto path = item && !item->path.is_empty() ? item->path : core::file_path{};
 
-	// The parts of a path from a folder down, each with the folder or file it names
 	const auto add_parts = [&](core::file_path folder, const std::string_view relative)
 	{
 		size_t start = 0;
@@ -410,6 +775,7 @@ void app_state::update_breadcrumbs()
 				folder = folder.is_empty() ? core::file_path{part} : core::folder_path{folder.str()}.combine_file(part);
 				crumbs.push_back({std::string(part)});
 				_crumb_paths.push_back(folder);
+				_crumb_explore_nodes.push_back(-1);
 			}
 			start = end + 1;
 		}
@@ -417,20 +783,30 @@ void app_state::update_breadcrumbs()
 
 	if (!root.is_empty() && (path.is_empty() || workspace::contains(root, path)))
 	{
-		// A drive's root has no name of its own
 		crumbs.push_back({root.name().sv().empty() ? root.str() : std::string(root.name().sv())});
 		_crumb_paths.push_back(root);
+		_crumb_explore_nodes.push_back(-1);
 		if (!path.is_empty() && path != root) add_parts(root, std::string_view(path.str()).substr(root.str().size()));
 	}
 	else if (!path.is_empty())
 	{
-		// A document outside the folder: its own path from the top
 		const auto text = path.str();
 		const auto first = text.find_first_of("\\/");
 		const auto top = first == std::string::npos ? text : text.substr(0, first + 1);
 		crumbs.push_back({core::is_path_sep(top.back()) ? top.substr(0, top.size() - 1) : top});
 		_crumb_paths.push_back(core::file_path{top});
+		_crumb_explore_nodes.push_back(-1);
 		if (first != std::string::npos) add_parts(core::file_path{top}, std::string_view(text).substr(first + 1));
+	}
+
+	// Append active symbol crumb in Code view so the Address Bar reflects full symbol-level navigation!
+	_last_crumb_symbol = active_symbol_at_caret();
+	if (!_last_crumb_symbol.empty() && item && !item->is_folder)
+	{
+		crumbs.push_back({_last_crumb_symbol});
+		_crumb_paths.push_back(item->path);
+		_crumb_explore_nodes.push_back(-1);
+		_crumb_has_symbol = true;
 	}
 
 	_breadcrumbs->crumbs(std::move(crumbs));
@@ -440,11 +816,29 @@ void app_state::breadcrumb_pressed(const size_t index)
 {
 	if (index >= _crumb_paths.size()) return;
 
+	// Explore breadcrumb navigation: zoom directly to ancestor node, or cycle/open quick-open.
+	if (_explore_shown && _explore_view && index < _crumb_explore_nodes.size())
+	{
+		const int32_t node = _crumb_explore_nodes[index];
+		if (node >= 0)
+		{
+			_explore_view->zoom_to_node(static_cast<uint32_t>(node));
+			return;
+		}
+		if (node == -2)
+		{
+			const auto next = static_cast<explore::lens>((static_cast<int>(_explore_view->active_lens()) + 1) % 4);
+			_explore_view->set_lens(next);
+			return;
+		}
+	}
+
 	const auto& path = _crumb_paths[index];
 	const auto item = active_item();
 
-	// The document's own part lists what is in it; a folder's lists what the folder holds
-	if (item && !item->is_folder && path == item->path) open_address(nullptr, "@");
+	// Clicking either the document crumb or the live symbol crumb opens '@' symbol outline!
+	if ((_crumb_has_symbol && index + 1 == _crumb_paths.size()) || (item && !item->is_folder && path == item->path))
+		open_address(nullptr, "@");
 	else open_address(quick_open::folder_pick(*this, path), {});
 }
 
@@ -472,42 +866,37 @@ void app_state::open_address(const ui::completion_provider_ptr& provider, const 
 void app_state::address_ended(const ui::completion_box::end_reason reason)
 {
 	// After the key that ended it is handled, the edit leaves the bar, unless what was chosen opened the box again
-	_executor.foreground([weak = weak_from_this(), reason, back = _address_return]
+	_executor.foreground(_scope.guard([this, reason, back = _address_return]
 	{
-		const auto self = weak.lock();
-		if (!self || (self->_address && self->_address->active())) return;
+		if (_address && _address->active()) return;
 
-		if (self->_title_bar && self->_title_bar->address() != self->_breadcrumbs)
+		if (_title_bar && _title_bar->address() != _breadcrumbs.get())
 		{
-			self->_title_bar->address(self->_breadcrumbs);
-			if (self->_frame) self->_frame->layout();
+			_title_bar->address(_breadcrumbs.get());
+			if (_frame) _frame->layout();
 		}
 
-		if (reason != ui::completion_box::end_reason::focus_lost && self->_focus == view_focus::address)
-			self->set_focus(back);
-	});
+		if (reason != ui::completion_box::end_reason::focus_lost && _focus == view_focus::address) set_focus(back);
+	}));
 }
 
-bool app_state::dispatch_key(const char32_t key, const platform::key_state keys)
+bool app_state::dispatch_key(const platform::key key, const platform::key_state keys)
 {
 	// The table's chords first, then its accelerators; a disabled command leaves its key to the control with the
 	// keyboard, as a disabled menu item does
 	return get_commands().set().key(key, keys);
 }
 
-bool app_state::key_down(const char32_t key, const platform::key_state keys)
+bool app_state::key_down(const platform::key key, const platform::key_state keys)
 {
 	if (_frame)
 	{
-		const auto focused = _frame->focused_control();
-		if (focused == std::static_pointer_cast<ui::control>(_doc_view)) _focus = view_focus::text;
-		else if (_diff_view && focused == std::static_pointer_cast<ui::control>(_diff_view)) _focus = view_focus::diff;
-		else if (focused == std::static_pointer_cast<ui::control>(_output_view)) _focus = view_focus::output;
-		else if (focused == std::static_pointer_cast<ui::control>(_files_view) ||
-		         focused == std::static_pointer_cast<ui::control>(_search_view))
+		auto* const focused = _frame->focused_control();
+		if (focused == _doc_view.get()) _focus = view_focus::text;
+		else if (_diff_view && focused == _diff_view.get()) _focus = view_focus::diff;
+		else if (focused == _files_view.get() || focused == _search_view.get() || focused == _changes_view.get())
 			_focus = view_focus::list;
-		else if (_address && focused == std::static_pointer_cast<ui::control>(_address->edit()))
-			_focus = view_focus::address;
+		else if (_address && focused == _address->edit()) _focus = view_focus::address;
 		_last_focus = _focus;
 	}
 
@@ -524,7 +913,6 @@ void app_state::tick()
 {
 	_tooltips.tick();
 
-	// The pill slides while how far dd has got is unknown
 	if (_status_bar && _status_bar->animating() && _frame) _frame->invalidate(_status_bar->text_bounds());
 }
 
@@ -561,5 +949,25 @@ bool app_state::is_caption_area(const core::pointi loc) const
 
 void app_state::command_hover(const ui::command_ptr& c, const core::recti window_bounds)
 {
-	_tooltips.hover(_frame, c, window_bounds);
+	_tooltips.hover(window(), c, window_bounds);
+}
+
+bool app_state::on_event(const ui::frame_event& event)
+{
+	return ui::dispatch(event, [this](const ui::tick_event&) { tick(); }, [this](const ui::activate_event& e)
+	{ activate(e.is_active); }, [this](const ui::command_hover_event& e) { command_hover(e.command, e.window_bounds); },
+	                    [this](const ui::destroy_event&) { on_window_destroy(); },
+	                    [this](const ui::focus_changed_event& e) { focus_changed(e.has_focus, e.child); },
+	                    [this](const ui::key_event& e) -> bool { return key_down(e.key, e.keys); });
+}
+
+void app_state::show_folder_in_files(const core::file_path& path)
+{
+	const auto found = find_item_recursively(root_item(), path);
+	if (!found || !_files_view) return;
+	if (_changes_panel) set_changes_panel(false);
+	if (is_search(get_mode())) set_mode(with_search(get_mode(), false));
+	_files_view->populate();
+	_files_view->select_index_item(found);
+	set_focus(view_focus::list);
 }

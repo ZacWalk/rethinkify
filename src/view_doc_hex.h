@@ -5,7 +5,7 @@
 using hex_doc_view = ui::hex_view;
 // app_events is at once the view's host, its theme and its context, so every view
 // in this application is built from one object.
-inline std::shared_ptr<hex_doc_view> make_hex_doc_view(app_events& events)
+inline std::unique_ptr<hex_doc_view> make_hex_doc_view(app_events& events)
 {
-	return std::make_shared<hex_doc_view>(events, events.styles(), &events);
+	return std::make_unique<hex_doc_view>(events, events.styles(), events);
 }

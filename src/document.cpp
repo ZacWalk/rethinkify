@@ -44,7 +44,7 @@ static std::vector<uint8_t> transcode_utf16_to_utf8(const std::vector<uint8_t>& 
 	std::wstring wide(chars, L'\0');
 	const auto* src = reinterpret_cast<const uint16_t*>(data.data() + start);
 
-	for (size_t i = 0; i < chars; i++) wide[i] = static_cast<wchar_t>(is_be ? _byteswap_ushort(src[i]) : src[i]);
+	for (size_t i = 0; i < chars; i++) wide[i] = static_cast<wchar_t>(is_be ? std::byteswap(src[i]) : src[i]);
 
 	std::string utf8;
 	utf8 = platform::utf16_to_utf8(wide);
@@ -330,7 +330,7 @@ file_lines_info iterate_file_lines(const platform::file_ptr& handle,
 			for (; pos < read_len; pos++)
 			{
 				auto c = buffer16[pos];
-				if (is_be) c = _byteswap_ushort(c);
+				if (is_be) c = std::byteswap(c);
 
 				if (pending_lead != 0)
 				{
@@ -382,16 +382,6 @@ file_lines_info iterate_file_lines(const platform::file_ptr& handle,
 	return info;
 }
 
-static core::file_path temp_file_path()
-{
-	return platform::temp_file(".dde");
-}
-
-static std::string last_error_message()
-{
-	return std::string("The file operation failed.");
-}
-
 bool document::save_to_file(const core::file_path& path, const line_endings nCrlfStyle /*= CRLF_STYLE_AUTOMATIC*/,
                             const bool bClearModifiedFlag /*= true*/) const
 {
@@ -401,7 +391,8 @@ bool document::save_to_file(const core::file_path& path, const line_endings nCrl
 	// destroy the rest
 	if (_read_only || _is_truncated) return false;
 
-	const auto tempPath = temp_file_path();
+	// The final rename is atomic only within the destination filesystem.
+	const auto tempPath = platform::temp_file(".rethinkify", path.folder());
 	std::ofstream stream(platform::to_stream_path(tempPath), std::ios::binary);
 
 	if (stream)
@@ -477,9 +468,15 @@ bool document::save_to_file(const core::file_path& path, const line_endings nCrl
 
 		stream.close();
 
-		if (stream.fail()) return false;
+		if (stream.fail())
+		{
+			platform::delete_file(tempPath);
+			platform::show_error(std::format("Could not write {}", path.str()));
+			return false;
+		}
 
-		success = platform::replace_file(path, tempPath).success();
+		const auto replaced = platform::replace_file(path, tempPath);
+		success = replaced.success();
 
 		if (success && bClearModifiedFlag)
 		{
@@ -491,9 +488,11 @@ bool document::save_to_file(const core::file_path& path, const line_endings nCrl
 		if (!success)
 		{
 			// The failed atomic replace leaves the original intact; report the failure instead of clearing edits.
-			platform::show_error(last_error_message());
+			platform::delete_file(tempPath);
+			platform::show_error(std::format("Could not save {}: {}", path.str(), replaced.error_message));
 		}
 	}
+	else platform::show_error(std::format("Could not stage {}", path.str()));
 
 	return success;
 }
@@ -637,14 +636,9 @@ namespace
 	class json_checker
 	{
 	public:
-		explicit json_checker(const std::vector<json_token>& tokens) : _tokens(tokens)
-		{
-		}
+		explicit json_checker(const std::vector<json_token>& tokens) : _tokens(tokens) {}
 
-		bool check()
-		{
-			return value(0) && !next();
-		}
+		bool check() { return value(0) && !next(); }
 
 	private:
 		static constexpr int max_depth = 512;

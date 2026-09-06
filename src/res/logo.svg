@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <title>Rethinkify</title>
+  <defs>
+    <linearGradient id="rim" x1="4" y1="4" x2="96" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#707c8e"/>
+      <stop offset="1" stop-color="#38404e"/>
+    </linearGradient>
+    <linearGradient id="bg" x1="10" y1="8" x2="90" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#222730"/>
+      <stop offset="1" stop-color="#15181f"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="24" y1="18" x2="72" y2="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#62b8ff"/>
+      <stop offset="1" stop-color="#2a7ae8"/>
+    </linearGradient>
+    <linearGradient id="orange-leg" x1="48" y1="56" x2="75" y2="79" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffa848"/>
+      <stop offset="1" stop-color="#eb6624"/>
+    </linearGradient>
+    <radialGradient id="orange-dot" cx="49" cy="36.5" r="9" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffc668"/>
+      <stop offset="1" stop-color="#f2722a"/>
+    </radialGradient>
+  </defs>
+  <rect x="4" y="4" width="92" height="92" rx="22" fill="url(#rim)"/>
+  <rect x="7.5" y="7.5" width="85" height="85" rx="19" fill="url(#bg)"/>
+  <line x1="53" y1="55" x2="73" y2="77" stroke="url(#orange-leg)" stroke-width="12" stroke-linecap="round"/>
+  <line x1="42" y1="54" x2="56" y2="54" stroke="#1b1f27" stroke-width="17.5" stroke-linecap="round"/>
+  <path d="M28 77 V23 H52 A15.5 15.5 0 0 1 52 54 H44" fill="none" stroke="url(#blue)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="50.5" cy="38.5" r="5.5" fill="url(#orange-dot)"/>
+</svg>

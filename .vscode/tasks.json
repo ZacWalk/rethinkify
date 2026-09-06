@@ -1,60 +1,102 @@
 {
-    "version": "2.0.0",
-    "tasks": [
-        {
-            "label": "Build dde",
-            "type": "shell",
-            "command": "pwsh",
-            "args": [
-                "-NoProfile",
-                "-File",
-                "${workspaceFolder}/dd.ps1",
-                "build",
-                "debug"
-            ],
-            "options": { "cwd": "${workspaceFolder}" },
-            "group": {
-                "kind": "build",
-                "isDefault": true
-            },
-            "problemMatcher": "$msCompile",
-            "detail": "Debug CMake + Ninja build via pinned dd"
-        },
-        {
-            "label": "Build dde (Release)",
-            "type": "shell",
-            "command": "pwsh",
-            "args": [
-                "-NoProfile",
-                "-File",
-                "${workspaceFolder}/dd.ps1",
-                "build",
-                "release"
-            ],
-            "options": { "cwd": "${workspaceFolder}" },
-            "group": "build",
-            "problemMatcher": "$msCompile",
-            "detail": "Release CMake + Ninja build via pinned dd"
-        },
-        {
-            "label": "Test dde",
-            "type": "shell",
-            "command": "pwsh",
-            "args": [
-                "-NoProfile",
-                "-File",
-                "${workspaceFolder}/dd.ps1",
-                "test",
-                "--label",
-                "unit"
-            ],
-            "options": { "cwd": "${workspaceFolder}" },
-            "group": {
-                "kind": "test",
-                "isDefault": true
-            },
-            "problemMatcher": "$msCompile",
-            "detail": "Build and run unit tests in Debug and Release without GUI smoke tests"
-        }
-    ]
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build Rethinkify (Debug)",
+      "type": "process",
+      "command": "${workspaceFolder}/dd",
+      "args": [
+        "debug"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "windows": {
+        "command": "powershell.exe",
+        "args": [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          "${workspaceFolder}/dd.ps1",
+          "debug"
+        ],
+        "problemMatcher": [
+          "$msCompile"
+        ]
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "Build Rethinkify (Release)",
+      "type": "process",
+      "command": "${workspaceFolder}/dd",
+      "args": [
+        "release"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "windows": {
+        "command": "powershell.exe",
+        "args": [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          "${workspaceFolder}/dd.ps1",
+          "release"
+        ],
+        "problemMatcher": [
+          "$msCompile"
+        ]
+      },
+      "group": "build"
+    },
+    {
+      "label": "Test Rethinkify",
+      "type": "process",
+      "command": "${workspaceFolder}/dd",
+      "args": [
+        "test",
+        "-L",
+        "unit"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "windows": {
+        "command": "powershell.exe",
+        "args": [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          "${workspaceFolder}/dd.ps1",
+          "test",
+          "-L",
+          "unit"
+        ],
+        "problemMatcher": [
+          "$msCompile"
+        ]
+      },
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      }
+    }
+  ]
 }

@@ -8,9 +8,9 @@ using markdown_doc_view = ui::markdown_view;
 // testing. What a link means stays here, because that is application policy.
 // app_events is at once the view's host, its theme and its context, so every view
 // in this application is built from one object.
-inline std::shared_ptr<markdown_doc_view> make_markdown_doc_view(app_events& events)
+inline std::unique_ptr<markdown_doc_view> make_markdown_doc_view(app_events& events)
 {
-	auto view = std::make_shared<markdown_doc_view>(events, events.styles(), &events);
+	auto view = std::make_unique<markdown_doc_view>(events, events.styles(), events);
 	view->show_minimap(true);
 	return view;
 }

@@ -1,6 +1,8 @@
 // view_doc.h — the shared document view.
 #pragma once
-#include "view_text.h"
+#include "ui.h"
+#include "view_base.h"
+#include "document.h"
 #include "commands.h"
 #include "libdesktop/ui/views/doc_view.h"
 using doc_view = ui::doc_view;

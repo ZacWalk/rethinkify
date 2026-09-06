@@ -1,4 +1,4 @@
-// workspace.cpp — Finding the repositories in the folder dde has open, and reading git status for them.
+// workspace.cpp — Finding the repositories in the folder Rethinkify has open, and reading git status for them.
 
 #include "pch.h"
 #include "workspace.h"
@@ -44,8 +44,8 @@ namespace git
 
 	const file_status* status::find(const std::string_view path) const
 	{
-		const auto found = std::ranges::lower_bound(files, path, {}, [](const file_status& f) -> std::string_view
-		{ return f.path; });
+		const auto found = std::ranges::lower_bound(files, path, {},
+		                                            [](const file_status& f) -> std::string_view { return f.path; });
 		if (found != files.end() && found->path == path) return &*found;
 
 		// Inside an untracked folder git names only the folder, "scratch/"
@@ -56,7 +56,7 @@ namespace git
 
 	const folder_status* status::folder(const std::string_view path) const
 	{
-		const auto found = folders.find(std::string(path));
+		const auto found = folders.find(path);
 		return found == folders.end() ? nullptr : &found->second;
 	}
 
@@ -92,6 +92,11 @@ namespace git
 	void status_parser::line(const std::string_view text)
 	{
 		if (text.starts_with("# branch.head ")) _status.branch = text.substr(14);
+		else if (text.starts_with("# branch.oid "))
+		{
+			const auto oid = text.substr(13);
+			_status.head_oid = oid == "(initial)" ? std::string{} : std::string(oid);
+		}
 		else if (text.starts_with("# branch.upstream ")) _status.upstream = text.substr(18);
 		else if (text.starts_with("# branch.ab "))
 		{
@@ -144,7 +149,10 @@ namespace git
 		const auto second = first == std::string_view::npos ? first : text.find('\t', first + 1);
 		if (second == std::string_view::npos) return;
 
-		const auto count = [](const std::string_view field) { return field == "-" ? -1 : parse_count(field); };
+		const auto count = [](const std::string_view field)
+		{
+			return field == "-" ? -1 : parse_count(field);
+		};
 		_counts.push_back({unquote_path(text.substr(second + 1)), 'M', count(text.substr(0, first)),
 		                   count(text.substr(first + 1, second - first - 1))});
 	}
@@ -220,18 +228,19 @@ namespace git
 	std::vector<std::string> numstat_arguments(const core::file_path& repo)
 	{
 		auto args = read_only_prefix(repo);
-		for (const auto* arg : {"diff", "HEAD", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv",
-		                        "--no-color"})
+		for (const auto* arg :
+		     {"diff", "HEAD", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"})
 			args.emplace_back(arg);
 		return args;
 	}
 
-	std::vector<std::string> show_arguments(const core::file_path& repo, const std::string_view path)
+	std::vector<std::string> show_arguments(const core::file_path& repo, const std::string_view path,
+	                                        const std::string_view rev)
 	{
 		auto args = read_only_prefix(repo);
 		args.emplace_back("cat-file");
 		args.emplace_back("-p");
-		args.push_back(std::format("HEAD:{}", path));
+		args.push_back(std::format("{}:{}", rev, path));
 		return args;
 	}
 
@@ -297,7 +306,7 @@ namespace git
 		};
 
 		const auto args = r->counting ? numstat_arguments(r->repo) : status_arguments(r->repo);
-		r->process = spawn && !git.is_empty() ? spawn(git, args, r->repo, std::move(callbacks)) : nullptr;
+		r->process = spawn && !git.is_empty() ? spawn(git, args, r->repo, std::move(callbacks), {}) : nullptr;
 
 		if (!r->process) finished(r, -1);
 	}
@@ -347,26 +356,80 @@ namespace workspace
 			return platform::exists(path) || platform::is_directory(path);
 		}
 
-		repository make_repository(const core::file_path& path)
+		repository make_repository(const core::file_path& path, std::string display_name = {})
 		{
 			repository r;
 			r.path = path;
-			r.name = std::string(path.name().sv());
+			r.name = display_name.empty() ? std::string(path.name().sv()) : std::move(display_name);
 			r.git = exists(path, ".git");
-			read_dd(r);
+			read_cmake(r);
 			return r;
 		}
 	}
 
-	bool is_repository(const core::file_path& folder)
+	bool is_artifact_folder(const std::string_view name)
 	{
-		return !folder.is_empty() && (exists(folder, ".git") || exists(folder, "dd.ps1"));
+		static constexpr std::string_view skipped[] = {
+			".git",        ".hg",       ".svn",   "node_modules", ".venv",    "venv",     "__pycache__", ".vs",
+			".next",       ".nuxt",     ".gradle","CMakeFiles",   "_deps",    "target",   "obj",         ".corext",
+			".coral",      ".cargo",    ".cache", "x64",
+		};
+		for (const auto s : skipped)
+			if (core::icmp(name, s) == 0) return true;
+		return false;
 	}
 
-	void read_dd(repository& r)
+	bool is_repository(const core::file_path& folder)
 	{
-		r.dd_script = platform::exists(core::folder_path{r.path.str()}.combine_file("dd.ps1"));
-		r.dd = r.dd_script && platform::exists(core::folder_path{r.path.str()}.combine(".dd").combine_file("core.ps1"));
+		if (folder.is_empty()) return false;
+		if (exists(folder, ".git") || cmake::is_cmake_project(folder) || exists(folder, "Cargo.toml")) return true;
+		return false;
+	}
+
+	bool is_repository_group(const core::file_path& folder)
+	{
+		if (folder.is_empty() || is_repository(folder) || !platform::is_directory(folder)) return false;
+		for (const auto& f : platform::iterate_file_items(core::folder_path{folder.str()}, false).folders)
+		{
+			if (is_artifact_folder(f.name.sv())) continue;
+			const auto child = core::folder_path{folder.str()}.combine_file(f.name.sv());
+			if (is_repository(child)) return true;
+		}
+		return false;
+	}
+
+	void read_cmake(repository& r)
+	{
+		r.cmake = cmake::is_cmake_project(r.path);
+	}
+
+	void load_cmake(repository& r)
+	{
+		read_cmake(r);
+		if (!r.cmake)
+		{
+			r.cmake_loaded = false;
+			r.cmake_project = {};
+			return;
+		}
+		const core::folder_path f{r.path.str()};
+		const auto time = std::max({platform::file_attributes(f.combine_file("CMakePresets.json")).modified,
+		                            platform::file_attributes(f.combine_file("CMakeUserPresets.json")).modified,
+		                            platform::file_attributes(f.combine_file("CMakeLists.txt")).modified});
+		if (r.cmake_loaded && r.presets_time == time) return;
+		r.cmake_project = cmake::discover_project(r.path);
+		// What a configure wrote, read as data: the targets the Targets graph shows and the include folders F12 follows
+		if (const auto* cfg = r.cmake_project.default_configure_preset(); cfg && !cfg->binary_dir.empty())
+		{
+			const core::file_path bin{cfg->binary_dir};
+			const auto* bld = r.cmake_project.find_build_for(cfg->name);
+			r.cmake_project.targets = cmake::read_file_api_targets(bin, bld && !bld->configuration.empty()
+			                                                                ? std::string_view(bld->configuration)
+			                                                                : std::string_view(cfg->build_type));
+			r.cmake_project.include_dirs = cmake::read_compile_commands_includes(bin);
+		}
+		r.cmake_loaded = true;
+		r.presets_time = time;
 	}
 
 	std::vector<repository> find_repositories(const core::file_path& root)
@@ -382,8 +445,23 @@ namespace workspace
 
 		for (const auto& f : platform::iterate_file_items(core::folder_path{root.str()}, false).folders)
 		{
+			if (is_artifact_folder(f.name.sv())) continue;
 			const auto path = core::folder_path{root.str()}.combine_file(f.name.sv());
-			if (is_repository(path)) result.push_back(make_repository(path));
+			if (is_repository(path))
+			{
+				result.push_back(make_repository(path));
+			}
+			else
+			{
+				// Depth-2 grouping folders (e.g. C:\code\apps\*, C:\code\apps-rust\*, C:\code\sites\*)
+				for (const auto& sub : platform::iterate_file_items(core::folder_path{path.str()}, false).folders)
+				{
+					if (is_artifact_folder(sub.name.sv())) continue;
+					const auto sub_path = core::folder_path{path.str()}.combine_file(sub.name.sv());
+					if (is_repository(sub_path))
+						result.push_back(make_repository(sub_path, std::format("{}/{}", f.name.sv(), sub.name.sv())));
+				}
+			}
 		}
 
 		std::ranges::sort(result,
@@ -397,7 +475,11 @@ namespace workspace
 			return false;
 
 		for (const auto& f : platform::iterate_file_items(core::folder_path{root.str()}, false).folders)
-			if (is_repository(core::folder_path{root.str()}.combine_file(f.name.sv()))) return true;
+		{
+			if (is_artifact_folder(f.name.sv())) continue;
+			const auto path = core::folder_path{root.str()}.combine_file(f.name.sv());
+			if (is_repository(path) || is_repository_group(path)) return true;
+		}
 
 		return false;
 	}

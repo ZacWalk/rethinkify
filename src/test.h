@@ -119,3 +119,9 @@ public:
 
 // Lives in tests_cpp.cpp, which holds the C++ tooling suites
 void register_cpp_tests(tests& suite);
+// Lives in tests_review_signals.cpp: what the review finds in a change
+void register_review_signals_tests(tests& suite);
+// Lives in tests_trends.cpp: code-quality trends over git history
+void register_trends_tests(tests& suite);
+// Lives in tests_projects.cpp: projects found from manifests, and dependencies a change adds
+void register_projects_tests(tests& suite);

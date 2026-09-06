@@ -5,7 +5,7 @@
 using csv_doc_view = ui::csv_view;
 // app_events is at once the view's host, its theme and its context, so every view
 // in this application is built from one object.
-inline std::shared_ptr<csv_doc_view> make_csv_doc_view(app_events& events)
+inline std::unique_ptr<csv_doc_view> make_csv_doc_view(app_events& events)
 {
-	return std::make_shared<csv_doc_view>(events, events.styles(), &events);
+	return std::make_unique<csv_doc_view>(events, events.styles(), events);
 }

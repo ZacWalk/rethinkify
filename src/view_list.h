@@ -17,7 +17,7 @@ protected:
 	bool _has_focus = false;
 
 public:
-	explicit list_view(app_events& events) : ui::list_view(events.styles(), &events), _events(events) {}
+	explicit list_view(app_events& events) : ui::list_view(events.styles(), events), _events(events) {}
 	~list_view() override = default;
 	[[nodiscard]] bool has_focus() const { return _has_focus; }
 	[[nodiscard]] bool has_active_edit_box() const { return false; }
@@ -27,10 +27,14 @@ protected:
 	void zoom(const int delta) override { _events.on_zoom(delta, zoom_target::list); }
 	// Choosing a row here means "I have found it" — the editor takes focus next.
 	void on_item_activated() override { _events.set_focus(view_focus::text); }
-	void on_focus(bool focused, bool select_all) override
+	bool on_event(const ui::control_event& event) override
 	{
-		_has_focus = focused;
-		if (focused) _events.set_focus(view_focus::list);
-		ui::list_view::on_focus(focused, select_all);
+		return ui::dispatch_or(event, [this](const ui::control_event& e) { return ui::list_view::on_event(e); },
+		                       [this](const ui::focus_event& e)
+		{
+			_has_focus = e.focused;
+			if (e.focused) _events.set_focus(view_focus::list);
+			ui::list_view::on_event(e);
+		});
 	}
 };
