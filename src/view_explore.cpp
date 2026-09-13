@@ -59,6 +59,12 @@ void explore_view::set_model(explore::model_ptr model)
 
 	_model = std::move(model);
 	_zoom_node = 0;
+	// A folder asked for before the model had it, else the one zoomed into before
+	if (!_pending_zoom.empty())
+	{
+		prev_zoom_rel = std::exchange(_pending_zoom, {});
+		prev_root = _model ? _model->root_path : core::file_path{};
+	}
 	if (_model && !prev_zoom_rel.empty() && _model->root_path == prev_root)
 	{
 		for (uint32_t i = 1; i < static_cast<uint32_t>(_model->tree.size()); ++i)
@@ -151,6 +157,7 @@ void explore_view::zoom_to_node(const uint32_t node_index)
 {
 	if (!_model || node_index >= _model->tree.size()) return;
 	if (_model->tree[node_index].file_id >= 0) return; // leaves open files rather than zooming
+	_pending_zoom.clear();
 	_zoom_node = node_index;
 	_tiles_model = nullptr;
 	clear_hover();
@@ -166,6 +173,7 @@ void explore_view::zoom_to_node(const uint32_t node_index)
 
 void explore_view::zoom_out()
 {
+	_pending_zoom.clear();
 	if (!_model || _zoom_node == 0 || _zoom_node >= _model->tree.size()) return;
 	const auto parent = _model->tree[_zoom_node].parent;
 	_zoom_node = parent >= 0 ? static_cast<uint32_t>(parent) : 0u;
@@ -180,6 +188,37 @@ std::string explore_view::zoom_path() const
 	if (!_model || _zoom_node >= _model->tree.size()) return {};
 	const auto& n = _model->tree[_zoom_node];
 	return n.rel_path.empty() ? n.name : n.rel_path;
+}
+
+std::string explore_view::zoom_folder() const
+{
+	if (!_model || _zoom_node == 0 || _zoom_node >= _model->tree.size()) return _pending_zoom;
+	return _model->tree[_zoom_node].rel_path;
+}
+
+void explore_view::zoom_to_folder(const std::string_view folder)
+{
+	_pending_zoom.clear();
+	if (folder.empty())
+	{
+		if (_zoom_node != 0 && _model)
+		{
+			_zoom_node = 0;
+			_tiles_model = nullptr;
+			clear_hover();
+			invalidate();
+			if (on_state_changed) on_state_changed();
+		}
+		return;
+	}
+	if (_model)
+		for (uint32_t i = 1; i < static_cast<uint32_t>(_model->tree.size()); ++i)
+			if (_model->tree[i].file_id < 0 && core::icmp(_model->tree[i].rel_path, folder) == 0)
+			{
+				zoom_to_node(i);
+				return;
+			}
+	_pending_zoom = std::string(folder);
 }
 
 std::vector<std::pair<std::string, uint32_t>> explore_view::zoom_crumbs() const
@@ -1803,6 +1842,7 @@ bool explore_view::handle_key_event(const ui::key_event& e)
 	}
 	if (e.key == platform::key::backspace && showing_treemap() && _zoom_node != 0)
 	{
+		if (on_navigate) on_navigate();
 		zoom_out();
 		return true;
 	}
@@ -1901,7 +1941,11 @@ void explore_view::handle_pointer_down(const ui::pointer_down_event& e)
 		if (p.kind == 0) set_lens(static_cast<explore::lens>(p.value));
 		else if (p.kind == 1) set_color_mode(static_cast<explore::color_mode>(p.value));
 		else if (p.kind == 2) set_dep_scope(static_cast<explore::dep_scope>(p.value));
-		else if (p.kind == 3) zoom_out();
+		else if (p.kind == 3)
+		{
+			if (on_navigate) on_navigate();
+			zoom_out();
+		}
 		else if (p.kind == 4 && on_close) on_close();
 		else if (p.kind == 5) set_changes_as_map(p.value != 0);
 		else if (p.kind == 7) set_timeline_shown(!_timeline_on);
@@ -1963,7 +2007,11 @@ void explore_view::handle_pointer_down(const ui::pointer_down_event& e)
 				if (open_diff) on_open_diff(f.path);
 				else if (on_open_file) on_open_file(f.path, jump_line);
 			}
-			else zoom_to_node(t.node_index);
+			else
+			{
+				if (on_navigate) on_navigate();
+				zoom_to_node(t.node_index);
+			}
 		}
 	}
 	else if (showing_dsm())
@@ -1994,6 +2042,7 @@ void explore_view::handle_pointer_down(const ui::pointer_down_event& e)
 				{
 					if (_model->tree[ti].file_id < 0 && _model->tree[ti].repo_index == n.repo_index)
 					{
+						if (on_navigate) on_navigate();
 						set_lens(explore::lens::map);
 						zoom_to_node(ti);
 						break;

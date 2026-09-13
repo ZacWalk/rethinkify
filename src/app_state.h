@@ -10,6 +10,7 @@
 #include "code_model.h"
 #include "cpp_index.h"
 #include "cpp_refs.h"
+#include "cpp_resolve.h"
 #include "explore_model.h"
 #include "git_history.h"
 #include "icons.h"
@@ -69,6 +70,8 @@ public:
 	bool _setting_focus = false;
 	std::string _command_line;
 	bool _console_mode = false;
+	// A run of /test, whose crashes are the developer's to see and are never reported
+	bool _self_test = false;
 	int _console_exit_code = 0;
 	core::file_path _command_line_file;
 	// An agent's session (-mcp) or one tool call (-tool:), libdesktop's agent mode: the window out of sight unless the
@@ -460,6 +463,8 @@ public:
 	std::unordered_map<std::string, deps::verdict, core::ihash, core::ieq> _dependency_verdicts;
 	std::unordered_set<std::string, core::ihash, core::ieq> _dependency_checks_running;
 	bool _check_dependencies_online = false;
+	// Whether a report a crashed run left is sent: on until the user turns it off
+	bool _send_crash_reports = true;
 
 	// The review is read again once git's answers about a burst of changes have arrived
 	void request_review();
@@ -556,6 +561,8 @@ public:
 	void format_active_document();
 	[[nodiscard]] bool is_reloaded_changed_line(const core::file_path& path, int line_0based) const;
 	[[nodiscard]] code_view_hooks make_view_hooks();
+	// Says, while navigating, that the text does not change and how to edit it
+	void say_edit_refused();
 
 	// The browser's item for a file, adding one at the top when the index leaves the file
 	// out - a sibling checkout, a fetched dependency, a gitignored build output - so opening
@@ -577,7 +584,8 @@ public:
 	size_t _goto_next = 0;
 
 	// A place Back and Forward return to: a document - in the editor, or its changes - where its caret or its changes
-	// were, the sidebar's panel then, and the finding chosen in it, whose message showed over its line
+	// were, the sidebar's panel then, and the finding chosen in it, whose message showed over its line; or Explore, with
+	// its lens and options, the folder it was zoomed into and the file whose neighbourhood it showed
 	struct visited_location
 	{
 		core::file_path path;
@@ -586,6 +594,15 @@ public:
 		bool changes = false;
 		sidebar_panel_kind panel = sidebar_panel_kind::files;
 		int finding = -1;
+		bool explore = false;
+		explore::lens lens = explore::lens::map;
+		explore::color_mode color = explore::color_mode::language;
+		explore::dep_scope dep_scope = explore::dep_scope::includes;
+		bool changes_as_map = false;
+		std::string zoom{};
+		core::file_path focus_file{};
+
+		[[nodiscard]] bool empty() const { return !explore && path.is_empty(); }
 	};
 	core::file_path _goto_origin;
 	visited_location _goto_destination;
@@ -620,6 +637,8 @@ public:
 	// While navigating, the text a place in the document links from: a name the index declares, an include that
 	// resolves to a file. The last line and word asked about are kept, as the pointer asks as it moves.
 	[[nodiscard]] std::optional<ui::text_selection> link_at(const text_location& at);
+	// Whether a place in the document is code, rather than in a comment or a string
+	[[nodiscard]] bool is_code_at(const text_location& at) const;
 	struct link_answer
 	{
 		const document* doc = nullptr;
@@ -627,15 +646,51 @@ public:
 		uint64_t index = 0;
 		ui::text_selection range{};
 		bool link = false;
+		// Where it leads: what a C or C++ name means, or the file an include names
+		std::optional<cpp::resolution> resolution;
+		core::file_path include;
 	};
 	link_answer _link_answer;
+	// What the status bar says while the pointer rests on a link: where a click goes
+	std::string _hover_text;
+	void hover_link(const std::optional<ui::text_selection>& link);
+	[[nodiscard]] std::string describe_link(const link_answer& link) const;
+
+	// The C and C++ resolver over the index and the open documents as they are now: made again when either changes,
+	// with the texts it read, which live as long as it does
+	std::unique_ptr<cpp::resolver> _resolver;
+	const cpp::index* _resolver_index = nullptr;
+	uint64_t _resolver_index_generation = 0;
+	uint32_t _resolver_content = ~uint32_t{0};
+	std::unordered_map<uint32_t, std::string> _resolver_texts;
+	std::unordered_map<std::string, document_ptr> _resolver_documents;
+	// The open documents were indexed as they are at this content generation
+	uint32_t _indexed_content = ~uint32_t{0};
+	const cpp::index* _indexed_index = nullptr;
+	void ensure_open_documents_indexed();
+	[[nodiscard]] cpp::resolver& resolver();
+	[[nodiscard]] std::string_view indexed_text(uint32_t file);
+	// What the name starting at a place in the document means, for C and C++; none for another language
+	[[nodiscard]] std::optional<cpp::resolution> resolve_at(const text_location& word_start);
+	// Goes where a resolution leads, the which-th of its candidates; qualifier is what the name was written with
+	void go_to_resolution(const cpp::resolution& res, const std::string& word, size_t which,
+	                      std::string_view qualifier = {});
+	// What F12 is cycling through, and the name it was pressed on
+	std::vector<cpp::symbol> _goto_candidates;
+	cpp::resolution::basis _goto_basis = cpp::resolution::basis::none;
 	// Follows the link at a place to the most relevant place: from a use to the definition, from a definition to its
 	// declaration and back, from a name declared nowhere else to its references, and from an include to the file
 	void follow_link(const text_location& at);
+	// A link pressed in a Markdown document: a file in the folder, a heading in one by its anchor, or a page on the web
+	void follow_markdown_link(std::string_view target);
+	// The anchor a Markdown heading is linked to by, #what-it-says
+	[[nodiscard]] static std::string heading_anchor(std::string_view heading);
 	// Where the name at a place is declared rather than defined, or defined rather than declared
 	void go_to_counterpart_at(const text_location& at, bool declaration);
-	// Goes to one of a name's declarations, and says which of how many, so pressing Go to Definition again goes on
-	void go_to_candidate(const std::vector<cpp::symbol>& found, size_t which, const std::string& word);
+	// Goes to one of a name's declarations, and says which of how many, so pressing Go to Definition again goes on; a
+	// guess says it is one
+	void go_to_candidate(const std::vector<cpp::symbol>& found, size_t which, const std::string& word,
+	                     bool guessed = false);
 	// What a name can mean as written: a qualified one only what its qualifier's scope declares, a member a class's
 	// member where the folder has one
 	[[nodiscard]] std::vector<cpp::symbol> filter_candidates(std::vector<cpp::symbol> found,
@@ -653,8 +708,12 @@ public:
 	// Remembers where the window is, before going somewhere else, for Back to return to
 	void record_location() override;
 	[[nodiscard]] visited_location current_location() const;
-	// Puts the window back at a place: its document, in the editor or its changes, the sidebar's panel and its row
+	// Puts the window back at a place: its document, in the editor or its changes, the sidebar's panel and its row; or
+	// Explore as it was
 	void go_to_location(const visited_location& place);
+	void show_explore_at(const visited_location& place);
+	// Whether a remembered place is still there to return to: its document not deleted since, or Explore
+	[[nodiscard]] bool can_return_to(const visited_location& place) const;
 	void go_back();
 	void go_forward();
 	[[nodiscard]] bool can_go_back() const { return !_back.empty(); }
@@ -814,18 +873,17 @@ public:
 	void check_updates(bool manual);
 	void show_available_update(std::string newest);
 	void open_update_downloads() const;
+	// What a crash report says of this run: its release, whether it sends reports, and the system it ran on
+	[[nodiscard]] std::string crash_report_text() const;
+	// Whether this run sends crash reports: not a self-test, nor an agent's session that may not reach the network
+	[[nodiscard]] bool reports_crashes() const;
+	void set_send_crash_reports(bool enabled);
+	// Sends, drops or keeps the reports earlier runs that crashed left, as this run's settings say
+	void send_crash_reports_left();
 
 	void on_escape() override
 	{
-		if (is_markdown(get_mode()))
-		{
-			close_markdown();
-		}
-		else if (is_csv(get_mode()))
-		{
-			close_csv();
-		}
-		else if (_focus == view_focus::text && !_chosen_finding.path.is_empty())
+		if (_focus == view_focus::text && !_chosen_finding.path.is_empty())
 		{
 			clear_chosen_finding();
 		}
@@ -844,26 +902,6 @@ public:
 	std::string_view message_bar_text() const override { return _message_bar_text; }
 
 	void select_alternative();
-
-	void close_markdown()
-	{
-		if (is_markdown(get_mode())) toggle_markdown_view();
-	}
-
-	void close_csv()
-	{
-		if (is_csv(get_mode())) set_mode(with_view_content(get_mode(), view_content::edit_text));
-
-		update_info_message();
-	}
-
-	void toggle_markdown_view()
-	{
-		if (is_markdown(get_mode())) set_mode(with_view_content(get_mode(), view_content::edit_text));
-		else if (is_edit_text(get_mode())) set_mode(with_view_content(get_mode(), view_content::markdown));
-
-		update_info_message();
-	}
 
 	uint32_t on_run_tests();
 
@@ -915,7 +953,7 @@ public:
 
 	uint32_t on_new()
 	{
-		create_new_file(core::folder_path{save_folder().str()}.combine_file_ext("new", "md"), "");
+		create_new_file(core::folder_path{save_folder().str()}.combine_file_ext("new-file", "md"), "");
 		return 0;
 	}
 
@@ -1296,7 +1334,6 @@ public:
 	struct index_snapshot
 	{
 		document_ptr doc;
-		view_content saved_view_content = view_content::none;
 		bool missing_on_disk = false;
 		uint64_t disk_conflict = 0;
 	};
@@ -1305,7 +1342,7 @@ public:
 
 	static void snapshot_index_items_recursive(index_snapshot_map& items_by_path, const index_item_ptr& item)
 	{
-		items_by_path[item->path] = {item->doc, item->saved_view_content, item->missing_on_disk, item->disk_conflict};
+		items_by_path[item->path] = {item->doc, item->missing_on_disk, item->disk_conflict};
 
 		for (const auto& i : item->children)
 		{
@@ -1332,7 +1369,6 @@ public:
 		if (found != existing.end())
 		{
 			item->doc = found->second.doc;
-			item->saved_view_content = found->second.saved_view_content;
 			item->missing_on_disk = found->second.missing_on_disk;
 			item->disk_conflict = found->second.disk_conflict;
 		}

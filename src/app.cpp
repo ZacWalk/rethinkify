@@ -56,41 +56,37 @@ static std::string make_about_text(const app_commands& cmds)
 
 namespace
 {
-	view_content view_content_for_doc_type(const doc_type type)
+	// What a document shows as: binary as hex either way; navigating, Markdown and CSV as they render; editing, the text
+	view_content view_content_for(const index_item_ptr& item, const bool navigating)
 	{
-		switch (type)
+		if (!item || !item->doc) return view_content::edit_text;
+
+		switch (item->doc->get_doc_type())
 		{
 		case doc_type::hex: return view_content::hex;
-		case doc_type::markdown: return view_content::markdown;
-		case doc_type::csv: return view_content::csv;
-		case doc_type::text: return view_content::edit_text;
+		case doc_type::markdown: return navigating ? view_content::markdown : view_content::edit_text;
+		case doc_type::csv: return navigating ? view_content::csv : view_content::edit_text;
+		case doc_type::text: break;
 		}
 
 		return view_content::edit_text;
 	}
 
-	bool is_view_content_supported(const doc_type type, const view_content content)
+	// The line at a view's top, and a line put there: a Markdown preview's lines are as tall as they render and the
+	// editor's as many rows as they wrap to, which counting rows of text does not say
+	int top_line_of(const doc_view& view)
 	{
-		switch (type)
-		{
-		case doc_type::hex: return content == view_content::hex;
-		case doc_type::markdown: return content == view_content::edit_text || content == view_content::markdown;
-		case doc_type::csv: return content == view_content::edit_text || content == view_content::csv;
-		case doc_type::text: return content == view_content::edit_text || content == view_content::markdown;
-		}
-
-		return content == view_content::edit_text;
+		if (const auto* preview = dynamic_cast<const markdown_doc_view*>(&view))
+			return preview->client_to_line({0, preview->text_top()});
+		return view.first_visible_line();
 	}
 
-	view_content saved_view_content_for_item(const index_item_ptr& item)
+	void scroll_line_to_top(doc_view& view, const int line)
 	{
-		if (!item || !item->doc) return view_content::edit_text;
-
-		const auto type = item->doc->get_doc_type();
-		if (item->saved_view_content != view_content::none && is_view_content_supported(type, item->saved_view_content))
-			return item->saved_view_content;
-
-		return view_content_for_doc_type(type);
+		if (auto* preview = dynamic_cast<markdown_doc_view*>(&view))
+			preview->set_scroll_pixel(preview->line_offset(line));
+		else if (auto* code = dynamic_cast<code_edit_view*>(&view)) code->scroll_line_to_top(line);
+		else view.scroll_to_line(line);
 	}
 
 	bool compare_index_items(const index_item_ptr& lhs, const index_item_ptr& rhs)
@@ -200,7 +196,12 @@ namespace
 	{
 		switch (view_content_of(mode))
 		{
-		case view_content::markdown: return make_markdown_doc_view(app);
+		case view_content::markdown:
+		{
+			auto view = make_markdown_doc_view(app);
+			view->set_link_handler([&app](const std::string_view target) { app.follow_markdown_link(target); });
+			return view;
+		}
 		case view_content::hex: return make_hex_doc_view(app);
 		case view_content::csv: return make_csv_doc_view(app);
 		case view_content::none:
@@ -212,10 +213,8 @@ namespace
 		return view;
 	}
 
-	std::string view_message_text(const view_mode mode, const document_ptr& doc)
+	std::string view_message_text(const document_ptr& doc)
 	{
-		if (is_markdown(mode)) return "Preview mode. Press Escape to edit.";
-		if (is_csv(mode)) return "CSV table view. Press Escape to edit.";
 		if (doc && doc->is_truncated()) return "File exceeds 2 MB and has been truncated. Read-only.";
 		return {};
 	}
@@ -400,6 +399,7 @@ app_state::app_state(platform::executor executor) :
 	};
 	_files_view->on_open_map = [this](const explore::color_mode color)
 	{
+		if (!_explore_shown) record_location();
 		make_explore_view();
 		_explore_view->set_lens(explore::lens::map);
 		_explore_view->set_color_mode(color);
@@ -468,6 +468,7 @@ app_state::app_state(platform::executor executor) :
 	};
 	_changes_view->on_open_changes_map = [this]
 	{
+		if (!_explore_shown) record_location();
 		make_explore_view();
 		_explore_view->set_lens(explore::lens::changes);
 		show_explore(true);
@@ -689,6 +690,7 @@ void app_state::set_active_item(const index_item_ptr& item)
 {
 	_active_item = item;
 	_explore_focus_file = {};
+	_hover_text.clear();
 	if (item) item->last_used = ++_use_counter;
 	evict_unused_documents();
 	apply_spell_check_mode(item ? item->doc : nullptr);
@@ -697,7 +699,7 @@ void app_state::set_active_item(const index_item_ptr& item)
 	if (item && !item->is_folder && item->path.is_save_valid()) remember_file(item->path);
 
 	const auto is_search = ::is_search(get_mode());
-	const auto content = saved_view_content_for_item(item);
+	const auto content = view_content_for(item, _navigating);
 
 	set_mode(make_view_mode(content, is_search));
 
@@ -744,7 +746,7 @@ void app_state::evict_unused_documents()
 
 void app_state::update_info_message()
 {
-	_message_bar_text = view_message_text(get_mode(), doc());
+	_message_bar_text = view_message_text(doc());
 
 	// Where nothing is open, the ways to open something
 	const auto item = active_item();
@@ -1260,7 +1262,6 @@ void app_state::set_mode(const view_mode m)
 	doc_view_ptr new_view;
 	if (get_mode() != m && view_content_of(get_mode()) != view_content_of(m))
 		new_view = create_doc_view_for_mode(*this, m);
-	if (active_item()) active_item()->saved_view_content = view_content_of(m);
 	_mode = m;
 	if (new_view)
 	{
@@ -1502,13 +1503,14 @@ create_path_result app_state::create_new_file(const core::file_path& new_path, s
 	d->path(unique_path);
 	apply_spell_check_mode(d);
 	auto item = std::make_shared<index_item>(unique_path, std::string(unique_path.name().sv()), false, d);
-	item->saved_view_content = view_content::edit_text;
 	const auto parent_folder = unique_path.folder();
 	const auto parent_path = parent_folder.is_root() ? core::file_path{parent_folder}
 	                                                 : core::file_path{parent_folder.parent(), parent_folder.name()};
 	auto parent = find_item_recursively(root_item(), parent_path);
 	if (!parent) parent = _root_folder;
 	add_child_sorted(parent, item);
+	// A new file is made to be written in
+	if (_navigating) set_navigating(false);
 	set_active_item(item);
 	invalidate(invalid::files_populate);
 	return {true, unique_path, std::string(unique_path.name().sv())};
@@ -1692,6 +1694,7 @@ void app_state::save_config() const
 	_settings->write("View", "SidebarOverview", _sidebar_overview_visible);
 	_settings->write("View", "ProjectsExpanded", _projects_expanded);
 	_settings->write("Review", "CheckDependenciesOnline", _check_dependencies_online);
+	_settings->write("Help", "SendCrashReports", _send_crash_reports);
 	// A project's own run command, where the user changed the one Rethinkify worked out
 	{
 		size_t idx = 0;
@@ -2278,14 +2281,23 @@ code_view_hooks app_state::make_view_hooks()
 	{
 		follow_link(at);
 	};
+	hooks.on_link_hover = [this](const std::optional<ui::text_selection>& link)
+	{
+		hover_link(link);
+	};
 	hooks.on_edit_refused = [this]
 	{
-		const auto* def = get_commands().find(command_id::view_navigate_mode);
-		const auto keys = def ? ui::accelerator_text(*def->command) : std::string{};
-		set_message(std::format("Navigating, so the text does not change: choose Edit in the status bar{} to edit.",
-		                        keys.empty() ? std::string{} : std::format(" or press {}", keys)));
+		say_edit_refused();
 	};
 	return hooks;
+}
+
+void app_state::say_edit_refused()
+{
+	const auto* def = get_commands().find(command_id::view_navigate_mode);
+	const auto keys = def ? ui::accelerator_text(*def->command) : std::string{};
+	set_message(std::format("Navigating, so the text does not change: choose Edit in the status bar{} to edit.",
+	                        keys.empty() ? std::string{} : std::format(" or press {}", keys)));
 }
 
 void app_state::format_active_document()
@@ -2475,6 +2487,82 @@ void app_state::reindex_open_documents()
 		for (const auto& child : item->children) self(self, child);
 	};
 	update(update, root_item());
+}
+
+void app_state::ensure_open_documents_indexed()
+{
+	if (!_cpp_index || (_indexed_content == _content_generation && _indexed_index == _cpp_index.get())) return;
+	reindex_open_documents();
+	_indexed_content = _content_generation;
+	_indexed_index = _cpp_index.get();
+}
+
+cpp::resolver& app_state::resolver()
+{
+	if (!_resolver || _resolver_index != _cpp_index.get() || _resolver_index_generation != _cpp_index_generation ||
+	    _resolver_content != _content_generation)
+	{
+		_resolver.reset();
+		_resolver_texts.clear();
+		_resolver_documents.clear();
+		// The documents open in the editor, which the index read as they are rather than from their files
+		const auto collect = [this](const auto& self, const index_item_ptr& item) -> void
+		{
+			if (!item || item->is_deleted) return;
+			if (!item->is_folder && item->doc && !item->doc->is_truncated() &&
+			    (item->doc->disk_modified_time() != 1 || item->doc->is_modified()))
+				_resolver_documents.emplace(item->path.str(), item->doc);
+			for (const auto& child : item->children) self(self, child);
+		};
+		collect(collect, root_item());
+		_resolver_index = _cpp_index.get();
+		_resolver_index_generation = _cpp_index_generation;
+		_resolver_content = _content_generation;
+		_resolver = std::make_unique<cpp::resolver>(*_cpp_index,
+		                                            [this](const uint32_t file) { return indexed_text(file); });
+	}
+	return *_resolver;
+}
+
+std::string_view app_state::indexed_text(const uint32_t file)
+{
+	if (const auto found = _resolver_texts.find(file); found != _resolver_texts.end()) return found->second;
+	auto& text = _resolver_texts[file];
+	const auto path = std::string(_cpp_index->file_path(file));
+	if (const auto open = _resolver_documents.find(path); open != _resolver_documents.end())
+	{
+		text = open->second->str();
+		return text;
+	}
+	const auto handle = platform::open_file(core::file_path{path}, platform::file_open_mode::read);
+	if (!handle || handle->size() > max_indexed_source_size) return text;
+	text.resize(static_cast<size_t>(handle->size()));
+	size_t total = 0;
+	while (total < text.size())
+	{
+		const auto read = handle->read(reinterpret_cast<uint8_t*>(text.data()) + total,
+		                               static_cast<uint32_t>(text.size() - total));
+		if (read == 0) break;
+		total += read;
+	}
+	text.resize(total);
+	return text;
+}
+
+std::optional<cpp::resolution> app_state::resolve_at(const text_location& word_start)
+{
+	const auto item = active_item();
+	if (!_cpp_index || !item || item->is_folder || !doc() || item->path.is_empty() ||
+	    code::language_of(item->path.str()) != code::source_lang::cpp)
+		return std::nullopt;
+	ensure_open_documents_indexed();
+	const auto file = _cpp_index->find_file(item->path.str());
+	if (file == 0) return std::nullopt;
+	// A guess stays in the document's repository, or the folder open where it is in none
+	auto& r = resolver();
+	const auto repo = workspace::repository_of(_repos, item->path);
+	r.guess_within(repo >= 0 ? _repos[static_cast<size_t>(repo)].path.str() : root_item()->path.str());
+	return r.resolve(file, static_cast<uint32_t>(word_start.y), static_cast<uint32_t>(word_start.x));
 }
 
 bool app_state::can_navigate_cpp() const
@@ -2692,11 +2780,32 @@ void app_state::go_to_definition()
 	const auto pos = doc()->cursor_pos();
 	const bool continuing = word == _goto_word && active_item()->path == _goto_destination.path &&
 	                        pos == text_location{_goto_destination.column, _goto_destination.line};
-	if (!continuing)
+	// Pressed again where it went, it goes on to the next of what it found
+	if (continuing && _goto_candidates.size() > 1)
 	{
-		_goto_origin = active_item()->path;
-		_goto_next = 0;
+		go_to_candidate(_goto_candidates, _goto_next % _goto_candidates.size(), word,
+		                _goto_basis == cpp::resolution::basis::guessed);
+		return;
 	}
+	_goto_origin = active_item()->path;
+	_goto_next = 0;
+
+	// C and C++: what the name means where it is written
+	const auto start = doc()->word_selection(pos, false).start;
+	if (auto res = resolve_at({start.x, pos.y}))
+	{
+		// Not in the folder, perhaps in a header compile_commands.json reaches, indexed as it is asked for
+		if (res->found != cpp::resolution::basis::local && res->candidates.empty() && !res->at_declaration &&
+		    !active_include_dirs().empty() && index_included_external_headers(active_item()->path, doc()->str()))
+		{
+			_resolver.reset();
+			res = resolve_at({start.x, pos.y});
+		}
+		if (res) go_to_resolution(*res, word, 0, name.qualifier);
+		return;
+	}
+
+	_goto_candidates.clear();
 	reindex_open_documents();
 	const auto spelled = name.qualifier.empty() ? word : std::format("{}::{}", name.qualifier, word);
 	auto found = rank_candidates(filter_candidates(_cpp_index->find(word), name), _goto_origin);
@@ -2718,10 +2827,47 @@ void app_state::go_to_definition()
 	}
 
 	_goto_word = word;
+	_goto_candidates = found;
+	_goto_basis = cpp::resolution::basis::visible;
 	go_to_candidate(found, _goto_next % found.size(), word);
 }
 
-void app_state::go_to_candidate(const std::vector<cpp::symbol>& found, const size_t which, const std::string& word)
+void app_state::go_to_resolution(const cpp::resolution& res, const std::string& word, const size_t which,
+                                 const std::string_view qualifier)
+{
+	const auto item = active_item();
+	if (!item) return;
+	if (res.found == cpp::resolution::basis::local)
+	{
+		if (res.at_declaration)
+		{
+			set_message(std::format("'{}' is declared here, in the function it belongs to.", word));
+			return;
+		}
+		record_location();
+		open_path_and_select(item, static_cast<int>(res.local_line), static_cast<int>(res.local_column),
+		                     static_cast<int>(word.size()),
+		                     std::format("'{}' is declared here, on line {} of its function.", word,
+		                                 res.local_line + 1));
+		return;
+	}
+	if (res.candidates.empty())
+	{
+		// A name declared once has nowhere else to go but where it is used
+		if (res.at_declaration) find_references_for(word);
+		else if (qualifier == "std" || qualifier.starts_with("std::"))
+			set_message(std::format("{}::{} is in the C++ standard library, outside this folder.", qualifier, word));
+		else set_message(std::format("Nothing this file can see declares '{}'.", word));
+		return;
+	}
+	_goto_origin = item->path;
+	_goto_candidates = res.candidates;
+	_goto_basis = res.found;
+	go_to_candidate(res.candidates, which % res.candidates.size(), word, res.found == cpp::resolution::basis::guessed);
+}
+
+void app_state::go_to_candidate(const std::vector<cpp::symbol>& found, const size_t which, const std::string& word,
+                                const bool guessed)
 {
 	if (which >= found.size()) return;
 	_goto_word = word;
@@ -2742,6 +2888,7 @@ void app_state::go_to_candidate(const std::vector<cpp::symbol>& found, const siz
 		                      : std::string("Go to Definition again for the next");
 		message = std::format("{} of {}: {} \xE2\x80\x94 {}", which + 1, found.size(), message, next);
 	}
+	if (guessed) message += " \xC2\xB7 a guess: nothing this file includes declares it";
 	go_to_symbol(found[which], std::move(message));
 }
 
@@ -2750,10 +2897,77 @@ void app_state::set_navigating(const bool on)
 	_navigating = on;
 	_link_answer = {};
 	if (auto* code_view = dynamic_cast<code_edit_view*>(_doc_view.get())) code_view->navigating(on);
-	set_message(on ? std::string("Navigating: a name that leads somewhere is a link to click; Edit changes the text.")
-	               : std::string("Editing: Navigate makes the names links again."));
+
+	// The text is edited in the editor, so a file's changes give way to it at the line they showed
+	if (!on && _changes_shown && _diff_view && _diff_view->on_open_line && !_changes_against_disk)
+		_diff_view->on_open_line(std::max(0, _diff_view->line_in_view()));
+
+	// Markdown and CSV read as they render while navigating and as their text while editing, at the same place
+	if (const auto item = active_item(); item && !item->is_folder)
+	{
+		const auto content = view_content_for(item, on);
+		if (content != view_content_of(get_mode()))
+		{
+			const auto top = _doc_view ? top_line_of(*_doc_view) : 0;
+			set_mode(make_view_mode(content, is_search(get_mode())));
+			if (_doc_view && top > 0) scroll_line_to_top(*_doc_view, top);
+		}
+	}
+
+	const auto content = view_content_of(get_mode());
+	set_message(!on                                 ? std::string("Editing: Navigate makes the names links again.")
+	            : content == view_content::markdown ? std::string("Navigating: the Markdown reads as it renders and "
+	                                                              "its links open; Edit shows its text.")
+	            : content == view_content::csv      ? std::string("Navigating: the CSV reads as a table; Edit shows "
+	                                                              "its text.")
+	                                                : std::string("Navigating: a name that leads somewhere is a link "
+	                                                              "to click; Edit changes the text."));
 	refresh_bar_states();
 	invalidate(invalid::doc);
+}
+
+bool app_state::is_code_at(const text_location& at) const
+{
+	// As the code view draws it, so a word coloured as a comment or a string is never a link
+	const auto* view = dynamic_cast<const code_edit_view*>(_doc_view.get());
+	if (!view || view->buffer() != doc()) return true;
+	const auto style = view->style_at(at);
+	return style != ui::text_style::code_comment && style != ui::text_style::code_string &&
+	       style != ui::text_style::code_escape;
+}
+
+void app_state::hover_link(const std::optional<ui::text_selection>& link)
+{
+	auto text = link && _link_answer.link && _link_answer.range == *link ? describe_link(_link_answer) : std::string{};
+	if (text == _hover_text) return;
+	_hover_text = std::move(text);
+	update_status();
+}
+
+std::string app_state::describe_link(const link_answer& link) const
+{
+	if (!link.include.is_empty()) return std::format("Open {}", relative_name(link.include));
+	const auto& d = doc();
+	if (!link.resolution || !d || link.doc != d.get() || link.range.start.y >= static_cast<int>(d->size())) return {};
+	std::string line;
+	(*d)[link.range.start.y].render(line);
+	const auto word = std::string_view(line).substr(static_cast<size_t>(link.range.start.x),
+	                                                static_cast<size_t>(link.range.end.x - link.range.start.x));
+
+	const auto& r = *link.resolution;
+	if (r.found == cpp::resolution::basis::local)
+		return std::format("Go to local {} \xC2\xB7 line {}", word, r.local_line + 1);
+	if (r.candidates.empty() || !_cpp_index) return std::format("Find references to {}", word);
+	const auto& s = r.candidates.front();
+	const auto path = core::file_path{_cpp_index->file_path(s.file)};
+	const auto* go = !r.at_declaration                               ? "Go to"
+	                 : (s.flags & cpp::symbol_flag::definition) != 0 ? "Go to its definition,"
+	                                                                 : "Go to its declaration,";
+	auto text = std::format("{} {} {} \xC2\xB7 {}:{}", go, cpp::to_string(s.kind), _cpp_index->qualified_name(s),
+	                        path.name().sv(), s.line + 1);
+	if (r.candidates.size() > 1) text += std::format(" (1 of {})", r.candidates.size());
+	if (r.found == cpp::resolution::basis::guessed) text += " \xC2\xB7 a guess: nothing this file includes declares it";
+	return text;
 }
 
 std::optional<ui::text_selection> app_state::link_at(const text_location& at)
@@ -2772,7 +2986,7 @@ std::optional<ui::text_selection> app_state::link_at(const text_location& at)
 
 	std::string line;
 	(*d)[at.y].render(line);
-	last = {d.get(), _content_generation, _cpp_index_generation, {}, false};
+	last = {d.get(), _content_generation, _cpp_index_generation, {}, false, std::nullopt, {}};
 
 	// An include's name leads to the file it names
 	if (const auto inc = cmake::parse_include_directive(line))
@@ -2781,9 +2995,11 @@ std::optional<ui::text_selection> app_state::link_at(const text_location& at)
 		if (start >= 0)
 		{
 			last.range = ui::text_selection(start, at.y, start + static_cast<int>(inc->name.size()), at.y);
-			last.link = !cmake::resolve_include_path(item->path, inc->name, inc->angled, active_include_dirs())
-			                 .is_empty();
+			last.include = cmake::resolve_include_path(item->path, inc->name, inc->angled, active_include_dirs());
+			last.link = !last.include.is_empty();
 			if (at.x >= start && at.x < last.range.end.x) return last.link ? std::optional(last.range) : std::nullopt;
+			last.include = {};
+			last.link = false;
 		}
 	}
 
@@ -2797,7 +3013,19 @@ std::optional<ui::text_selection> app_state::link_at(const text_location& at)
 	const auto first = static_cast<unsigned char>(line[static_cast<size_t>(word.start.x)]);
 	const auto is_name = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_' ||
 	                     first >= 0x80;
-	if (!is_name) return {};
+	if (!is_name || !is_code_at(at)) return {};
+
+	// C and C++: a link only where the name means something - a local where it is used, what the file sees, a
+	// declaration's other half or its references - and not a guess among several classes, which F12 still offers
+	if (code::language_of(item->path.str()) == code::source_lang::cpp)
+	{
+		last.resolution = resolve_at(word.start);
+		const auto& r = last.resolution;
+		last.link = r && r->found != cpp::resolution::basis::none && !r->ambiguous &&
+		            (r->found == cpp::resolution::basis::local ? !r->at_declaration
+		                                                       : r->at_declaration || !r->candidates.empty());
+		return last.link ? std::optional(last.range) : std::nullopt;
+	}
 	const auto text = std::string_view(line).substr(static_cast<size_t>(word.start.x),
 	                                                static_cast<size_t>(word.end.x - word.start.x));
 	last.link = !_cpp_index->find(text).empty();
@@ -2809,6 +3037,7 @@ void app_state::follow_link(const text_location& at)
 	const auto item = active_item();
 	const auto d = doc();
 	if (!_cpp_index || !item || item->is_folder || !d || at.y < 0 || at.y >= static_cast<int>(d->size())) return;
+	hover_link(std::nullopt);
 
 	// An include opens the file it names
 	std::string line;
@@ -2826,6 +3055,18 @@ void app_state::follow_link(const text_location& at)
 
 	const auto name = name_at(at);
 	if (name.word.empty()) return;
+
+	// C and C++ go where the pointer was told a click goes
+	const auto word = d->word_selection(at, false);
+	const auto& last = _link_answer;
+	const auto told = last.doc == d.get() && last.content == _content_generation &&
+	                  last.index == _cpp_index_generation && last.range == word && last.resolution;
+	if (const auto res = told ? last.resolution : resolve_at(word.start))
+	{
+		go_to_resolution(*res, name.word, 0, name.qualifier);
+		return;
+	}
+
 	reindex_open_documents();
 	auto found = rank_candidates(filter_candidates(_cpp_index->find(name.word), name));
 	if (found.empty() && !active_include_dirs().empty() && index_included_external_headers(item->path, d->str()))
@@ -2864,11 +3105,25 @@ void app_state::follow_link(const text_location& at)
 void app_state::go_to_counterpart_at(const text_location& at, const bool declaration)
 {
 	const auto item = active_item();
-	if (!_cpp_index || !item) return;
+	const auto d = doc();
+	if (!_cpp_index || !item || !d) return;
 	const auto name = name_at(at);
 	if (name.word.empty()) return;
-	reindex_open_documents();
-	const auto found = rank_candidates(filter_candidates(_cpp_index->find(name.word), name));
+	std::vector<cpp::symbol> found;
+	if (const auto res = resolve_at(d->word_selection(at, false).start))
+	{
+		if (res->found == cpp::resolution::basis::local)
+		{
+			go_to_resolution(*res, name.word, 0);
+			return;
+		}
+		found = res->candidates;
+	}
+	else
+	{
+		reindex_open_documents();
+		found = rank_candidates(filter_candidates(_cpp_index->find(name.word), name));
+	}
 	const auto wanted = std::ranges::find_if(found, [declaration](const cpp::symbol& s)
 	{ return ((s.flags & cpp::symbol_flag::definition) != 0) != declaration; });
 	if (wanted == found.end())
@@ -2964,15 +3219,121 @@ void app_state::switch_header_source()
 	set_message(std::format("No counterpart for '{}'.", std::string(item->path.name().sv())));
 }
 
+namespace
+{
+	// A link's address as it is written, %20 and all, as the name of the file it stands for
+	std::string percent_decoded(const std::string_view text)
+	{
+		const auto hex = [](const char c)
+		{
+			if (c >= '0' && c <= '9') return c - '0';
+			if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+			if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+			return -1;
+		};
+		std::string out;
+		out.reserve(text.size());
+		for (size_t i = 0; i < text.size(); ++i)
+		{
+			if (text[i] == '%' && i + 2 < text.size() && hex(text[i + 1]) >= 0 && hex(text[i + 2]) >= 0)
+			{
+				out += static_cast<char>(hex(text[i + 1]) * 16 + hex(text[i + 2]));
+				i += 2;
+			}
+			else out += text[i];
+		}
+		return out;
+	}
+}
+
+std::string app_state::heading_anchor(const std::string_view heading)
+{
+	// As GitHub makes them: lower case, a hyphen for each space, and no other punctuation
+	std::string out;
+	for (const auto c : heading)
+	{
+		const auto u = static_cast<unsigned char>(c);
+		if ((u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '-' || u == '_' || u >= 0x80) out += c;
+		else if (u >= 'A' && u <= 'Z') out += static_cast<char>(u - 'A' + 'a');
+		else if (u == ' ') out += '-';
+	}
+	return out;
+}
+
+void app_state::follow_markdown_link(const std::string_view target)
+{
+	const auto link = core::trim(target);
+	if (link.empty()) return;
+
+	// A page on the web is the browser's; an agent's session opens nothing outside the window
+	if (link.starts_with("http://") || link.starts_with("https://") || link.starts_with("mailto:"))
+	{
+		if (_agent) set_message(std::format("{} opens in the browser outside an agent's session.", link));
+		else if (!platform::open(link)) set_message(std::format("Could not open {}.", link));
+		return;
+	}
+
+	const auto item = active_item();
+	if (!item || item->path.is_empty()) return;
+	const auto hash = link.find('#');
+	const auto anchor = hash == std::string_view::npos ? std::string_view{} : link.substr(hash + 1);
+	auto address = percent_decoded(link.substr(0, hash));
+	while (!address.empty() && (address.back() == '/' || address.back() == '\\')) address.pop_back();
+
+	auto path = item->path;
+	if (!address.empty())
+	{
+		// From the repository's top where it starts with /, as GitHub reads it; else from the document's folder, as a
+		// quoted #include is found, with .. and . taken out
+		const auto repo = workspace::repository_of(_repos, item->path);
+		const auto rooted = address.starts_with('/') && repo >= 0;
+		const auto relative = std::string_view(address).substr(address.starts_with('/') ? 1 : 0);
+		const auto top = rooted ? std::span<const core::file_path>(&_repos[static_cast<size_t>(repo)].path, 1)
+		                        : std::span<const core::file_path>{};
+		path = cmake::resolve_include_path(item->path, relative, rooted, top);
+		if (path.is_empty())
+		{
+			const auto base = rooted ? core::folder_path{top.front().str()} : item->path.folder();
+			const auto folder = base.combine_file(relative);
+			if (platform::is_directory(folder) && find_item_recursively(root_item(), folder))
+				show_folder_in_files(folder);
+			else set_message(std::format("'{}' was not found.", address));
+			return;
+		}
+	}
+
+	const auto target_item = item_in_browser(path);
+	if (!target_item) return;
+	record_location();
+	load_doc(target_item, [this, target_item, anchor = std::string(anchor)]
+	{
+		if (anchor.empty() || active_item() != target_item || !target_item->doc) return;
+		for (const auto& heading : quick_open::markdown_headings(snapshot_document_lines(*target_item->doc)))
+		{
+			if (heading_anchor(heading.name) != anchor) continue;
+			open_path_and_select(target_item, heading.line, heading.column, heading.length);
+			return;
+		}
+		set_message(std::format("No heading '#{}' in {}.", anchor, target_item->path.name().sv()));
+	});
+}
+
 void app_state::record_location()
 {
 	const auto here = current_location();
-	if (here.path.is_empty()) return;
+	if (here.empty()) return;
 
-	// Remembered twice without going anywhere between is one place
-	const auto same = !_back.empty() && _back.back().path == here.path && _back.back().changes == here.changes &&
-	                  _back.back().line == here.line && _back.back().panel == here.panel;
-	if (same) _back.back() = here;
+	// Remembered twice without going anywhere between is one place: a document's line, or Explore's folder and file -
+	// a lens shown in between is not somewhere else
+	const auto same = [&here](const visited_location& last)
+	{
+		if (last.explore || here.explore)
+			return last.explore == here.explore && last.zoom == here.zoom && last.focus_file == here.focus_file &&
+			       last.panel == here.panel;
+		return last.path == here.path && last.changes == here.changes && last.line == here.line &&
+		       last.panel == here.panel;
+	};
+	if (!_back.empty() && same(_back.back())) _back.back() = here;
 	else _back.push_back(here);
 	_forward.clear();
 
@@ -2981,6 +3342,23 @@ void app_state::record_location()
 
 app_state::visited_location app_state::current_location() const
 {
+	const auto panel = is_search(get_mode()) ? sidebar_panel_kind::search
+	                   : _changes_panel      ? sidebar_panel_kind::review
+	                                         : sidebar_panel_kind::files;
+	if (_explore_shown && _explore_view)
+	{
+		visited_location here;
+		here.explore = true;
+		here.lens = _explore_view->active_lens();
+		here.color = _explore_view->active_color_mode();
+		here.dep_scope = _explore_view->active_dep_scope();
+		here.changes_as_map = _explore_view->changes_as_map();
+		here.zoom = _explore_view->zoom_folder();
+		here.focus_file = _explore_focus_file;
+		here.panel = panel;
+		return here;
+	}
+
 	const auto item = _changes_shown && _changes_item ? _changes_item : active_item();
 	if (!item || item->is_folder || item->path.is_empty()) return {};
 
@@ -2996,17 +3374,15 @@ app_state::visited_location app_state::current_location() const
 		here.line = pos.y;
 		here.column = pos.x;
 	}
-	here.panel = is_search(get_mode()) ? sidebar_panel_kind::search
-	             : _changes_panel      ? sidebar_panel_kind::review
-	                                   : sidebar_panel_kind::files;
+	here.panel = panel;
 	here.finding = _chosen_finding.path == item->path ? _chosen_finding.line : -1;
 	return here;
 }
 
 void app_state::go_to_location(const visited_location& place)
 {
-	const auto item = find_item_recursively(root_item(), place.path);
-	if (!item) return;
+	const auto item = place.explore ? index_item_ptr{} : find_item_recursively(root_item(), place.path);
+	if (!place.explore && !item) return;
 
 	// The sidebar as it was, so what was chosen in it shows chosen again
 	const auto panel = is_search(get_mode()) ? sidebar_panel_kind::search
@@ -3027,6 +3403,12 @@ void app_state::go_to_location(const visited_location& place)
 		}
 	}
 
+	if (place.explore)
+	{
+		show_explore_at(place);
+		return;
+	}
+
 	_chosen_finding = place.finding >= 0 ? chosen_finding{place.path, place.finding} : chosen_finding{};
 	if (_changes_view)
 	{
@@ -3043,21 +3425,39 @@ void app_state::go_to_location(const visited_location& place)
 	open_path_and_select(item, place.line, place.column, 0);
 }
 
+// Explore as a place left it, its model built again for the file it showed the neighbourhood of if that changed, and
+// the folder zoomed into once a model has it
+void app_state::show_explore_at(const visited_location& place)
+{
+	make_explore_view();
+	const bool refocus = place.focus_file != _explore_focus_file;
+	_explore_focus_file = place.focus_file;
+	_explore_view->set_lens(place.lens);
+	_explore_view->set_color_mode(place.color);
+	_explore_view->set_dep_scope(place.dep_scope);
+	_explore_view->set_changes_as_map(place.changes_as_map);
+	_explore_view->zoom_to_folder(place.zoom);
+	if (!_explore_shown) show_explore(true);
+	else if (refocus) rebuild_explore_model();
+}
+
+bool app_state::can_return_to(const visited_location& place) const
+{
+	if (place.explore) return root_item() && !root_item()->path.is_empty();
+	const auto item = find_item_recursively(root_item(), place.path);
+	return item && !item->is_deleted && !item->is_folder;
+}
+
 void app_state::go_back()
 {
-	while (!_back.empty())
-	{
-		const auto item = find_item_recursively(root_item(), _back.back().path);
-		if (item && !item->is_deleted && !item->is_folder) break;
-		_back.pop_back();
-	}
+	while (!_back.empty() && !can_return_to(_back.back())) _back.pop_back();
 	if (_back.empty())
 	{
 		set_message("Nowhere to go back to.");
 		return;
 	}
 
-	if (const auto here = current_location(); !here.path.is_empty()) _forward.push_back(here);
+	if (const auto here = current_location(); !here.empty()) _forward.push_back(here);
 	const auto entry = _back.back();
 	_back.pop_back();
 	go_to_location(entry);
@@ -3065,19 +3465,14 @@ void app_state::go_back()
 
 void app_state::go_forward()
 {
-	while (!_forward.empty())
-	{
-		const auto item = find_item_recursively(root_item(), _forward.back().path);
-		if (item && !item->is_deleted && !item->is_folder) break;
-		_forward.pop_back();
-	}
+	while (!_forward.empty() && !can_return_to(_forward.back())) _forward.pop_back();
 	if (_forward.empty())
 	{
 		set_message("Nowhere to go forward to.");
 		return;
 	}
 
-	if (const auto here = current_location(); !here.path.is_empty()) _back.push_back(here);
+	if (const auto here = current_location(); !here.empty()) _back.push_back(here);
 	const auto entry = _forward.back();
 	_forward.pop_back();
 	go_to_location(entry);
@@ -3092,7 +3487,6 @@ void app_state::show_generated_document(const core::file_path& path, const std::
 	d->read_only(true);
 
 	const auto item = std::make_shared<index_item>(unique_path, std::string(unique_path.name().sv()), false, d);
-	item->saved_view_content = view_content::markdown;
 
 	const auto parent_folder = unique_path.folder();
 	const auto parent_path = parent_folder.is_root() ? core::file_path{parent_folder}
@@ -3132,7 +3526,7 @@ void app_state::select_alternative()
 	};
 
 	if (const auto alt = find_file(root_item())) load_doc(alt);
-	else create_new_file(core::folder_path{save_folder().str()}.combine_file_ext("new", "md"), "");
+	else create_new_file(core::folder_path{save_folder().str()}.combine_file_ext("new-file", "md"), "");
 }
 
 uint32_t app_state::on_run_tests()
@@ -3255,13 +3649,14 @@ bool app_state::parse_command_line(const std::string_view command_line)
 	_command_line = std::string(command_line);
 	_command_line_file.clear();
 	_console_mode = false;
+	_self_test = false;
 	// An agent's session, or a single call of one of its tools, which the console answers
 	_agent = ui::agent_host::from_command_line(*this, command_line);
 	if (_agent) add_agent_tools(*_agent);
 	if (_agent && _agent->is_console()) return true;
 	for (const auto& param : command_line_words(command_line))
 	{
-		if (core::icmp(param, "/test") == 0 || core::icmp(param, "--test") == 0) _console_mode = true;
+		if (core::icmp(param, "/test") == 0 || core::icmp(param, "--test") == 0) _console_mode = _self_test = true;
 		else if (core::icmp(param, "/projects") == 0 || core::icmp(param, "--projects") == 0) _console_mode = true;
 		else if (core::icmp(param, "/index") == 0 || core::icmp(param, "--index") == 0) _console_mode = true;
 		else if (core::icmp(param, "/audit") == 0 || core::icmp(param, "--audit") == 0 ||
@@ -3285,6 +3680,9 @@ bool app_state::parse_command_line(const std::string_view command_line)
 
 int app_state::run_console_mode()
 {
+	// What a crash report says of this run, in case it is the one a crash ends: set here and in init, which the tests'
+	// own app_state objects never reach, so none of theirs is taken for the process's
+	platform::set_crash_report_text(crash_report_text());
 	if (_agent && _agent->is_console()) return _agent->run_tool_once();
 	size_t commits = 30;
 	std::string since;
@@ -3387,6 +3785,7 @@ bool app_state::load_settings(const platform::setting_file_ptr& store)
 	}
 	_projects_expanded = _settings->get("View", "ProjectsExpanded", true);
 	_check_dependencies_online = _settings->get("Review", "CheckDependenciesOnline", false);
+	_send_crash_reports = _settings->get("Help", "SendCrashReports", true);
 	_word_wrap = _settings->get("View", "WordWrap", _word_wrap);
 	// A session starts navigating the code the agent wrote, until Edit is chosen
 	_navigating = _settings->get("View", "Navigate", true);
@@ -3400,6 +3799,8 @@ bool app_state::load_settings(const platform::setting_file_ptr& store)
 
 bool app_state::init(const std::string_view)
 {
+	// What a crash report says of this run, in case it is the one a crash ends
+	platform::set_crash_report_text(crash_report_text());
 	update_styles();
 	install_icons();
 	// An agent's window is out of sight unless the session asks to see it, and the same size each time
@@ -3447,7 +3848,11 @@ bool app_state::init(const std::string_view)
 	set_focus(view_focus::text);
 	// From here on the session's tiers hold however a command is reached
 	if (_agent) _agent->started();
-	else check_updates(false);
+	else
+	{
+		check_updates(false);
+		send_crash_reports_left();
+	}
 	return true;
 }
 
@@ -3587,8 +3992,15 @@ void app_state::final_exit()
 	_frame.reset();
 }
 
-bool app_state::text_input(std::string_view)
+bool app_state::text_input(const std::string_view text)
 {
+	// Typing into a preview while navigating is told how to edit, as typing into the code is
+	if (_navigating && _focus == view_focus::text && !_changes_shown && !_explore_shown &&
+	    (is_markdown(get_mode()) || is_csv(get_mode())) && text.find_first_not_of("\r\n") != std::string_view::npos)
+	{
+		say_edit_refused();
+		return true;
+	}
 	return false;
 }
 ui::focus_mode app_state::focus_mode() const

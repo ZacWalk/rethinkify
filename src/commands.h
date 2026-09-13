@@ -50,12 +50,12 @@ enum class command_id : int
 	help_run_tests,
 	help_check_updates,
 	help_new_version,
+	help_send_crash_reports,
 	edit_spell_check,
 	edit_search_files,
 	// View
 	view_word_wrap,
 	view_navigate_mode,
-	view_toggle_markdown,
 	view_refresh_folder,
 	view_next_result,
 	view_prev_result,

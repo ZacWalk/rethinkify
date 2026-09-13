@@ -114,31 +114,42 @@ void app_state::make_explore_view()
 {
 	if (_explore_view) return;
 	_explore_view = std::make_unique<explore_view>(*this);
+	// Each way out of Explore remembers it as it was, for Back; what opens a document is asked while Explore still
+	// shows, so the document's own remembering finds the same place and adds nothing
 	_explore_view->on_close = [this]
 	{
+		record_location();
 		show_explore(false);
 	};
 	_explore_view->on_open_file = [this](const core::file_path& path, const uint32_t line)
 	{
-		show_explore(false);
+		record_location();
 		if (line > 0) open_location(path, static_cast<int>(line) - 1, 0);
 		else open_location(path);
+		show_explore(false);
 	};
 	_explore_view->on_open_diff = [this](const core::file_path& path)
 	{
-		show_explore(false);
+		record_location();
 		if (const auto item = find_item_recursively(root_item(), path)) show_changes(item);
 		else open_location(path);
+		show_explore(false);
 	};
 	_explore_view->on_open_changes_panel = [this]
 	{
+		record_location();
 		show_explore(false);
 		set_changes_panel(true);
 	};
 	_explore_view->on_select_day_range = [this](const uint32_t first_day, const uint32_t last_day)
 	{
+		record_location();
 		show_explore(false);
 		filter_sidebar_by_day_range(first_day, last_day);
+	};
+	_explore_view->on_navigate = [this]
+	{
+		record_location();
 	};
 	_explore_view->on_zoom_repo = [this](const core::file_path& repo_path)
 	{
@@ -150,6 +161,7 @@ void app_state::make_explore_view()
 	};
 	_explore_view->on_focus_dep_file = [this](const core::file_path& file_path)
 	{
+		record_location();
 		_explore_focus_file = file_path;
 		if (_explore_view)
 		{
@@ -175,8 +187,10 @@ void app_state::make_explore_view()
 	_explore_view->set_trends(_trends_total, _trends_building);
 }
 
+// Explore opened or closed is a move of its own, which Back undoes
 void app_state::toggle_explore()
 {
+	record_location();
 	show_explore(!_explore_shown);
 }
 

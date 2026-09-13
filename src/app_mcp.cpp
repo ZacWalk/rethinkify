@@ -68,6 +68,7 @@ std::string app_state::agent_view(core::json::writer& json, size_t /*listed*/)
 	else json.text("document", document);
 	json.boolean("modified", modified);
 	json.text("view", view);
+	json.text("mode", _navigating ? "navigate" : "edit");
 	json.text("panel", panel);
 	if (is_search(mode)) json.text("search", _pending_search_text);
 	json.text("keyboard", keyboard);
@@ -95,6 +96,7 @@ std::string app_state::agent_view(core::json::writer& json, size_t /*listed*/)
 		                           : c == explore::color_mode::git      ? "git"
 		                           : c == explore::color_mode::findings ? "findings"
 		                                                                : "language");
+		if (const auto folder = _explore_view->zoom_folder(); !folder.empty()) json.text("explore_folder", folder);
 	}
 	if (const auto* code_view = dynamic_cast<const code_edit_view*>(_doc_view.get()))
 	{
@@ -997,7 +999,7 @@ void app_state::add_explore_mcp_tools(ui::agent_host& host)
 		t.annotations.read_only = true;
 		t.handler = [this, &host](const core::mcp::call_ptr& call)
 		{
-			if (call->has("open")) show_explore(call->flag("open", false));
+			if (call->has("open") && call->flag("open", false) != _explore_shown) toggle_explore();
 			if (call->has("lens"))
 			{
 				make_explore_view();

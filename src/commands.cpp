@@ -30,11 +30,11 @@ std::string_view command_name(const command_id id)
 	case cid::help_run_tests: return "help_run_tests";
 	case cid::help_check_updates: return "help_check_updates";
 	case cid::help_new_version: return "help_new_version";
+	case cid::help_send_crash_reports: return "help_send_crash_reports";
 	case cid::edit_spell_check: return "edit_spell_check";
 	case cid::edit_search_files: return "edit_search_files";
 	case cid::view_word_wrap: return "view_word_wrap";
 	case cid::view_navigate_mode: return "view_navigate_mode";
-	case cid::view_toggle_markdown: return "view_toggle_markdown";
 	case cid::view_refresh_folder: return "view_refresh_folder";
 	case cid::view_next_result: return "view_next_result";
 	case cid::view_prev_result: return "view_prev_result";

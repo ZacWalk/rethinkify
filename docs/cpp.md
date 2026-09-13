@@ -15,14 +15,18 @@ directly and symbol lookups lazily index `#include`d external headers on demand.
 
 ## What it can and cannot do
 
-Names resolve lexically with scope heuristics rather than full semantic type checking:
+Names resolve lexically with scope heuristics rather than full semantic type checking
+([Where a name leads](#where-a-name-leads)):
 
-- a name resolves to every declaration of that name in the workspace unless qualified
-  (`ui::style`, `std::string`) or accessed as a member (`.` / `->`), so an overload set is a
-  ranked set of candidates;
-- names reached through a template parameter (`T::`) or dependent base, ADL, `using`
-  declarations and namespace aliases are not resolved, and the standard library outside the
-  workspace is not indexed;
+- a local or a parameter leads to its declaration in the function; a member, through the type
+  its object is declared with, to that class or a base; any other name to the declarations the
+  file's includes reach, in the scopes it is written in, so an overload set is a ranked set of
+  candidates;
+- names reached through a template parameter (`T::`) or a base that depends on one, ADL,
+  `using` declarations, `using namespace` and namespace aliases are not resolved, nor is a
+  type `auto` takes from what the resolver does not follow - arithmetic, most overloaded
+  operators, a lambda's result - and the standard library outside the workspace is not
+  indexed;
 - declarations synthesized solely by macro expansion have no symbol;
 - gitignored build output, unopened lazy folders and files over 4 MB are skipped.
 
@@ -104,6 +108,40 @@ single-pass lexical parsers and comment/string-aware identifier scanners for:
 `F12` and `Shift+F12` rank candidates by **same language** and **same repository** first so
 polyglot workspaces keep Rust, C#, C++, TypeScript and Python lookups isolated and exact.
 
+## Where a name leads
+
+`cpp_resolve` (`cpp::resolver`) says where a name at a place in a C or C++ file leads. It reads
+the index and the text around the name - no type checker, but the scopes and the types the
+code writes down:
+
+- **Locals and parameters**: the enclosing function is scanned block by block for what it
+  declares - parameters, a lambda's, `catch`, the conditions of `for`, `if`, `while` and
+  `switch`, structured bindings and statements - so a name leads to the declaration in scope
+  where it is used, an inner one hiding an outer. `a < b > c` and `a && b(c)` are not taken
+  for declarations.
+- **Members**: the type of what a member is reached through comes from its declaration - a
+  local, a parameter, a member or a global - through aliases, smart pointers, `auto` from a
+  call, a cast or `make_unique`, `*p`, `std::move`, `?:`, the elements of a container or a
+  class's `operator[]`, structured bindings over maps and pairs, and member templates
+  (`as<T>()`). The member is looked up in that class and its bases, a template base given the
+  arguments written for it (CRTP). A type the workspace does not declare - the standard
+  library's - leads nowhere rather than to a guess.
+- **Other names** lead to declarations the file can see: what its `#include`s reach,
+  transitively, looked up in the namespaces and classes the name is written in, then outward;
+  `ns::name` and `::name` from where they are qualified. `std` is always the global `std`.
+- **Ranking**: a call's count of arguments chooses among overloads. From a use the definition
+  comes first, and from a declaration its other half, in the same scope. Then the same file,
+  then the nearer folder. A definition in another platform's folder (`posix/`, `linux/`,
+  `mac/` on Windows; `win/` elsewhere) comes after this platform's, and an `#if` alternative
+  after the primary branch.
+
+When nothing the file can see declares a name, its declarations elsewhere in the repository
+are offered as a guess, which the status bar says. A member of a type not known is guessed from
+the classes the file can see; a name that could be several unrelated things is no link, though
+`F12` still offers each. Rust, C#, TypeScript and Python names resolve by name alone, ranked by
+language and repository. An answer takes a fraction of a millisecond, so it is asked again as
+the pointer moves.
+
 ## Compact zero-disk-cache memory architecture
 
 Rethinkify avoids a persistent disk index cache entirely — instead it rebuilds from disk at
@@ -158,13 +196,14 @@ import graph + CSR + VByte reverse index + zero-copy `#` catalog + Explore model
 
 ## Navigation commands
 
-- **`F12` — Go to Definition (or `#include`)**: resolves qualified names (`ui::style::colors`,
-  `::std`), member accesses (`.` / `->`) and `#include` lines (including external headers
-  via `compile_commands.json`). Pressing `F12` repeatedly at the destination cycles ranked
-  candidates without a popup.
+- **`F12` — Go to Definition (or `#include`)**: where the name at the caret leads
+  ([Where a name leads](#where-a-name-leads)), or the file an `#include` names (including
+  external headers via `compile_commands.json`). Pressing `F12` repeatedly at the destination
+  cycles the ranked candidates without a popup.
 - **A click on a link, navigating**: the same resolution, to the most relevant place - a use to
   its definition, a definition to its declaration and back, a name declared once to its
-  references ([design.md](design.md#navigation)).
+  references ([design.md](design.md#navigation)). The status bar says where a link leads while
+  the pointer rests on it.
 - **`Shift+F12` — Find References**: uses the identifier reverse index + parallel lexical
   scanner (skipping comments and strings), grouping results by file ranked by active file and
   repository and prefixing each match with `[enclosing_symbol]`.
@@ -173,12 +212,12 @@ import graph + CSR + VByte reverse index + zero-copy `#` catalog + Explore model
 - **`Ctrl+Shift+F12` — Go to Test**: switches between an implementation file and its
   corresponding test file (`foo.cpp` ↔ `test_foo.cpp` / `foo_tests.cpp` / `tests_cpp.cpp`).
 - **`Alt+Left` / `Alt+Right` — Back / Forward**: walks up to 64 places - every file, finding and result
-  the sidebar chose and every jump a link or a command made - skipping deleted files and clamping
-  out-of-range positions ([design.md](design.md#navigation)).
+  the sidebar chose, every jump a link or a command made, and Explore as it was left - skipping
+  deleted files and clamping out-of-range positions ([design.md](design.md#navigation)).
 
 ## Tests
 
 `tests_cpp.cpp` tests the lexer, declaration parser (including `end_line`, `#include`,
-real-world OSS idioms and indexing this repository), compressed reverse index, lexical
-references, test-counterpart lookup, read-only git history parsing, and large-scale Explore
-treemap culling. Run with `.\dd.ps1 test -L unit`.
+real-world OSS idioms and indexing this repository), where a name leads, compressed reverse
+index, lexical references, test-counterpart lookup, read-only git history parsing, and
+large-scale Explore treemap culling. Run with `.\dd.ps1 test -L unit`.

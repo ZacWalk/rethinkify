@@ -45,9 +45,9 @@ namespace
 		case cid::help_run_tests: return icon_index::test;
 		case cid::help_check_updates:
 		case cid::help_new_version: return icon_index::lightbulb;
+		case cid::help_send_crash_reports: return icon_index::debug;
 		case cid::view_word_wrap: return icon_index::word_wrap;
 		case cid::view_navigate_mode: return icon_index::navigate;
-		case cid::view_toggle_markdown: return icon_index::markdown;
 		case cid::view_refresh_folder: return icon_index::refresh;
 		case cid::view_next_result: return icon_index::next;
 		case cid::view_prev_result: return icon_index::previous;
@@ -138,7 +138,7 @@ std::string app_state::disabled_reason(const command_id id) const
 	case cid::edit_sort_remove_duplicates:
 	case cid::edit_spell_check:
 	case cid::view_word_wrap: return read_only ? "The document is read-only" : "Only in the text editor";
-	case cid::view_navigate_mode: return "Only in the text editor";
+	case cid::view_navigate_mode: return "Not while Explore shows";
 	case cid::view_next_result:
 	case cid::view_prev_result: return "Find something first, or search in files";
 	case cid::edit_find: return "Only in the text editor";
@@ -496,17 +496,11 @@ std::vector<command_def> app_state::make_commands()
 			[this] { toggle_word_wrap(); }
 		},
 		{
-			"Navigate the code, its names links that a click follows, or edit it",
+			"Navigate - the code's names are links, Markdown and CSV read as they render - or edit the text",
 			"&Navigate Mode", command_id::view_navigate_mode,
 			{platform::key::e, rethinkify::key_mod::ctrl | rethinkify::key_mod::shift},
-			[this] { return is_edit_text(get_mode()); }, [this] { return navigating(); },
+			[this] { return !_explore_shown; }, [this] { return navigating(); },
 			[this] { set_navigating(!navigating()); }
-		},
-		{
-			"Toggle markdown preview",
-			"&Markdown Preview", command_id::view_toggle_markdown, {platform::key::m, rethinkify::key_mod::ctrl},
-			nullptr, [this] { return is_markdown(get_mode()); },
-			[this] { toggle_markdown_view(); }
 		},
 		{
 			"Refresh the folder index or the current search",
@@ -594,6 +588,12 @@ std::vector<command_def> app_state::make_commands()
 			"Open Update Downloads", command_id::help_new_version, {},
 			[this] { return !_available_version.empty(); }, nullptr,
 			[this] { open_update_downloads(); }
+		},
+		{
+			"Send a report of a crash, from the start after it, so it can be fixed",
+			"Send &Crash Reports", command_id::help_send_crash_reports, {},
+			nullptr, [this] { return _send_crash_reports; },
+			[this] { set_send_crash_reports(!_send_crash_reports); }
 		},
 		{
 			"Run all tests",
@@ -723,7 +723,7 @@ std::vector<command_def> app_state::make_commands()
 			[this] { go_to_test(); }
 		},
 		{
-			"Go back to where you were",
+			"Go back to where you were: a place in a document, its changes, or Explore as you left it",
 			"&Back", command_id::nav_back,
 			{platform::key::left, rethinkify::key_mod::alt},
 			[this] { return can_go_back(); }, nullptr,
@@ -989,7 +989,7 @@ std::vector<ui::command_ptr> app_state::build_menu()
 		{
 			return std::vector<ui::command_ptr>{
 				item(cid::view_explore), item(cid::view_sidebar_overview), sep,
-				item(cid::view_navigate_mode), item(cid::view_word_wrap), item(cid::view_toggle_markdown)};
+				item(cid::view_navigate_mode), item(cid::view_word_wrap)};
 		}),
 		submenu("&Go", icon_index::forward, [item, sep]
 		{
@@ -1016,6 +1016,7 @@ std::vector<ui::command_ptr> app_state::build_menu()
 		{
 			std::vector<ui::command_ptr> help{item(cid::app_about), item(cid::help_check_updates)};
 			if (!_available_version.empty()) help.push_back(item(cid::help_new_version));
+			help.push_back(item(cid::help_send_crash_reports));
 			help.push_back(item(cid::help_run_tests));
 			return help;
 		}),
@@ -1109,6 +1110,10 @@ std::vector<ui::agent_command> app_state::agent_commands()
 		case cid::help_check_updates:
 			c.need = ui::agent_tier::network;
 			c.why = "asks GitHub about a newer release";
+			break;
+		case cid::help_send_crash_reports:
+			c.need = ui::agent_tier::network;
+			c.why = "decides whether crash reports go to diffractor.com";
 			break;
 		case cid::help_new_version:
 			c.need = ui::agent_tier::launch;

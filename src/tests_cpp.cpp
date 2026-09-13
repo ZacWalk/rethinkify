@@ -5,6 +5,7 @@
 #include "cpp_lex.h"
 #include "cpp_index.h"
 #include "cpp_refs.h"
+#include "cpp_resolve.h"
 #include "document.h"
 #include "explore_model.h"
 #include "git_history.h"
@@ -644,6 +645,291 @@ static void should_find_lexical_references_skipping_comments_and_strings()
 	should::is_equal(2, res.matches[0].line, "first match on declaration line");
 	should::is_equal(6, res.matches[1].line, "second match on call line");
 	should::is_equal("caller", res.matches[1].enclosing_symbol, "annotates call site with enclosing function");
+}
+
+//
+// Where a name leads
+//
+
+namespace
+{
+	// A small folder for the resolver: each file indexed, and its text read back as the editor would give it
+	struct resolver_folder
+	{
+		cpp::index idx;
+		std::unordered_map<uint32_t, std::string> texts;
+
+		uint32_t add(const std::string_view path, std::string text)
+		{
+			const auto file = idx.add_file(path);
+			idx.update_file(file, text);
+			texts[file] = std::move(text);
+			return file;
+		}
+
+		[[nodiscard]] cpp::resolver resolver()
+		{
+			return cpp::resolver(idx, [this](const uint32_t file)
+			{
+				const auto found = texts.find(file);
+				return found == texts.end() ? std::string_view{} : std::string_view(found->second);
+			});
+		}
+
+		// The name offset bytes into where needle first is on a line
+		[[nodiscard]] cpp::resolution at(cpp::resolver& r, const uint32_t file, const uint32_t line,
+		                                 const std::string_view needle, const size_t offset = 0)
+		{
+			const auto& text = texts[file];
+			size_t start = 0;
+			for (uint32_t l = 0; l < line && start != std::string::npos; ++l) start = text.find('\n', start) + 1;
+			const auto end = text.find('\n', start);
+			const auto found = std::string_view(text).substr(start, end - start).find(needle);
+			return r.resolve(file, line, static_cast<uint32_t>(found + offset));
+		}
+
+		// Where a resolution leads first: "local 4" for a local's line, else "file:line scope"
+		[[nodiscard]] std::string lead(const cpp::resolution& r) const
+		{
+			if (r.found == cpp::resolution::basis::local) return std::format("local {}", r.local_line);
+			if (r.candidates.empty()) return "none";
+			const auto& s = r.candidates.front();
+			return std::format("{}:{} {}", idx.file_path(s.file), s.line, idx.scope_of(s));
+		}
+	};
+}
+
+// A local or a parameter leads to where its function declares it: blocks hide what they declare once closed, a for's,
+// a lambda's and a structured binding's names are theirs, and a global of the same name is not it
+static void should_resolve_locals_and_parameters()
+{
+	resolver_folder folder;
+	const auto file = folder.add("locals.cpp", "struct item { int path; };\n"                          // 0
+	                                           "int path;\n"                                           // 1
+	                                           "int f(int count)\n"                                    // 2
+	                                           "{\n"                                                   // 3
+	                                           "\tint path = count, hi = 3;\n"                         // 4
+	                                           "\t{\n"                                                 // 5
+	                                           "\t\tint inner = path;\n"                               // 6
+	                                           "\t\tint hidden = inner;\n"                             // 7
+	                                           "\t}\n"                                                 // 8
+	                                           "\tfor (int i = 0; i < count; ++i) path += i;\n"        // 9
+	                                           "\tauto add = [&](int step) { return path + step; };\n" // 10
+	                                           "\tconst auto& [first, second] = pair();\n"             // 11
+	                                           "\tif (count < 1 && count > hi) return hi;\n"           // 12
+	                                           "\treturn path + add(1) + first + hidden;\n"            // 13
+	                                           "}\n"                                                   // 14
+	                                           "int g() { return path; }\n");                          // 15
+	auto r = folder.resolver();
+	should::is_equal("local 4", folder.lead(folder.at(r, file, 6, "path")), "a local declared before the block");
+	should::is_equal("local 2", folder.lead(folder.at(r, file, 4, "count")), "a parameter");
+	should::is_equal("local 9", folder.lead(folder.at(r, file, 9, "+= i", 3)), "what a for declares");
+	should::is_equal("local 10", folder.lead(folder.at(r, file, 10, "+ step", 2)), "a lambda's parameter");
+	should::is_equal("local 4", folder.lead(folder.at(r, file, 10, "return path", 7)), "captured from the function");
+	should::is_equal("local 11", folder.lead(folder.at(r, file, 13, "first")), "a structured binding");
+	should::is_equal("local 4", folder.lead(folder.at(r, file, 12, "return hi", 7)),
+	                 "a declarator after a comma, not a comparison");
+	should::is_equal("none", folder.lead(folder.at(r, file, 13, "hidden")), "a block's local is gone once it closes");
+	should::is_equal("locals.cpp:1 ", folder.lead(folder.at(r, file, 15, "path")),
+	                 "a global, not a member that shares its name");
+	const auto declared = folder.at(r, file, 4, "path");
+	should::is_equal_true(declared.found == cpp::resolution::basis::local && declared.at_declaration,
+	                      "a local where it is declared");
+}
+
+// A member reached through something leads to its class, worked out from what it is reached through: a parameter, a
+// pointer, an alias of a smart pointer, auto from a call or std::make_unique, a base, a member's member, a function's
+// result, an element of a container; the standard library's members lead nowhere
+static void should_resolve_members_through_their_types()
+{
+	resolver_folder folder;
+	folder.add("shapes.h", "#pragma once\n"                                     // 0
+	                       "#include <memory>\n"                                // 1
+	                       "struct shape { int area() const; int id = 0; };\n"  // 2
+	                       "struct circle { int area() const; int id = 0; };\n" // 3
+	                       "struct square : public shape { int side = 0; };\n"  // 4
+	                       "using shape_ptr = std::shared_ptr<shape>;\n"        // 5
+	                       "shape_ptr make_shape();\n"                          // 6
+	                       "struct holder { shape_ptr held; circle* ring = nullptr; shape_ptr get_shape() const; };\n");
+	const auto file = folder.add("shapes.cpp",
+	                             "#include \"shapes.h\"\n"                                         // 0
+	                             "int shape::area() const { return id; }\n"                        // 1
+	                             "int circle::area() const { return id * 2; }\n"                   // 2
+	                             "int use(const shape& s, circle* c, square q, const holder& h)\n" // 3
+	                             "{\n"                                                             // 4
+	                             "\tshape_ptr p = make_shape();\n"                                 // 5
+	                             "\tauto made = make_shape();\n"                                   // 6
+	                             "\tauto owned = std::make_unique<circle>();\n"                    // 7
+	                             "\tstd::vector<circle> rings;\n"                                  // 8
+	                             "\tint total = s.area() + c->area() + p->area();\n"               // 9
+	                             "\ttotal += made->area() + owned->area() + q.area();\n"           // 10
+	                             "\ttotal += q.id + q.side + h.held->id + h.ring->id + h.get_shape()->area();\n"
+	                             "\ttotal += rings[0].area() + static_cast<int>(rings.size());\n" // 12
+	                             "\tfor (const auto& r : rings) total += r.area();\n"             // 13
+	                             "\treturn total;\n"                                              // 14
+	                             "}\n");
+	auto r = folder.resolver();
+	const auto scope = [&](const uint32_t line, const std::string_view needle, const size_t offset)
+	{
+		const auto res = folder.at(r, file, line, needle, offset);
+		return res.candidates.empty() ? std::string("none") : std::string(folder.idx.scope_of(res.candidates[0]));
+	};
+	should::is_equal("shape", scope(9, "s.area", 2), "through a reference parameter");
+	should::is_equal("circle", scope(9, "c->area", 3), "through a pointer");
+	should::is_equal("shape", scope(9, "p->area", 3), "through an alias of a smart pointer");
+	should::is_equal("shape", scope(10, "made->area", 6), "through auto given a function's result");
+	should::is_equal("circle", scope(10, "owned->area", 7), "through auto given std::make_unique");
+	should::is_equal("shape", scope(10, "q.area", 2), "found in a base");
+	should::is_equal("shape", scope(11, "q.id", 2), "a base's member variable");
+	should::is_equal("square", scope(11, "q.side", 2), "the class's own");
+	should::is_equal("shape", scope(11, "held->id", 6), "through a member");
+	should::is_equal("circle", scope(11, "ring->id", 6), "through a member pointer");
+	should::is_equal("shape", scope(11, "get_shape()->area", 13), "through what a member function returns");
+	should::is_equal("circle", scope(12, "].area", 2), "an element of a container");
+	should::is_equal("circle", scope(13, "r.area", 2), "what a range-for walks");
+	should::is_equal("none", scope(12, "rings.size", 6), "the standard library's member leads nowhere");
+	should::is_equal("shape", scope(1, "return id", 7), "a member written alone in a method");
+	should::is_equal("circle", scope(2, "return id", 7), "of its own class");
+	const auto area = folder.at(r, file, 9, "s.area", 2);
+	should::is_equal_true(area.candidates.size() == 2 && (area.candidates[0].flags & cpp::symbol_flag::definition) != 0,
+	                      "the definition first, then the declaration");
+}
+
+// A type's names are looked up where the type is written, so review::model_ptr is review's model and not explore's; a
+// member of a type the folder does not declare leads nowhere rather than to another class's; and a && b(c) in a
+// condition declares nothing
+static void should_resolve_types_where_they_are_written()
+{
+	resolver_folder folder;
+	folder.add("models.h", "#include <memory>\n"
+	                       "namespace review { struct model { int files = 0; }; "
+	                       "using model_ptr = std::shared_ptr<const model>; }\n"
+	                       "namespace explore { struct model { int files = 0; }; "
+	                       "using model_ptr = std::shared_ptr<const model>; }\n"
+	                       "struct widget { void layout(); };\n");
+	const auto file = folder.add("use.cpp", "#include \"models.h\"\n"
+	                                        "struct holder { review::model_ptr _review; };\n"
+	                                        "int use(holder& h, ui::element& e, bool ready)\n"
+	                                        "{\n"
+	                                        "\te.layout();\n"
+	                                        "\tif (ready && check(h)) return h._review->files;\n"
+	                                        "\treturn 0;\n"
+	                                        "}\n");
+	auto r = folder.resolver();
+	const auto scope = [&](const uint32_t line, const std::string_view needle, const size_t offset)
+	{
+		const auto res = folder.at(r, file, line, needle, offset);
+		return res.candidates.empty() ? std::string("none") : std::string(folder.idx.scope_of(res.candidates[0]));
+	};
+	should::is_equal("review::model", scope(5, "->files", 2), "an alias's type looked up in the alias's namespace");
+	should::is_equal("none", scope(4, "e.layout", 2), "a member of a type outside the folder is nothing in it");
+	const auto check = folder.at(r, file, 5, "check");
+	should::is_equal_true(check.found != cpp::resolution::basis::local, "a call in a condition is no declaration");
+
+	// auto given what a qualified function returns, in an anonymous namespace
+	folder.add("lib/file.h", "namespace platform\n{\n\tclass file\n\t{\n\tpublic:\n"
+	                         "\t\t[[nodiscard]] virtual uint64_t size() const = 0;\n"
+	                         "\t\tvirtual uint64_t read(uint8_t* buf, uint64_t buf_size) const = 0;\n\t};\n"
+	                         "\tusing file_ptr = std::shared_ptr<file>;\n"
+	                         "\tfile_ptr open_file(core::file_path path, file_open_mode mode);\n}\n");
+	const auto reader = folder
+	                        .add("app/read.cpp",
+	                             "#include \"lib/file.h\"\nnamespace\n{\n"
+	                             "\tstd::string read_text(const core::file_path& path)\n\t{\n"
+	                             "\t\tconst auto handle = platform::open_file(path, platform::file_open_mode::read);\n"
+	                             "\t\treturn handle->read(nullptr, handle->size());\n\t}\n}\n");
+	auto r2 = folder.resolver();
+	const auto read = folder.at(r2, reader, 6, "->read", 2);
+	should::is_equal("platform::file",
+	                 read.candidates.empty() ? std::string("none")
+	                                         : std::string(folder.idx.scope_of(read.candidates[0])),
+	                 "through auto given a qualified function's result");
+
+	// A base named after a template's parameter is the argument the class derives with; a namespace before :: leads
+	// nowhere
+	const auto controls = folder.add(
+		"lib/control.h", "namespace ui\n{\n\tclass control { public: void invalidate(); };\n"
+						 "\ttemplate <class Derived, class Base> class control_with_features : public Base {};\n"
+						 "\tclass view : public control_with_features<view, control> "
+						 "{ void paint() { invalidate(); } ui::control* parent = nullptr; };\n}\n");
+	auto r3 = folder.resolver();
+	const auto invalidate = folder.at(r3, controls, 4, "{ invalidate", 2);
+	should::is_equal("ui::control",
+	                 invalidate.candidates.empty() ? std::string("none")
+	                                               : std::string(folder.idx.scope_of(invalidate.candidates[0])),
+	                 "a member of the base a template parameter names");
+	const auto qualifier = folder.at(r3, controls, 4, "ui::", 0);
+	should::is_equal_true(qualifier.found == cpp::resolution::basis::none, "a namespace qualifying a name is no link");
+
+	// A structured binding over a map is its key and its value; a member template's parameter is what the call gives
+	const auto items = folder.add("app/items.cpp",
+	                              "#include <map>\nstruct entry { int size_hint = 0; };\n"
+	                              "struct list_item { template <typename T> std::shared_ptr<T> as() const; };\n"
+	                              "void walk(const std::map<int, entry>& entries, const list_item& item)\n{\n"
+	                              "\tfor (const auto& [key, value] : entries) (void)value.size_hint;\n"
+	                              "\tconst auto row = item.as<entry>();\n\t(void)row->size_hint;\n}\n");
+	auto r4 = folder.resolver();
+	const auto scope_of = [&](const cpp::resolution& res)
+	{
+		return res.candidates.empty() ? std::string("none") : std::string(folder.idx.scope_of(res.candidates[0]));
+	};
+	should::is_equal("entry", scope_of(folder.at(r4, items, 5, "value.size_hint", 6)), "a map's value, bound");
+	should::is_equal("entry", scope_of(folder.at(r4, items, 7, "row->size_hint", 5)), "what as<entry>() makes");
+}
+
+// What a file sees through its #includes decides which of two same-named types it means; an #include not beside the
+// file is found by the end of its path
+static void should_resolve_what_the_includes_reach()
+{
+	resolver_folder folder;
+	folder.add("one/gadget.h", "struct gadget { void run(); };\n");
+	folder.add("two/gadget.h", "struct gadget { void stop(); };\n");
+	const auto one = folder.add("one/use.cpp", "#include \"gadget.h\"\nvoid use(gadget& g) { g.run(); }\n");
+	const auto app = folder.add("app/main.cpp", "#include \"two/gadget.h\"\nvoid main_loop(gadget& g) { g.stop(); }\n");
+	auto r = folder.resolver();
+	should::is_equal("one/gadget.h:0 ", folder.lead(folder.at(r, one, 1, "gadget&")), "the header beside the file");
+	should::is_equal("two/gadget.h:0 ", folder.lead(folder.at(r, app, 1, "gadget&")), "the header its path names");
+	should::is_equal_true(r.sees(app, folder.idx.find_file("two/gadget.h")) &&
+	                          !r.sees(app, folder.idx.find_file("one/gadget.h")),
+	                      "and only what it includes");
+}
+
+// A name where it is declared leads to its other half: the same overload in the same class, not another class's
+static void should_resolve_a_declaration_to_its_other_half()
+{
+	resolver_folder folder;
+	const auto header = folder.add("both.h", "struct first { void run(); void run(int times); };\n"
+	                                         "struct second { void run(); };\n");
+	const auto source = folder.add("both.cpp", "#include \"both.h\"\n"
+	                                           "void first::run() {}\n"
+	                                           "void first::run(int times) {}\n"
+	                                           "void second::run() {}\n");
+	auto r = folder.resolver();
+	const auto definition = folder.at(r, source, 1, "run");
+	should::is_equal_true(definition.at_declaration, "a definition is a declaration");
+	should::is_equal("both.h:0 first", folder.lead(definition), "leads to its own declaration");
+	should::is_equal(20, static_cast<int>(definition.candidates.front().column), "the overload taking nothing");
+	should::is_equal("both.cpp:2 first", folder.lead(folder.at(r, header, 0, "run(int", 0)),
+	                 "and a declaration to its definition");
+}
+
+// A name written alone in a method is the class's member before a free function of the same name, and in nested
+// namespaces the innermost's; a call is matched to the overload taking as many arguments
+static void should_resolve_names_by_scope_and_overload()
+{
+	resolver_folder folder;
+	const auto file = folder.add("calls.cpp", "void draw();\n"
+	                                          "struct canvas { void draw(); void paint() { draw(); } };\n"
+	                                          "namespace outer { void helper(); namespace inner { void helper(); "
+	                                          "void go() { helper(); } } }\n"
+	                                          "int pick(int a);\n"
+	                                          "int pick(int a, int b);\n"
+	                                          "int call() { return pick(1, 2); }\n");
+	auto r = folder.resolver();
+	should::is_equal("calls.cpp:1 canvas", folder.lead(folder.at(r, file, 1, "{ draw", 2)), "the class's own member");
+	should::is_equal("calls.cpp:2 outer::inner", folder.lead(folder.at(r, file, 2, "{ helper", 2)),
+	                 "the innermost namespace's");
+	should::is_equal("calls.cpp:4 ", folder.lead(folder.at(r, file, 5, "pick")), "the overload taking two");
 }
 
 static void should_find_test_counterpart()
@@ -1326,6 +1612,13 @@ void register_cpp_tests(tests& suite)
 	                    should_record_declaration_ranges_enclosing_scopes_and_includes);
 	suite.register_test("should find lexical references skipping comments and strings",
 	                    should_find_lexical_references_skipping_comments_and_strings);
+	suite.register_test("should resolve locals and parameters", should_resolve_locals_and_parameters);
+	suite.register_test("should resolve members through their types", should_resolve_members_through_their_types);
+	suite.register_test("should resolve types where they are written", should_resolve_types_where_they_are_written);
+	suite.register_test("should resolve what the includes reach", should_resolve_what_the_includes_reach);
+	suite.register_test("should resolve a declaration to its other half",
+	                    should_resolve_a_declaration_to_its_other_half);
+	suite.register_test("should resolve names by scope and overload", should_resolve_names_by_scope_and_overload);
 	suite.register_test("should find test counterpart", should_find_test_counterpart);
 	suite.register_test("should parse read-only git history and bursts", should_parse_read_only_git_history_and_bursts);
 	suite.register_test("should build explore model and cull large treemap",

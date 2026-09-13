@@ -28,10 +28,11 @@ What the review looks for, and why each signal matters, is in [docs/review.md](d
 
 ## Around the review
 
-- **Navigate and Edit** — the editor starts in **Navigate**: the text does not change, and a name that leads somewhere
-  is a link - a click goes from a use to the definition, from a definition to its declaration and back, a right-click
-  offers the rest. **Edit** (`Ctrl+Shift+E`, or the status bar) changes the text. **Back** and **Forward** return
-  through every file, finding and result the sidebar chose and every jump a link made.
+- **Navigate and Edit** — Rethinkify starts in **Navigate**: the text does not change, Markdown and CSV read as they
+  render, and a name that leads somewhere is a link - the status bar says where, a click goes from a use to the
+  definition, from a definition to its declaration and back, a right-click offers the rest. **Edit** (`Ctrl+Shift+E`,
+  or the status bar) shows and changes the text. **Back** and **Forward** return through every file, finding and
+  result the sidebar chose, every jump a link made, and Explore as you left it.
 - **Projects** — each project the folder holds (dd, just, make, CMake, Cargo, .NET, Node, Python) is a row above the
   file tree: **Run** opens a console running it, **Console** opens one in its folder; its menu builds and tests.
   Output stays in the console - Windows Terminal or PowerShell on Windows, the system's terminal elsewhere.
@@ -42,8 +43,10 @@ What the review looks for, and why each signal matters, is in [docs/review.md](d
   Definition, Find References, Go to Test and search over a reverse index built in seconds on 60,000 files.
 - **Agents** — an MCP server (`-mcp`) gives an agent the same review: `review`, `change_briefing`, `code_quality`,
   `projects` and the navigation tools ([docs/mcp.md](docs/mcp.md)).
-- **Updates** — the title-bar lightbulb appears when GitHub has a newer stable release. Click it for downloads,
-  or use **Help > Check for Updates** to check again. Rethinkify does not download or install updates automatically.
+- **Updates and crash reports** — the title-bar lightbulb appears when GitHub has a newer stable release. Click it
+  for downloads, or use **Help > Check for Updates** to check again. Rethinkify does not download or install updates
+  automatically. The start after a crash sends its report to diffractor.com, never a code file, while
+  **Help > Send Crash Reports** is on, as it is unless you turn it off ([docs/deployment.md](docs/deployment.md)).
 
 ## Key shortcuts
 
@@ -91,10 +94,11 @@ The built executables are `exe\rethinkify-64.exe` / `exe\rethinkify-64d.exe` on 
 - [docs/review.md](docs/review.md) — what the review looks for in a change, and the evidence behind each signal
 - [docs/design.md](docs/design.md) — architecture, the review, projects, Explore, workspaces, configuration and
   command-line modes
-- [docs/cpp.md](docs/cpp.md) — polyglot C/C++, Rust, C#, TypeScript/JS & Python parsers, compact in-memory CSR
-  symbol table and compressed reverse index (no disk cache), and real-world codebase benchmarks
+- [docs/cpp.md](docs/cpp.md) — polyglot C/C++, Rust, C#, TypeScript/JS & Python parsers, where a C/C++ name leads,
+  compact in-memory CSR symbol table and compressed reverse index (no disk cache), and real-world codebase benchmarks
 - [docs/mcp.md](docs/mcp.md) — MCP server setup, permission tiers, navigation/Explore tools and headless testing
-- [docs/deployment.md](docs/deployment.md) — building the Windows installer and Linux Debian package
+- [docs/deployment.md](docs/deployment.md) — building the Windows installer and Linux Debian package; the update
+  check and crash reports
 - [AGENTS.md](AGENTS.md) — contributor and coding-agent conventions
 
 ## License
