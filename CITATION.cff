@@ -12,13 +12,13 @@ url: "https://rethinkify.com"
 abstract: >-
   Rethinkify is a fast, native polyglot code navigator, visual Change Observatory,
   diff reviewer and editor for large C/C++, Rust, C#, TypeScript/JS and Python
-  repositories and multi-repo workspaces. Written in C++23 on libdesktop, it runs
+  repositories and multi-repo workspaces. Written in C17 on libdesktop, it runs
   on Windows, Linux and macOS with no language-server overhead and no persistent
   disk index cache.
 keywords:
   - "code navigation"
   - "code visualization"
   - "code editor"
-  - "C++23"
+  - "C17"
   - "libdesktop"
 license: MIT

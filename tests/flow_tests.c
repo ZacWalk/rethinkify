@@ -1,0 +1,1196 @@
+// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// Copyright 2026  Zac Walker
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The flow's cases: Back and Forward and their history rules, the recent lists, the reads through RT_JOB_LOAD, the saves,
+// the questions that cannot be shown, and zoom. Each case works on rt_state()'s flow and documents, and reset puts back
+// what it changed. Files are written in the run's own folder; the scheduler and the window's mailbox are the tests' own.
+
+#include "rt_flow.h"
+
+#include "rt_app.h"
+#include "rt_chrome.h"
+#include "rt_disk.h"
+#include "rt_doc.h"
+#include "rt_job.h"
+#include "rt_main.h"
+#include "rt_path.h"
+#include "rt_seams.h"
+#include "rt_settings.h"
+#include "rt_test_support.h"
+#include "rt_ui.h"
+#include "rt_util.h"
+#include "rt_workspace.h"
+
+#include "libdesktop/platform.h"
+#include "libdesktop/sys/sync.h"
+#include "libdesktop/sys/transfer.h"
+#include "libdesktop/text/buffer.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define RT_FLOW_TEST_WAIT_MS 10000
+
+static dd_string none(void)
+{
+	return dd_string_cstr("");
+}
+
+static void close_question(void)
+{
+	rt_shell_state* shell = &rt_state()->shell;
+	if (!shell->question_open) return;
+	rt_main_answer(RT_ANSWER_CANCEL);
+	shell->question_open = false;
+	shell->question_answered = false;
+	shell->question_answer = NULL;
+	shell->question_ctx = NULL;
+}
+
+static void hold_question(void)
+{
+	rt_state()->shell.question_open = true;
+}
+
+static void reset_flow(void)
+{
+	close_question();
+	rt_app* app = rt_state();
+	rt_docs* docs = &app->docs;
+	for (size_t i = 0; i < RT_RESIDENT_DOCUMENTS; ++i)
+	{
+		rt_doc_free(docs->slot[i]);
+		docs->slot[i] = NULL;
+	}
+	docs->count = 0;
+	docs->active = RT_RESIDENT_DOCUMENTS;
+	docs->clock = 0;
+	memset(docs->last_use, 0, sizeof docs->last_use);
+
+	rt_flow_state* f = &app->flow;
+	dd_arena_free(&f->text);
+	dd_arena_free(&f->root_text);
+	dd_arena_free(&f->scratch);
+	memset(f, 0, sizeof *f);
+
+	rt_session_free(&app->session);
+	(void)rt_session_init(&app->session);
+	memset(app->disk.marks, 0, sizeof app->disk.marks);
+	app->settings.text_size = RT_FONT_TEXT_DEFAULT;
+	app->settings.list_size = RT_FONT_LIST_DEFAULT;
+	rt_chrome_set_message(none());
+}
+
+static size_t slot_of(const rt_doc* doc)
+{
+	const rt_docs* docs = &rt_state()->docs;
+	for (size_t i = 0; i < RT_RESIDENT_DOCUMENTS; ++i)
+	{
+		if (docs->slot[i] == doc) return i;
+	}
+	return RT_RESIDENT_DOCUMENTS;
+}
+
+static rt_doc* open_doc(const dd_string path, const dd_string text)
+{
+	rt_doc* doc = NULL;
+	if (rt_doc_new(path, &doc) != DD_OK) return NULL;
+	if (txt_buffer_set_text(rt_doc_buffer(doc), text) != DD_OK)
+	{
+		rt_doc_free(doc);
+		return NULL;
+	}
+	txt_buffer_set_modified(rt_doc_buffer(doc), false);
+	rt_doc_free(rt_docs_add(&rt_state()->docs, doc));
+	rt_flow_activate(slot_of(doc));
+	return doc;
+}
+
+static dd_string lines_text(dd_arena* arena, const size_t count)
+{
+	const size_t cap = count * 16 + 1;
+	char* buffer = dd_arena_alloc_uninit(arena, cap, 1);
+	size_t n = 0;
+	for (size_t i = 0; buffer != NULL && i < count; ++i)
+	{
+		n += (size_t)snprintf(buffer + n, cap - n, "line %zu\n", i);
+	}
+	return buffer != NULL ? ld_string_make((const uint8_t*)buffer, n) : none();
+}
+
+static bool file_with(rt_test_run* run, const char* name, const char* text, dd_string* path)
+{
+	if (!rt_test_file(run, dd_string_cstr(name), path)) return false;
+	return rt_test_write_file(run, *path, dd_string_bytes(dd_string_cstr(text)));
+}
+
+static bool file_holds(rt_test_run* run, const dd_string path, const dd_string text)
+{
+	dd_view_u8 bytes = {NULL, 0};
+	if (!rt_test_read_file(run, path, &bytes)) return false;
+	return bytes.len == text.len && (text.len == 0 || memcmp(bytes.p, text.p, text.len) == 0);
+}
+
+// ---- The job scheduler, for the cases that read a document ------------------------------------------------------------
+
+typedef struct flow_jobs
+{
+	rt_seams saved;
+	rt_seams installed;
+	sys_event announced;
+} flow_jobs;
+
+static dd_status quiet_post(void* ctx, uint64_t token, int64_t value)
+{
+	(void)token;
+	(void)value;
+	sys_event_set(ctx);
+	return DD_OK;
+}
+
+static bool jobs_start(flow_jobs* fj, rt_test_run* run)
+{
+	memset(fj, 0, sizeof *fj);
+	fj->saved = *rt_seams_get();
+	fj->installed = fj->saved;
+	fj->installed.ctx = &fj->announced;
+	fj->installed.post = quiet_post;
+	dd_error se;
+	memset(&se, 0, sizeof se);
+	if (sys_event_init(&fj->announced, false, false, &se) != DD_OK)
+	{
+		rt_test_expect_true(run, false, dd_string_cstr("the announcement does not start"));
+		return false;
+	}
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	if (rt_jobs_start(&rt_state()->jobs, 2, &error) != DD_OK)
+	{
+		rt_test_expect_true(run, false, dd_string_cstr("the scheduler does not start"));
+		sys_event_destroy(&fj->announced);
+		return false;
+	}
+	rt_seams_set(&fj->installed);
+	return true;
+}
+
+static void jobs_stop(flow_jobs* fj)
+{
+	rt_jobs_stop(&rt_state()->jobs);
+	rt_seams_set(&fj->saved);
+	sys_event_destroy(&fj->announced);
+}
+
+static bool drain_loads(flow_jobs* fj, const uint32_t want)
+{
+	uint32_t handled = 0;
+	while (handled < want)
+	{
+		rt_ticket ticket;
+		const dd_block* result = NULL;
+		while (rt_job_take(&rt_state()->jobs, RT_JOB_LOAD, &ticket, &result))
+		{
+			rt_flow_job_done(ticket, result);
+			++handled;
+		}
+		if (handled >= want) break;
+		if (sys_event_wait(&fj->announced, RT_FLOW_TEST_WAIT_MS) != DD_OK) return false;
+	}
+	return true;
+}
+
+static bool open_offscreen(rt_test_run* run)
+{
+	pf_config cfg;
+	memset(&cfg, 0, sizeof cfg);
+	cfg.alloc = rt_alloc();
+	cfg.ui = rt_ui_app();
+	cfg.render = PF_RENDER_SOFTWARE;
+	const pf_app empty = {0};
+	if (!rt_test_expect_true(run, pf_begin(&cfg, &empty) == DD_OK, dd_string_cstr("the platform begins")))
+	{
+		return false;
+	}
+	if (!rt_test_expect_true(run, rt_ui_open(true, NULL) == DD_OK, dd_string_cstr("the offscreen window opens")))
+	{
+		(void)pf_end();
+		return false;
+	}
+	return true;
+}
+
+static void close_offscreen(void)
+{
+	(void)pf_window_close(RT_WINDOW_MAIN);
+	(void)pf_end();
+}
+
+// ---- Back and Forward --------------------------------------------------------------------------------------------------
+
+static void should_track_back_and_forward(rt_test_run* run)
+{
+	reset_flow();
+	rt_test_expect_true(run, !rt_flow_can_back() && !rt_flow_can_forward(), dd_string_cstr("nowhere to go at first"));
+	rt_test_expect_true(run, !rt_flow_back(), dd_string_cstr("back reports, and does not reach for an empty stack"));
+	rt_test_expect_equal_string(run, dd_string_cstr("Nowhere to go back to."), rt_chrome_message(),
+	                            dd_string_cstr("the message says so"));
+
+	dd_string a_path, b_path;
+	if (!rt_test_file(run, dd_string_cstr("a.txt"), &a_path) || !rt_test_file(run, dd_string_cstr("b.txt"), &b_path))
+	{
+		reset_flow();
+		return;
+	}
+	rt_doc* a = open_doc(a_path, dd_string_cstr("alpha\n"));
+	rt_doc* b = open_doc(b_path, dd_string_cstr("beta\n"));
+	if (a == NULL || b == NULL)
+	{
+		reset_flow();
+		return;
+	}
+
+	rt_flow_activate(slot_of(a));
+	rt_flow_record();
+	rt_test_expect_true(run, rt_flow_can_back() && !rt_flow_can_forward(),
+	                    dd_string_cstr("a jump remembers where it left"));
+	rt_flow_activate(slot_of(b));
+
+	rt_test_expect_true(run, rt_flow_back(), dd_string_cstr("back returns to the recorded place"));
+	rt_test_expect_true(run, rt_docs_active(&rt_state()->docs) == a, dd_string_cstr("and shows that document"));
+	rt_test_expect_true(run, rt_flow_can_forward(), dd_string_cstr("forward then leads to where back left"));
+	rt_test_expect_true(run, rt_flow_forward(), dd_string_cstr("forward goes on"));
+	rt_test_expect_true(run, rt_docs_active(&rt_state()->docs) == b, dd_string_cstr("and shows the document again"));
+	rt_test_expect_true(run, rt_flow_can_back() && !rt_flow_can_forward(), dd_string_cstr("nothing lies ahead now"));
+	reset_flow();
+}
+
+static void should_drop_forward_places_on_a_new_place(rt_test_run* run)
+{
+	reset_flow();
+	dd_string a_path, b_path;
+	if (!rt_test_file(run, dd_string_cstr("a.txt"), &a_path) || !rt_test_file(run, dd_string_cstr("b.txt"), &b_path))
+	{
+		reset_flow();
+		return;
+	}
+	rt_doc* a = open_doc(a_path, dd_string_cstr("alpha\n"));
+	rt_doc* b = open_doc(b_path, dd_string_cstr("beta\n"));
+	if (a == NULL || b == NULL)
+	{
+		reset_flow();
+		return;
+	}
+	rt_flow_activate(slot_of(a));
+	rt_flow_record();
+	rt_flow_activate(slot_of(b));
+	rt_test_expect_true(run, rt_flow_back(), dd_string_cstr("back goes to a"));
+	rt_test_expect_true(run, rt_flow_can_forward(), dd_string_cstr("b lies ahead"));
+
+	rt_flow_record();
+	rt_test_expect_true(run, !rt_flow_can_forward(), dd_string_cstr("a new place drops the forward places"));
+	reset_flow();
+}
+
+static void should_not_repeat_the_same_place(rt_test_run* run)
+{
+	reset_flow();
+	dd_string a_path;
+	if (!rt_test_file(run, dd_string_cstr("a.txt"), &a_path))
+	{
+		reset_flow();
+		return;
+	}
+	if (open_doc(a_path, dd_string_cstr("alpha\n")) == NULL)
+	{
+		reset_flow();
+		return;
+	}
+	rt_flow_record();
+	rt_flow_record();
+	rt_test_expect_true(run, rt_flow_back(), dd_string_cstr("the one place goes back to itself"));
+	rt_test_expect_true(run, !rt_flow_back(), dd_string_cstr("and there is no second place"));
+	reset_flow();
+}
+
+static void should_keep_only_the_newest_back_places(rt_test_run* run)
+{
+	reset_flow();
+	dd_arena* arena = rt_test_arena(run);
+	dd_string a_path;
+	if (!rt_test_file(run, dd_string_cstr("a.txt"), &a_path))
+	{
+		reset_flow();
+		return;
+	}
+	rt_doc* a = open_doc(a_path, lines_text(arena, 80));
+	if (a == NULL)
+	{
+		reset_flow();
+		return;
+	}
+	for (int32_t line = 0; line < 70; ++line)
+	{
+		txt_buffer_set_cursor(rt_doc_buffer(a), (txt_location){0, line});
+		rt_flow_record();
+	}
+	size_t walked = 0;
+	while (walked < 100 && rt_flow_back()) ++walked;
+	rt_test_expect_equal_size(run, RT_HISTORY_ENTRIES, walked,
+	                          dd_string_cstr("the newest sixty-four places are kept"));
+	reset_flow();
+}
+
+static void should_keep_places_valid_as_the_text_is_compacted(rt_test_run* run)
+{
+	reset_flow();
+	dd_arena* arena = rt_test_arena(run);
+	dd_string names[3];
+	rt_doc* docs[3];
+	const char* files[3] = {"a.txt", "b.txt", "c.txt"};
+	for (size_t i = 0; i < 3; ++i)
+	{
+		if (!rt_test_file(run, dd_string_cstr(files[i]), &names[i]))
+		{
+			reset_flow();
+			return;
+		}
+		docs[i] = open_doc(names[i], lines_text(arena, 60));
+		if (docs[i] == NULL)
+		{
+			reset_flow();
+			return;
+		}
+	}
+	for (int32_t i = 0; i < 200; ++i)
+	{
+		const size_t which = (size_t)i % 3;
+		rt_flow_activate(slot_of(docs[which]));
+		txt_buffer_set_cursor(rt_doc_buffer(docs[which]), (txt_location){0, i % 50});
+		rt_flow_record();
+	}
+	rt_test_expect_true(run, rt_flow_back(), dd_string_cstr("back shows the newest place"));
+	rt_test_expect_true(run, rt_flow_back(), dd_string_cstr("and the one before it"));
+	rt_test_expect_true(run, rt_docs_active(&rt_state()->docs) == docs[0], dd_string_cstr("in its own document"));
+	rt_test_expect_equal_i64(run, 48, txt_buffer_cursor(rt_doc_buffer(docs[0])).y, dd_string_cstr("on its own line"));
+	reset_flow();
+}
+
+// ---- Opening ------------------------------------------------------------------------------------------------------------
+
+static void should_select_the_range_of_an_open_document(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	if (!rt_test_file(run, dd_string_cstr("range.txt"), &path))
+	{
+		reset_flow();
+		return;
+	}
+	rt_doc* doc = open_doc(path, lines_text(rt_test_arena(run), 80));
+	if (doc == NULL)
+	{
+		reset_flow();
+		return;
+	}
+	rt_doc_set_disk_time(doc, RT_DISK_TIME_FAILED);
+	rt_test_expect_true(run, rt_flow_open_range(path, 42, 4, 3) == DD_OK, dd_string_cstr("the document opens"));
+	const txt_selection sel = txt_buffer_selection(rt_doc_buffer(doc));
+	rt_test_expect_equal_i64(run, 4, sel.start.x, dd_string_cstr("the range starts at its column"));
+	rt_test_expect_equal_i64(run, 7, sel.end.x, dd_string_cstr("and ends after its length"));
+	rt_test_expect_equal_i64(run, 42, sel.end.y, dd_string_cstr("on its line"));
+	rt_test_expect_equal_i64(run, 42, rt_state()->docview.reveal_at.y,
+	                         dd_string_cstr("and asks the document view to reveal the line"));
+	reset_flow();
+}
+
+static void should_say_a_missing_file_was_not_found(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	if (!rt_test_file(run, dd_string_cstr("never-written.txt"), &path))
+	{
+		reset_flow();
+		return;
+	}
+	rt_test_expect_true(run, rt_flow_open_path(path, 0, 0) == DD_NOT_FOUND, dd_string_cstr("the file is not opened"));
+	char message[512];
+	(void)snprintf(message, sizeof message, "'%.*s' was not found.", (int)path.len, (const char*)path.p);
+	rt_test_expect_equal_string(run, dd_string_cstr(message), rt_chrome_message(),
+	                            dd_string_cstr("the message names it"));
+	reset_flow();
+}
+
+static void should_read_a_file_through_a_load_job(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	if (!file_with(run, "read.txt", "loaded text\n", &path))
+	{
+		reset_flow();
+		return;
+	}
+	flow_jobs fj;
+	if (!jobs_start(&fj, run))
+	{
+		reset_flow();
+		return;
+	}
+	rt_test_expect_true(run, rt_flow_open_path(path, -1, -1) == DD_OK, dd_string_cstr("the read is started"));
+	rt_test_expect_true(run, rt_docs_active(&rt_state()->docs) != NULL,
+	                    dd_string_cstr("the document is shown before its text arrives"));
+	rt_test_expect_true(run, drain_loads(&fj, 1), dd_string_cstr("the read arrives"));
+	rt_doc* doc = rt_docs_active(&rt_state()->docs);
+	rt_test_expect_true(run, doc != NULL && rt_doc_disk_time(doc) > 1,
+	                    dd_string_cstr("its text is read from its file"));
+	if (doc != NULL)
+	{
+		rt_test_expect_equal_string(run, dd_string_cstr("loaded text"),
+		                            txt_buffer_line(rt_doc_buffer(doc), 0),
+		                            dd_string_cstr("the first line"));
+	}
+	jobs_stop(&fj);
+	reset_flow();
+}
+
+static void should_read_each_of_two_overlapping_documents(rt_test_run* run)
+{
+	reset_flow();
+	dd_string first, second;
+	if (!file_with(run, "first.txt", "first text\n", &first) || !file_with(run, "second.txt", "second text\n", &second))
+	{
+		reset_flow();
+		return;
+	}
+	flow_jobs fj;
+	if (!jobs_start(&fj, run))
+	{
+		reset_flow();
+		return;
+	}
+	rt_test_expect_true(run, rt_flow_open_path(first, -1, -1) == DD_OK, dd_string_cstr("the first read starts"));
+	rt_test_expect_true(run, rt_flow_open_path(second, -1, -1) == DD_OK, dd_string_cstr("the second read starts"));
+	rt_test_expect_true(run, drain_loads(&fj, 2), dd_string_cstr("both reads arrive"));
+	const rt_doc* a = rt_docs_find(&rt_state()->docs, first);
+	const rt_doc* b = rt_docs_find(&rt_state()->docs, second);
+	rt_test_expect_true(run, a != NULL && rt_doc_disk_time(a) > 1, dd_string_cstr("the first document is read"));
+	rt_test_expect_true(run, b != NULL && rt_doc_disk_time(b) > 1, dd_string_cstr("the second document is read"));
+	jobs_stop(&fj);
+	reset_flow();
+}
+
+static void should_keep_gutter_ranges_from_a_disk_reload(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	if (!file_with(run, "reload-marks.txt", "keep\nold\nkeep again\n", &path))
+	{
+		reset_flow();
+		return;
+	}
+	flow_jobs fj;
+	if (!jobs_start(&fj, run))
+	{
+		reset_flow();
+		return;
+	}
+	if (rt_test_expect_true(run, rt_flow_open_path(path, -1, -1) == DD_OK && drain_loads(&fj, 1),
+	                        dd_string_cstr("the original document is ready")) &&
+	    rt_test_write_file(run, path, dd_string_bytes(dd_string_cstr("keep\nnew\nanother\nkeep again\n"))))
+	{
+		const rt_doc* doc = rt_docs_active(&rt_state()->docs);
+		if (rt_test_expect_true(run, doc != NULL && rt_flow_reload(slot_of(doc)) == DD_OK && drain_loads(&fj, 1),
+		                        dd_string_cstr("the changed document is reloaded")))
+		{
+			const rt_range_view ranges = rt_doc_reloaded_ranges(doc);
+			rt_test_expect_true(run, ranges.len == 1 && ranges.p[0].first == 1 && ranges.p[0].last == 2,
+			                    dd_string_cstr("adjacent changed and inserted lines share one gutter range"));
+		}
+	}
+	jobs_stop(&fj);
+	reset_flow();
+}
+
+static void should_keep_the_newest_read_of_a_document(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	if (!file_with(run, "newest.txt", "newest text\n", &path))
+	{
+		reset_flow();
+		return;
+	}
+	flow_jobs fj;
+	if (!jobs_start(&fj, run))
+	{
+		reset_flow();
+		return;
+	}
+	rt_test_expect_true(run, rt_flow_open_path(path, -1, -1) == DD_OK, dd_string_cstr("the first read starts"));
+	rt_test_expect_true(run, rt_flow_open_path(path, -1, -1) == DD_OK, dd_string_cstr("the second read starts"));
+	rt_test_expect_true(run, drain_loads(&fj, 2), dd_string_cstr("both reads arrive"));
+	rt_doc* doc = rt_docs_find(&rt_state()->docs, path);
+	rt_test_expect_true(run, doc != NULL && rt_doc_disk_time(doc) > 1, dd_string_cstr("the document is read"));
+	if (doc != NULL)
+	{
+		rt_test_expect_equal_string(run, dd_string_cstr("newest text"),
+		                            txt_buffer_line(rt_doc_buffer(doc), 0),
+		                            dd_string_cstr("its text is the file's"));
+	}
+	jobs_stop(&fj);
+	reset_flow();
+}
+
+// ---- Recent lists and the workspace --------------------------------------------------------------------------------------
+
+static void should_keep_recent_files_most_recent_first(rt_test_run* run)
+{
+	reset_flow();
+	dd_string a_path, b_path, c_path;
+	if (!rt_test_file(run, dd_string_cstr("a.txt"), &a_path) ||
+	    !rt_test_file(run, dd_string_cstr("b.txt"), &b_path) || !rt_test_file(run, dd_string_cstr("c.txt"), &c_path))
+	{
+		reset_flow();
+		return;
+	}
+	rt_doc* a = open_doc(a_path, none());
+	rt_doc* b = open_doc(b_path, none());
+	rt_doc* c = open_doc(c_path, none());
+	if (a == NULL || b == NULL || c == NULL)
+	{
+		reset_flow();
+		return;
+	}
+	const rt_text_list* files = &rt_state()->session.recent_files;
+	rt_test_expect_equal_size(run, 3, files->count, dd_string_cstr("each opened file is remembered"));
+	rt_test_expect_equal_string(run, c_path, rt_text_list_get(files, 0), dd_string_cstr("the newest first"));
+	rt_test_expect_equal_string(run, a_path, rt_text_list_get(files, 2), dd_string_cstr("the oldest last"));
+	rt_flow_activate(slot_of(a));
+	rt_test_expect_equal_size(run, 3, files->count, dd_string_cstr("a file used again is listed once"));
+	rt_test_expect_equal_string(run, a_path, rt_text_list_get(files, 0), dd_string_cstr("and moves to the front"));
+	rt_test_expect_equal_string(run, c_path, rt_text_list_get(files, 1), dd_string_cstr("the rest keep their order"));
+	reset_flow();
+}
+
+static void should_remember_recent_root_folders_most_recent_first(rt_test_run* run)
+{
+	reset_flow();
+	dd_string one, two, a_path;
+	if (!rt_test_file(run, dd_string_cstr("one"), &one) || !rt_test_file(run, dd_string_cstr("two"), &two))
+	{
+		reset_flow();
+		return;
+	}
+	if (rt_path_join(rt_test_arena(run), one, dd_string_cstr("a.txt"), &a_path) != DD_OK)
+	{
+		reset_flow();
+		return;
+	}
+	(void)rt_flow_set_root(one);
+	(void)rt_flow_set_root(two);
+	(void)rt_flow_set_root(one);
+	const rt_text_list* folders = &rt_state()->session.recent_folders;
+	rt_test_expect_equal_size(run, 2, folders->count, dd_string_cstr("the folder set again is listed once"));
+	rt_test_expect_equal_string(run, one, rt_text_list_get(folders, 0), dd_string_cstr("the latest folder is first"));
+	rt_test_expect_equal_string(run, two, rt_text_list_get(folders, 1), dd_string_cstr("the older one follows"));
+
+	if (open_doc(a_path, none()) == NULL)
+	{
+		rt_disk_stop();
+		rt_workspace_reset();
+		reset_flow();
+		return;
+	}
+	(void)rt_flow_set_root(two);
+	(void)rt_flow_set_root(one);
+	rt_test_expect_equal_string(run, a_path, rt_text_list_get(&rt_state()->session.recent_documents, 0),
+	                            dd_string_cstr("the folder's document is kept"));
+
+	dd_string names[10];
+	char name[8];
+	for (int i = 0; i < 10; ++i)
+	{
+		(void)snprintf(name, sizeof name, "f%d", i);
+		if (!rt_test_file(run, dd_string_cstr(name), &names[i]))
+		{
+			rt_disk_stop();
+			rt_workspace_reset();
+			reset_flow();
+			return;
+		}
+		(void)rt_flow_set_root(names[i]);
+	}
+	rt_test_expect_equal_size(run, RT_RECENT_FOLDERS, folders->count, dd_string_cstr("capped at eight"));
+	rt_test_expect_equal_string(run, names[9], rt_text_list_get(folders, 0), dd_string_cstr("the newest kept first"));
+	rt_disk_stop();
+	rt_workspace_reset();
+	reset_flow();
+}
+
+static void should_restore_a_session_document_without_moving_the_root(rt_test_run* run)
+{
+	reset_flow();
+	dd_string file;
+	if (!file_with(run, "session.cpp", "int g;\n", &file))
+	{
+		reset_flow();
+		return;
+	}
+	const dd_string folder = rt_path_parent(file);
+	rt_app* app = rt_state();
+	(void)rt_text_list_push(&app->session.startup_folder, folder);
+	(void)rt_text_list_push(&app->session.startup_document, file);
+	flow_jobs fj;
+	if (!jobs_start(&fj, run))
+	{
+		reset_flow();
+		return;
+	}
+	rt_test_expect_true(run, rt_flow_start(none(), false) == DD_OK, dd_string_cstr("the session starts"));
+	rt_test_expect_true(run, drain_loads(&fj, 1), dd_string_cstr("the document is read"));
+	rt_test_expect_true(run, rt_path_compare(rt_flow_root(), folder) == 0,
+	                    dd_string_cstr("the root is still the folder"));
+	const rt_doc* shown = rt_docs_active(&app->docs);
+	rt_test_expect_true(run, shown != NULL && rt_path_compare(rt_doc_path(shown), file) == 0,
+	                    dd_string_cstr("and the document reopens"));
+	rt_disk_stop();
+	rt_workspace_reset();
+	jobs_stop(&fj);
+	reset_flow();
+}
+
+// ---- Saves and the questions ----------------------------------------------------------------------------------------------
+
+static void should_write_a_generated_document_read_only(rt_test_run* run)
+{
+	reset_flow();
+	dd_string about;
+	if (!rt_test_file(run, dd_string_cstr("about.md"), &about))
+	{
+		reset_flow();
+		return;
+	}
+	rt_test_expect_true(run, rt_flow_show_generated(about, dd_string_cstr("# About")) == DD_OK,
+	                    dd_string_cstr("the document is written and shown"));
+	rt_test_expect_true(run, file_holds(run, about, dd_string_cstr("# About")),
+	                    dd_string_cstr("its file holds the text"));
+	rt_doc* doc = rt_docs_active(&rt_state()->docs);
+	rt_test_expect_true(run, doc != NULL && txt_buffer_is_read_only(rt_doc_buffer(doc)),
+	                    dd_string_cstr("it is read-only"));
+	rt_test_expect_true(run, doc != NULL && rt_doc_disk_time(doc) == 0,
+	                    dd_string_cstr("it is never read from its file"));
+	reset_flow();
+}
+
+static void should_save_an_untitled_document_to_a_path(rt_test_run* run)
+{
+	reset_flow();
+	dd_string saved;
+	if (!rt_test_file(run, dd_string_cstr("saved.txt"), &saved))
+	{
+		reset_flow();
+		return;
+	}
+	rt_doc* doc = open_doc(ld_string_make(NULL, 0), dd_string_cstr("second"));
+	rt_test_expect_true(run, doc != NULL, dd_string_cstr("the untitled document opens"));
+	if (doc == NULL)
+	{
+		reset_flow();
+		return;
+	}
+	txt_buffer_set_modified(rt_doc_buffer(doc), true);
+	rt_test_expect_true(run, rt_flow_save_active(saved) == DD_OK, dd_string_cstr("the save succeeds"));
+	rt_test_expect_true(run, file_holds(run, saved, dd_string_cstr("second")),
+	                    dd_string_cstr("the file holds the text"));
+	rt_test_expect_true(run, rt_path_compare(rt_doc_path(doc), saved) == 0,
+	                    dd_string_cstr("the document takes the path"));
+	rt_test_expect_true(run, !txt_buffer_is_modified(rt_doc_buffer(doc)), dd_string_cstr("and it is no longer edited"));
+	reset_flow();
+}
+
+static void should_keep_edits_when_the_question_cannot_be_shown(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	if (!file_with(run, "reload.txt", "disk text\n", &path))
+	{
+		reset_flow();
+		return;
+	}
+	rt_doc* doc = open_doc(path, dd_string_cstr("edited"));
+	if (doc == NULL)
+	{
+		reset_flow();
+		return;
+	}
+	txt_buffer_set_modified(rt_doc_buffer(doc), true);
+	rt_doc_set_disk_time(doc, 2);
+	hold_question();
+	rt_test_expect_true(run, rt_flow_reload_active() == DD_LIMIT, dd_string_cstr("the question is not asked"));
+	rt_test_expect_true(run, txt_buffer_is_modified(rt_doc_buffer(doc)), dd_string_cstr("the edits are kept"));
+	rt_test_expect_equal_string(run, dd_string_cstr("edited"), txt_buffer_line(rt_doc_buffer(doc), 0),
+	                            dd_string_cstr("the text is unchanged"));
+	reset_flow();
+}
+
+static void should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	if (!file_with(run, "changed.txt", "original", &path))
+	{
+		reset_flow();
+		return;
+	}
+	rt_doc* doc = open_doc(path, dd_string_cstr("mine"));
+	if (doc == NULL)
+	{
+		reset_flow();
+		return;
+	}
+	txt_buffer_set_modified(rt_doc_buffer(doc), true);
+	rt_doc_set_disk_time(doc, 1000);
+	hold_question();
+	rt_test_expect_true(run, rt_flow_save_active(path) == DD_LIMIT, dd_string_cstr("the question is not asked"));
+	rt_test_expect_true(run, file_holds(run, path, dd_string_cstr("original")),
+	                    dd_string_cstr("the file is unchanged"));
+	reset_flow();
+}
+
+static void should_not_close_an_edited_document(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	if (!rt_test_file(run, dd_string_cstr("edited.txt"), &path))
+	{
+		reset_flow();
+		return;
+	}
+	rt_doc* doc = open_doc(path, dd_string_cstr("edits"));
+	if (doc == NULL)
+	{
+		reset_flow();
+		return;
+	}
+	txt_buffer_set_modified(rt_doc_buffer(doc), true);
+	rt_test_expect_true(run, rt_flow_close(slot_of(doc)) == DD_ACCESS_DENIED,
+	                    dd_string_cstr("its edits are asked about first"));
+	rt_test_expect_true(run, rt_docs_find(&rt_state()->docs, path) == doc, dd_string_cstr("and it stays open"));
+	reset_flow();
+}
+
+static void should_stop_save_all_and_close_on_external_edits(rt_test_run* run)
+{
+	reset_flow();
+	dd_string safe;
+	dd_string changed;
+	if (file_with(run, "safe.txt", "unchanged", &safe) && file_with(run, "changed.txt", "external", &changed))
+	{
+		rt_doc* first = open_doc(safe, dd_string_cstr("first draft"));
+		rt_doc* second = open_doc(changed, dd_string_cstr("second draft"));
+		dd_test* t = rt_test_of(run);
+		if (DD_EXPECT(t, first != NULL && second != NULL))
+		{
+			txt_buffer_set_modified(rt_doc_buffer(first), true);
+			txt_buffer_set_modified(rt_doc_buffer(second), true);
+			rt_doc_set_disk_time(second, 1000);
+
+			DD_EXPECT(t, rt_flow_save_all() == DD_ACCESS_DENIED);
+			DD_EXPECT(t, file_holds(run, safe, dd_string_cstr("unchanged")));
+			DD_EXPECT(t, file_holds(run, changed, dd_string_cstr("external")));
+
+			const bool closing = rt_state()->shell.closing;
+			rt_state()->shell.closing = false;
+			rt_state()->flow.pending = RT_AFTER_CLOSE;
+			rt_flow_answer_save(RT_ANSWER_YES);
+			DD_EXPECT(t, !rt_state()->shell.closing);
+			rt_state()->shell.closing = closing;
+			DD_EXPECT(t, rt_docs_find(&rt_state()->docs, changed) == second);
+			DD_EXPECT(t, rt_flow_any_modified());
+			DD_EXPECT(t, file_holds(run, changed, dd_string_cstr("external")));
+		}
+	}
+	reset_flow();
+}
+
+static void should_save_every_edited_document_when_yes_is_answered(rt_test_run* run)
+{
+	reset_flow();
+	if (!open_offscreen(run))
+	{
+		reset_flow();
+		return;
+	}
+	dd_string path;
+	if (!rt_test_file(run, dd_string_cstr("yes.txt"), &path))
+	{
+		close_offscreen();
+		reset_flow();
+		return;
+	}
+	rt_doc* doc = open_doc(path, dd_string_cstr("first"));
+	if (doc == NULL)
+	{
+		close_offscreen();
+		reset_flow();
+		return;
+	}
+	(void)txt_buffer_set_text(rt_doc_buffer(doc), dd_string_cstr("second"));
+	txt_buffer_set_modified(rt_doc_buffer(doc), true);
+	rt_test_expect_true(run, rt_flow_request_save(RT_AFTER_NONE), dd_string_cstr("the question is asked"));
+	rt_test_expect_true(run, rt_main_question_open(), dd_string_cstr("and the shell holds it"));
+	rt_main_answer(RT_ANSWER_YES);
+	rt_test_expect_true(run, file_holds(run, path, dd_string_cstr("second")), dd_string_cstr("the edits are saved"));
+	rt_test_expect_true(run, !rt_flow_any_modified(), dd_string_cstr("and nothing is edited"));
+	close_offscreen();
+	reset_flow();
+}
+
+static void should_keep_the_edits_when_the_save_question_is_cancelled(rt_test_run* run)
+{
+	reset_flow();
+	if (!open_offscreen(run))
+	{
+		reset_flow();
+		return;
+	}
+	dd_string path;
+	if (!file_with(run, "cancel.txt", "original\n", &path))
+	{
+		close_offscreen();
+		reset_flow();
+		return;
+	}
+	rt_doc* doc = open_doc(path, dd_string_cstr("original\n"));
+	if (doc == NULL)
+	{
+		close_offscreen();
+		reset_flow();
+		return;
+	}
+	rt_test_expect_true(run, !rt_flow_request_save(RT_AFTER_NONE),
+	                    dd_string_cstr("an unedited document is not asked about"));
+	(void)txt_buffer_set_text(rt_doc_buffer(doc), dd_string_cstr("edited\n"));
+	txt_buffer_set_modified(rt_doc_buffer(doc), true);
+	rt_test_expect_true(run, rt_flow_request_save(RT_AFTER_NONE), dd_string_cstr("an edit is asked about"));
+	rt_main_answer(RT_ANSWER_CANCEL);
+	rt_test_expect_true(run, file_holds(run, path, dd_string_cstr("original\n")),
+	                    dd_string_cstr("the file is unchanged"));
+	rt_test_expect_true(run, rt_flow_any_modified(), dd_string_cstr("the edits are kept"));
+	rt_test_expect_true(run, rt_flow_pending() == RT_AFTER_NONE, dd_string_cstr("and nothing goes on"));
+	close_offscreen();
+	reset_flow();
+}
+
+// ---- Zoom -------------------------------------------------------------------------------------------------------------
+
+static void should_zoom_within_the_font_limits(rt_test_run* run)
+{
+	reset_flow();
+	rt_test_expect_equal_i64(run, 100, rt_flow_zoom_percent(RT_ZOOM_TEXT), dd_string_cstr("the usual size is 100%"));
+	rt_flow_zoom_step(RT_ZOOM_TEXT, 1);
+	rt_test_expect_equal_i64(run, RT_FONT_TEXT_DEFAULT + RT_FONT_STEP, rt_state()->settings.text_size,
+	                         dd_string_cstr("one step larger"));
+	rt_test_expect_equal_i64(run, 108, rt_flow_zoom_percent(RT_ZOOM_TEXT), dd_string_cstr("as a percent of the usual"));
+	for (int i = 0; i < 40; ++i) rt_flow_zoom_step(RT_ZOOM_TEXT, 1);
+	rt_test_expect_equal_i64(run, RT_FONT_MAX, rt_state()->settings.text_size,
+	                         dd_string_cstr("kept within the largest"));
+	rt_test_expect_true(run, !rt_flow_zoom_can(RT_ZOOM_TEXT, 1), dd_string_cstr("no larger than the largest"));
+	for (int i = 0; i < 80; ++i) rt_flow_zoom_step(RT_ZOOM_TEXT, -1);
+	rt_test_expect_equal_i64(run, RT_FONT_MIN, rt_state()->settings.text_size,
+	                         dd_string_cstr("kept within the smallest"));
+	rt_test_expect_true(run, !rt_flow_zoom_can(RT_ZOOM_TEXT, -1), dd_string_cstr("no smaller than the smallest"));
+	rt_flow_zoom_reset(RT_ZOOM_TEXT);
+	rt_test_expect_equal_i64(run, RT_FONT_TEXT_DEFAULT, rt_state()->settings.text_size,
+	                         dd_string_cstr("reset to the usual"));
+	reset_flow();
+}
+
+static void should_switch_markdown_between_the_source_and_rendered_views(rt_test_run* run)
+{
+	reset_flow();
+	const bool navigate = rt_state()->settings.navigate;
+	const rt_doc* doc = open_doc(dd_string_cstr("notes.md"), dd_string_cstr("# Notes\n"));
+	if (rt_test_expect_true(run, doc != NULL, dd_string_cstr("the Markdown document opens")))
+	{
+		rt_flow_set_navigating(true);
+		rt_test_expect_true(run, rt_state()->settings.navigate && rt_state()->flow.mode.content == RT_VIEW_MARKDOWN,
+		                    dd_string_cstr("Navigate shows the rendered Markdown"));
+		rt_flow_set_navigating(false);
+		rt_test_expect_true(run, !rt_state()->settings.navigate && rt_state()->flow.mode.content == RT_VIEW_EDIT_TEXT,
+		                    dd_string_cstr("Edit returns to the source document"));
+	}
+	rt_flow_set_navigating(navigate);
+	reset_flow();
+}
+
+static void should_track_back_and_forward_case(dd_test* t) { rt_test_case(t, should_track_back_and_forward); }
+static void should_drop_forward_places_on_a_new_place_case(dd_test* t) { rt_test_case(t, should_drop_forward_places_on_a_new_place); }
+static void should_not_repeat_the_same_place_case(dd_test* t) { rt_test_case(t, should_not_repeat_the_same_place); }
+static void should_keep_only_the_newest_back_places_case(dd_test* t) { rt_test_case(t, should_keep_only_the_newest_back_places); }
+static void should_keep_places_valid_as_the_text_is_compacted_case(dd_test* t) { rt_test_case(t, should_keep_places_valid_as_the_text_is_compacted); }
+static void should_select_the_range_of_an_open_document_case(dd_test* t) { rt_test_case(t, should_select_the_range_of_an_open_document); }
+static void should_say_a_missing_file_was_not_found_case(dd_test* t) { rt_test_case(t, should_say_a_missing_file_was_not_found); }
+static void should_read_a_file_through_a_load_job_case(dd_test* t) { rt_test_case(t, should_read_a_file_through_a_load_job); }
+static void should_read_each_of_two_overlapping_documents_case(dd_test* t) { rt_test_case(t, should_read_each_of_two_overlapping_documents); }
+static void should_keep_gutter_ranges_from_a_disk_reload_case(dd_test* t) { rt_test_case(t, should_keep_gutter_ranges_from_a_disk_reload); }
+static void should_keep_the_newest_read_of_a_document_case(dd_test* t) { rt_test_case(t, should_keep_the_newest_read_of_a_document); }
+static void should_keep_recent_files_most_recent_first_case(dd_test* t) { rt_test_case(t, should_keep_recent_files_most_recent_first); }
+static void should_remember_recent_root_folders_most_recent_first_case(dd_test* t) { rt_test_case(t, should_remember_recent_root_folders_most_recent_first); }
+static void should_restore_a_session_document_without_moving_the_root_case(dd_test* t) { rt_test_case(t, should_restore_a_session_document_without_moving_the_root); }
+static void should_write_a_generated_document_read_only_case(dd_test* t) { rt_test_case(t, should_write_a_generated_document_read_only); }
+static void should_save_an_untitled_document_to_a_path_case(dd_test* t) { rt_test_case(t, should_save_an_untitled_document_to_a_path); }
+static void should_keep_edits_when_the_question_cannot_be_shown_case(dd_test* t) { rt_test_case(t, should_keep_edits_when_the_question_cannot_be_shown); }
+static void should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown_case(dd_test* t) { rt_test_case(t, should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown); }
+static void should_stop_save_all_and_close_on_external_edits_case(dd_test* t)
+{
+	rt_test_case(t, should_stop_save_all_and_close_on_external_edits);
+}
+static void should_not_close_an_edited_document_case(dd_test* t) { rt_test_case(t, should_not_close_an_edited_document); }
+static void should_save_every_edited_document_when_yes_is_answered_case(dd_test* t) { rt_test_case(t, should_save_every_edited_document_when_yes_is_answered); }
+static void should_keep_the_edits_when_the_save_question_is_cancelled_case(dd_test* t) { rt_test_case(t, should_keep_the_edits_when_the_save_question_is_cancelled); }
+static void should_zoom_within_the_font_limits_case(dd_test* t) { rt_test_case(t, should_zoom_within_the_font_limits); }
+static void delete_file(rt_test_run* run, const dd_string path)
+{
+	sys_transfer_result result;
+	memset(&result, 0, sizeof result);
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	const dd_string paths[] = {path};
+	(void)sys_delete_items(ld_view_string_make(paths, 1), SYS_DELETE_PERMANENT, NULL, rt_test_arena(run), &result,
+	                       &error);
+}
+
+// A reload of a file that can no longer be read says so, and keeps the document's text.
+static void should_say_when_a_reload_cannot_read_the_file(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	if (!file_with(run, "vanished.txt", "kept text\n", &path))
+	{
+		reset_flow();
+		return;
+	}
+	flow_jobs fj;
+	if (!jobs_start(&fj, run))
+	{
+		reset_flow();
+		return;
+	}
+	if (rt_test_expect_true(run, rt_flow_open_path(path, -1, -1) == DD_OK && drain_loads(&fj, 1),
+	                        dd_string_cstr("the document is read")))
+	{
+		rt_doc* doc = rt_docs_active(&rt_state()->docs);
+		delete_file(run, path);
+		if (rt_test_expect_true(run, doc != NULL && rt_flow_reload_active() == DD_OK && drain_loads(&fj, 1),
+		                        dd_string_cstr("the reload is handled")))
+		{
+			rt_test_expect_equal_string(
+				run, dd_string_cstr("Could not read vanished.txt from disk; the document was not changed."),
+				rt_chrome_message(), dd_string_cstr("the failure is said"));
+			rt_test_expect_equal_string(run, dd_string_cstr("kept text"), txt_buffer_line(rt_doc_buffer(doc), 0),
+			                            dd_string_cstr("the text is kept"));
+		}
+	}
+	jobs_stop(&fj);
+	reset_flow();
+}
+
+// A document never saved has no file to read again: reloading it is refused, and nothing is read.
+static void should_not_reload_a_document_that_was_never_saved(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	if (!rt_test_file(run, dd_string_cstr("never-saved.txt"), &path))
+	{
+		reset_flow();
+		return;
+	}
+	rt_doc* doc = open_doc(path, dd_string_cstr("draft"));
+	if (doc == NULL)
+	{
+		reset_flow();
+		return;
+	}
+	rt_test_expect_true(run, rt_flow_reload_active() == DD_INVALID_ARGUMENT, dd_string_cstr("the reload is refused"));
+	rt_test_expect_equal_string(run, dd_string_cstr("draft"), txt_buffer_line(rt_doc_buffer(doc), 0),
+	                            dd_string_cstr("the text is unchanged"));
+	reset_flow();
+}
+
+// Types text over the whole of doc, as one edit.
+static void type_over(rt_doc* doc, const dd_string text)
+{
+	txt_buffer* buffer = rt_doc_buffer(doc);
+	txt_group group;
+	txt_selection result;
+	if (txt_group_begin(buffer, &group) != DD_OK) return;
+	(void)txt_buffer_replace_text(&group, txt_buffer_all(buffer), text, &result);
+	txt_group_end(&group);
+}
+
+// The load strand's job that holds the strand until gate is set: the reads queued behind it wait with it.
+static void hold_work(void* ctx, const rt_ticket ticket)
+{
+	(void)sys_event_wait(ctx, RT_FLOW_TEST_WAIT_MS);
+	rt_job_deliver(&rt_state()->jobs, ticket, NULL);
+}
+
+// Edits a document, confirms a discard reload of it while a held read is ahead of it, and optionally edits it again before the
+// read can run. Returns the document once both reads have arrived; the offscreen window and the scheduler are down by then.
+static rt_doc* held_discard_reload(rt_test_run* run, const char* name, const bool edit_while_read)
+{
+	dd_string path;
+	if (!file_with(run, name, "disk text\n", &path) || !open_offscreen(run)) return NULL;
+	flow_jobs fj;
+	if (!jobs_start(&fj, run))
+	{
+		close_offscreen();
+		return NULL;
+	}
+	sys_event gate;
+	dd_error se;
+	memset(&se, 0, sizeof se);
+	const bool gated = sys_event_init(&gate, false, false, &se) == DD_OK;
+	rt_doc* doc = NULL;
+	if (gated && rt_flow_open_path(path, -1, -1) == DD_OK && drain_loads(&fj, 1))
+	{
+		doc = rt_docs_active(&rt_state()->docs);
+		type_over(doc, dd_string_cstr("mine"));
+		const rt_ticket hold = rt_job_begin(&rt_state()->jobs, RT_JOB_LOAD);
+		rt_test_expect_true(run, rt_job_run(&rt_state()->jobs, hold, hold_work, &gate) == DD_OK,
+		                    dd_string_cstr("the held job is queued"));
+		(void)rt_flow_reload_active();
+		if (rt_main_question_open()) rt_main_answer(RT_ANSWER_YES);
+		if (edit_while_read) type_over(doc, dd_string_cstr("newer"));
+		sys_event_set(&gate);
+		if (!drain_loads(&fj, 2)) doc = NULL;
+	}
+	if (gated) sys_event_destroy(&gate);
+	jobs_stop(&fj);
+	close_offscreen();
+	return doc;
+}
+
+// A discard confirmed for the edits made before the read is not undone by the edits made while the read waits.
+static void should_not_discard_edits_made_while_a_discard_reload_reads(rt_test_run* run)
+{
+	reset_flow();
+	rt_doc* doc = held_discard_reload(run, "held-edited.txt", true);
+	if (rt_test_expect_true(run, doc != NULL, dd_string_cstr("the discard reload is handled")))
+	{
+		rt_test_expect_equal_string(run, dd_string_cstr("newer"), txt_buffer_line(rt_doc_buffer(doc), 0),
+		                            dd_string_cstr("the newer edits are kept"));
+		rt_test_expect_true(run, txt_buffer_is_modified(rt_doc_buffer(doc)), dd_string_cstr("and still edited"));
+		rt_test_expect_equal_string(
+			run, dd_string_cstr("Reload dropped: held-edited.txt was edited while it was read again, so its edits are kept."),
+			rt_chrome_message(), dd_string_cstr("the dropped read is said"));
+	}
+	reset_flow();
+}
+
+// A discard confirmed with no edits since still reads the file again.
+static void should_discard_edits_when_a_discard_reload_is_confirmed(rt_test_run* run)
+{
+	reset_flow();
+	rt_doc* doc = held_discard_reload(run, "held-clean.txt", false);
+	if (rt_test_expect_true(run, doc != NULL, dd_string_cstr("the discard reload is handled")))
+	{
+		rt_test_expect_equal_string(run, dd_string_cstr("disk text"), txt_buffer_line(rt_doc_buffer(doc), 0),
+		                            dd_string_cstr("the file is read again"));
+		rt_test_expect_true(run, !txt_buffer_is_modified(rt_doc_buffer(doc)), dd_string_cstr("and no longer edited"));
+	}
+	reset_flow();
+}
+
+static void should_clear_the_sidebar_filter_when_the_workspace_changes(rt_test_run* run)
+{
+	reset_flow();
+	dd_string one, two;
+	if (!rt_test_file(run, dd_string_cstr("filter-one"), &one) || !rt_test_file(run, dd_string_cstr("filter-two"), &two))
+	{
+		reset_flow();
+		return;
+	}
+	(void)rt_flow_set_root(one);
+	rt_sidebar_state* sidebar = &rt_state()->sidebar;
+	sidebar->filter_category = RT_CODE_CPP_SOURCE;
+	sidebar->filter_day = 7;
+	(void)rt_flow_set_root(two);
+	rt_test_expect_true(run, sidebar->filter_category == RT_CODE_COUNT && sidebar->filter_day == 0,
+	                    dd_string_cstr("a filter of the old workspace does not hide the new one"));
+	rt_disk_stop();
+	rt_workspace_reset();
+	reset_flow();
+}
+
+static void should_switch_markdown_between_the_source_and_rendered_views_case(dd_test* t)
+{
+	rt_test_case(t, should_switch_markdown_between_the_source_and_rendered_views);
+}
+static void should_say_when_a_reload_cannot_read_the_file_case(dd_test* t)
+{
+	rt_test_case(t, should_say_when_a_reload_cannot_read_the_file);
+}
+static void should_not_reload_a_document_that_was_never_saved_case(dd_test* t)
+{
+	rt_test_case(t, should_not_reload_a_document_that_was_never_saved);
+}
+static void should_clear_the_sidebar_filter_when_the_workspace_changes_case(dd_test* t)
+{
+	rt_test_case(t, should_clear_the_sidebar_filter_when_the_workspace_changes);
+}
+static void should_not_discard_edits_made_while_a_discard_reload_reads_case(dd_test* t)
+{
+	rt_test_case(t, should_not_discard_edits_made_while_a_discard_reload_reads);
+}
+static void should_discard_edits_when_a_discard_reload_is_confirmed_case(dd_test* t)
+{
+	rt_test_case(t, should_discard_edits_when_a_discard_reload_is_confirmed);
+}
+
+static const dd_test_case cases[] = {
+	{"should_track_back_and_forward", should_track_back_and_forward_case},
+	{"should_drop_forward_places_on_a_new_place", should_drop_forward_places_on_a_new_place_case},
+	{"should_not_repeat_the_same_place", should_not_repeat_the_same_place_case},
+	{"should_keep_only_the_newest_back_places", should_keep_only_the_newest_back_places_case},
+	{"should_keep_places_valid_as_the_text_is_compacted", should_keep_places_valid_as_the_text_is_compacted_case},
+	{"should_select_the_range_of_an_open_document", should_select_the_range_of_an_open_document_case},
+	{"should_say_a_missing_file_was_not_found", should_say_a_missing_file_was_not_found_case},
+	{"should_read_a_file_through_a_load_job", should_read_a_file_through_a_load_job_case},
+	{"should_read_each_of_two_overlapping_documents", should_read_each_of_two_overlapping_documents_case},
+	{"should_keep_gutter_ranges_from_a_disk_reload", should_keep_gutter_ranges_from_a_disk_reload_case},
+	{"should_keep_the_newest_read_of_a_document", should_keep_the_newest_read_of_a_document_case},
+	{"should_keep_recent_files_most_recent_first", should_keep_recent_files_most_recent_first_case},
+	{"should_remember_recent_root_folders_most_recent_first",
+	 should_remember_recent_root_folders_most_recent_first_case},
+	{"should_restore_a_session_document_without_moving_the_root",
+	 should_restore_a_session_document_without_moving_the_root_case},
+	{"should_write_a_generated_document_read_only", should_write_a_generated_document_read_only_case},
+	{"should_save_an_untitled_document_to_a_path", should_save_an_untitled_document_to_a_path_case},
+	{"should_keep_edits_when_the_question_cannot_be_shown", should_keep_edits_when_the_question_cannot_be_shown_case},
+	{"should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown",
+	 should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown_case},
+	{"should_stop_save_all_and_close_on_external_edits", should_stop_save_all_and_close_on_external_edits_case},
+	{"should_not_close_an_edited_document", should_not_close_an_edited_document_case},
+	{"should_save_every_edited_document_when_yes_is_answered",
+	 should_save_every_edited_document_when_yes_is_answered_case},
+	{"should_keep_the_edits_when_the_save_question_is_cancelled",
+	 should_keep_the_edits_when_the_save_question_is_cancelled_case},
+	{"should_zoom_within_the_font_limits", should_zoom_within_the_font_limits_case},
+	{"should_switch_markdown_between_the_source_and_rendered_views",
+	 should_switch_markdown_between_the_source_and_rendered_views_case},
+	{"should_say_when_a_reload_cannot_read_the_file", should_say_when_a_reload_cannot_read_the_file_case},
+	{"should_not_reload_a_document_that_was_never_saved", should_not_reload_a_document_that_was_never_saved_case},
+	{"should_not_discard_edits_made_while_a_discard_reload_reads",
+	 should_not_discard_edits_made_while_a_discard_reload_reads_case},
+	{"should_discard_edits_when_a_discard_reload_is_confirmed",
+	 should_discard_edits_when_a_discard_reload_is_confirmed_case},
+	{"should_clear_the_sidebar_filter_when_the_workspace_changes",
+	 should_clear_the_sidebar_filter_when_the_workspace_changes_case},
+};
+
+const dd_test_suite rt_flow_suite = {"flow", cases, sizeof cases / sizeof cases[0]};

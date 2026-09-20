@@ -1,0 +1,294 @@
+// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// Copyright 2026  Zac Walker
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Quick open's tests: the lines a text is found in, its case rule (smart case: a capital makes it count), and the match
+// the next step picks from a selection (quick_open.cpp find_text and next_match); the palette's commands; and the files
+// found by name from the catalog of the workspace's listing.
+
+#include "rt_quick.h"
+
+#include "rt_test_support.h"
+
+#include "rt_alloc.h"
+#include "rt_app.h"
+#include "rt_cmd.h"
+#include "rt_path.h"
+#include "rt_workspace.h"
+
+#include <stdint.h>
+
+// Find's matches (quick_open.cpp find_text and next_match): smart case, never overlapping, at most as many as asked for, and the
+// next one after the selection either way round, wrapping at either end.
+static void should_find_text_in_lines_and_step_through_it(rt_test_run* run)
+{
+	const dd_string lines[] = {
+		dd_string_cstr("Alpha beta"),
+		dd_string_cstr("gamma ALPHA"),
+		dd_string_cstr(""),
+		dd_string_cstr("alphalpha"),
+	};
+	rt_quick_match matches[16];
+
+	const size_t count = rt_quick_find_text(lines, 4, dd_string_cstr("alpha"), 16, matches);
+	const bool listed = count == 3 && matches[0].line == 0 && matches[0].column == 0 && matches[1].line == 1 &&
+	                    matches[1].column == 6 && matches[2].line == 3 && matches[2].column == 0;
+	rt_test_expect_true(run, listed, dd_string_cstr("case ignored, and a match never overlaps the one before"));
+
+	const size_t capital = rt_quick_find_text(lines, 4, dd_string_cstr("Alpha"), 16, matches);
+	rt_test_expect_true(run, capital == 1 && matches[0].line == 0 && matches[0].column == 0,
+	                    dd_string_cstr("a capital makes case count"));
+
+	const size_t limited = rt_quick_find_text(lines, 4, dd_string_cstr("alpha"), 2, matches);
+	rt_test_expect_true(run, limited == 2 && matches[1].line == 1 && matches[1].column == 6,
+	                    dd_string_cstr("as many as asked for"));
+
+	// The matches of "alpha" again, for the steps
+	rt_quick_find_text(lines, 4, dd_string_cstr("alpha"), 16, matches);
+	txt_selection s = {0};
+	s.start = (txt_location){0, 0};
+	s.end = (txt_location){0, 0};
+	rt_test_expect_equal_size(run, 0, (size_t)rt_quick_next_match(matches, count, s, true),
+	                          dd_string_cstr("the caret on a match finds it"));
+	s.end = (txt_location){5, 0};
+	rt_test_expect_equal_size(run, 1, (size_t)rt_quick_next_match(matches, count, s, true),
+	                          dd_string_cstr("the match selected finds the one after it"));
+	s.start = (txt_location){9, 3};
+	s.end = (txt_location){9, 3};
+	rt_test_expect_equal_size(run, 0, (size_t)rt_quick_next_match(matches, count, s, true),
+	                          dd_string_cstr("past the last, round to the first"));
+	s.start = (txt_location){6, 1};
+	s.end = (txt_location){11, 1};
+	rt_test_expect_equal_size(run, 0, (size_t)rt_quick_next_match(matches, count, s, false),
+	                          dd_string_cstr("back from a match, the one before it"));
+	s.start = (txt_location){0, 0};
+	s.end = (txt_location){5, 0};
+	rt_test_expect_equal_size(run, 2, (size_t)rt_quick_next_match(matches, count, s, false),
+	                          dd_string_cstr("back from the first, round to the last"));
+	rt_test_expect_true(run, rt_quick_next_match(matches, 0, s, true) == -1,
+	                    dd_string_cstr("none where nothing matched"));
+}
+
+// How many rows are labelled label.
+static size_t count_labelled(const rt_quick_row* rows, size_t count, dd_string label)
+{
+	size_t found = 0;
+	for (size_t i = 0; i < count; ++i)
+		if (dd_string_eq(rt_quick_text(rows[i].label), label)) ++found;
+	return found;
+}
+
+// The palette lists the menus' commands under the titles the menus give them, with their keys at the right, and leaves out a
+// command that is dimmed now (tests.cpp "should list the menu's commands in the palette").
+static void should_list_the_menu_commands_in_the_palette(rt_test_run* run)
+{
+	rt_cmd_state* cmd = &rt_state()->cmd;
+	const rt_cmd_state saved = *cmd;
+	for (uint32_t i = 0; i < RT_CMD_COUNT; ++i) cmd->states[i] = 0;
+	size_t count = 0;
+
+	(void)rt_quick_query(RT_PREFIX_COMMAND, dd_string_cstr("open folder"), (dd_string){0}, 1);
+	const rt_quick_row* rows = rt_quick_rows(&count);
+	rt_test_expect_equal_size(run, 1, count > 0 ? 1 : 0, dd_string_cstr("the rows the palette offers for Open Folder"));
+	if (count > 0)
+	{
+		rt_test_expect_equal_string(run, dd_string_cstr("Open Folder..."), rt_quick_text(rows[0].label),
+		                            dd_string_cstr("Open Folder is a command"));
+		rt_test_expect_equal_string(run, dd_string_cstr("ctrl+K ctrl+O"), rt_quick_text(rows[0].right),
+		                            dd_string_cstr("with its chord"));
+	}
+
+	(void)rt_quick_query(RT_PREFIX_COMMAND, dd_string_cstr("reset zoom"), (dd_string){0}, 2);
+	rows = rt_quick_rows(&count);
+	rt_test_expect_true(run, count > 0 && dd_string_eq(rt_quick_text(rows[0].label), dd_string_cstr("Reset Zoom")),
+	                    dd_string_cstr("a row's button is named by the table"));
+
+	(void)rt_quick_query(RT_PREFIX_COMMAND, dd_string_cstr("dependencies online"), (dd_string){0}, 3);
+	rows = rt_quick_rows(&count);
+	rt_test_expect_equal_size(run, 1, count_labelled(rows, count, dd_string_cstr("Review: Check New Dependencies Online")),
+	                          dd_string_cstr("a command is listed once, titled by its menu"));
+
+	cmd->states[RT_CMD_REVIEW_CHECKPOINT] = UI_COMMAND_DISABLED;
+	(void)rt_quick_query(RT_PREFIX_COMMAND, dd_string_cstr("set checkpoint"), (dd_string){0}, 4);
+	rows = rt_quick_rows(&count);
+	rt_test_expect_equal_size(run, 0, count_labelled(rows, count, dd_string_cstr("Review: Set Checkpoint")),
+	                          dd_string_cstr("and one it cannot run now is not"));
+	*cmd = saved;
+	rt_quick_free();
+}
+
+static void should_find_text_in_lines_and_step_through_it_case(dd_test* t)
+{
+	rt_test_case(t, should_find_text_in_lines_and_step_through_it);
+}
+
+// Hands the listing of entries to the workspace, as a listing job's answer would.
+static bool set_listing(rt_test_run* run, const rt_workspace_entry* entries, size_t count, const dd_block** listing)
+{
+	*listing = NULL;
+	if (!rt_test_expect_true(run, rt_workspace_pack_listing(entries, count, listing) == DD_OK && *listing != NULL,
+	                         dd_string_cstr("the listing packs")))
+	{
+		return false;
+	}
+	rt_workspace_set_files(*listing);
+	return true;
+}
+
+// The one row a file query answers labelled label, or null when there is not one.
+static const rt_quick_row* only_file_row(rt_test_run* run, const char* query, const char* label, uint32_t number,
+                                         const char* what)
+{
+	size_t count = 0;
+	(void)rt_quick_query(RT_PREFIX_FILE, dd_string_cstr(query), (dd_string){0}, number);
+	const rt_quick_row* rows = rt_quick_rows(&count);
+	const bool one = count_labelled(rows, count, dd_string_cstr(label)) == 1;
+	rt_test_expect_true(run, one, dd_string_cstr(what));
+	if (!one) return NULL;
+	for (size_t i = 0; i < count; ++i)
+		if (dd_string_eq(rt_quick_text(rows[i].label), dd_string_cstr(label))) return &rows[i];
+	return NULL;
+}
+
+// Files by name: a file in a folder as one at the root, labelled by its name, with the folder it is in, in the host's
+// separators, beside it.
+static void should_find_files_by_name_in_their_folders(rt_test_run* run)
+{
+	const rt_workspace_entry entries[] = {
+		{.path = DD_STR("src"),
+		 .name = DD_STR("src"),
+		 .repo = RT_WORKSPACE_NO_REPO,
+		 .flags = RT_WORKSPACE_ENTRY_FOLDER,
+		 .below = 3},
+		{.path = DD_STR("src/net"),
+		 .name = DD_STR("net"),
+		 .repo = RT_WORKSPACE_NO_REPO,
+		 .flags = RT_WORKSPACE_ENTRY_FOLDER,
+		 .below = 1},
+		{.path = DD_STR("src/net/http.c"), .name = DD_STR("http.c"), .repo = RT_WORKSPACE_NO_REPO},
+		{.path = DD_STR("src/main.c"), .name = DD_STR("main.c"), .repo = RT_WORKSPACE_NO_REPO},
+		{.path = DD_STR("notes.txt"), .name = DD_STR("notes.txt"), .repo = RT_WORKSPACE_NO_REPO},
+	};
+	const dd_block* listing = NULL;
+	if (set_listing(run, entries, sizeof entries / sizeof entries[0], &listing))
+	{
+		const uint8_t sep = rt_path_separator();
+		const uint8_t folder[] = {'s', 'r', 'c', sep, 'n', 'e', 't'};
+		const rt_quick_row* row = only_file_row(run, "http", "http.c", 1, "a file in a folder is found by its name");
+		if (row != NULL)
+		{
+			rt_test_expect_equal_string(run, dd_string_make(folder, sizeof folder), rt_quick_text(row->description),
+			                            dd_string_cstr("with its folder beside it"));
+		}
+		row = only_file_row(run, "notes", "notes.txt", 2, "and so is one at the root");
+		if (row != NULL)
+		{
+			rt_test_expect_equal_size(run, 0, rt_quick_text(row->description).len,
+			                          dd_string_cstr("which has no folder beside it"));
+		}
+	}
+	rt_workspace_set_files(NULL);
+	rt_quick_free();
+}
+
+// An allocator that keeps the one block given back to it and hands it out again for the next request of its size, as a
+// heap may: a listing made after one is freed can be given the freed one's address.
+typedef struct reuse_alloc
+{
+	const dd_allocator* next;
+	void* kept;
+	size_t kept_size;
+} reuse_alloc;
+
+static void* reuse_alloc_alloc(void* ctx, size_t size)
+{
+	reuse_alloc* r = ctx;
+	if (r->kept != NULL && r->kept_size == size)
+	{
+		void* p = r->kept;
+		r->kept = NULL;
+		return p;
+	}
+	return r->next->alloc(r->next->ctx, size);
+}
+
+static void reuse_alloc_free(void* ctx, void* p, size_t size)
+{
+	reuse_alloc* r = ctx;
+	if (p == NULL) return;
+	if (r->kept == NULL)
+	{
+		r->kept = p;
+		r->kept_size = size;
+		return;
+	}
+	r->next->free(r->next->ctx, p, size);
+}
+
+// A new listing at the address of the one it replaced is a new listing: the catalog quick open made from the old one is
+// made again, not kept because the address matches.
+static void should_catalog_a_new_listing_at_an_old_address(rt_test_run* run)
+{
+	const rt_workspace_entry first[] = {
+		{.path = DD_STR("alpha.c"), .name = DD_STR("alpha.c"), .repo = RT_WORKSPACE_NO_REPO},
+	};
+	const rt_workspace_entry second[] = {
+		{.path = DD_STR("bravo.c"), .name = DD_STR("bravo.c"), .repo = RT_WORKSPACE_NO_REPO},
+	};
+	const dd_block* listing = NULL;
+	if (set_listing(run, first, 1, &listing))
+	{
+		(void)only_file_row(run, "alpha", "alpha.c", 1, "the first listing's file is found");
+		const uintptr_t address = (uintptr_t)listing;
+
+		reuse_alloc reuse = {rt_alloc(), NULL, 0};
+		const dd_allocator alloc = {reuse_alloc_alloc, reuse_alloc_free, &reuse};
+		rt_alloc_use(&alloc);
+		rt_workspace_set_files(NULL);
+		const dd_status packed = rt_workspace_pack_listing(second, 1, &listing);
+		rt_alloc_use(reuse.next);
+		if (reuse.kept != NULL) reuse.next->free(reuse.next->ctx, reuse.kept, reuse.kept_size);
+
+		if (rt_test_expect_true(run, packed == DD_OK && listing != NULL, dd_string_cstr("the second listing packs")))
+		{
+			rt_test_expect_true(run, (uintptr_t)listing == address,
+			                    dd_string_cstr("the second listing has the first one's address"));
+			rt_workspace_set_files(listing);
+			(void)only_file_row(run, "bravo", "bravo.c", 2, "the second listing's file is found");
+			size_t count = 0;
+			(void)rt_quick_query(RT_PREFIX_FILE, dd_string_cstr("alpha"), (dd_string){0}, 3);
+			const rt_quick_row* rows = rt_quick_rows(&count);
+			rt_test_expect_equal_size(run, 0, count_labelled(rows, count, dd_string_cstr("alpha.c")),
+			                          dd_string_cstr("and the first one's is not"));
+		}
+	}
+	rt_workspace_set_files(NULL);
+	rt_quick_free();
+}
+
+static void should_find_files_by_name_in_their_folders_case(dd_test* t)
+{
+	rt_test_case(t, should_find_files_by_name_in_their_folders);
+}
+
+static void should_catalog_a_new_listing_at_an_old_address_case(dd_test* t)
+{
+	rt_test_case(t, should_catalog_a_new_listing_at_an_old_address);
+}
+
+static void should_list_the_menu_commands_in_the_palette_case(dd_test* t)
+{
+	rt_test_case(t, should_list_the_menu_commands_in_the_palette);
+}
+
+static const dd_test_case cases[] = {
+	{"should_find_text_in_lines_and_step_through_it", should_find_text_in_lines_and_step_through_it_case},
+	{"should_list_the_menu_commands_in_the_palette", should_list_the_menu_commands_in_the_palette_case},
+	{"should_find_files_by_name_in_their_folders", should_find_files_by_name_in_their_folders_case},
+	{"should_catalog_a_new_listing_at_an_old_address", should_catalog_a_new_listing_at_an_old_address_case},
+};
+
+const dd_test_suite rt_quick_suite = {"quick", cases, sizeof cases / sizeof cases[0]};

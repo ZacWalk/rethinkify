@@ -1,84 +1,93 @@
-# AGENTS.md
+# Rethinkify
 
-Rethinkify (`rethinkify-64`) is a fast native reviewer and navigator for code an AI agent writes: a Review queue of
-everything changed since a checkpoint with what in it needs eyes, Explore's maps and trends, and each project's console
-a click away. [README.md](README.md) gives a concise overview; [docs/design.md](docs/design.md) says how it works —
-read it before a structural change and update it when you change high-level behaviour; [docs/review.md](docs/review.md)
-says what the review looks for and why; [docs/cpp.md](docs/cpp.md) covers the polyglot index, CSR store and reverse
-index.
+Rethinkify is a native code reviewer, navigator and editor: C17 (`rt_`) for Windows, Linux and macOS, on libdesktop's
+views, `sys` and `web`. The workspace's shared rules are in [dd's docs](../dd/README.md).
 
-## Non-negotiables
+## Commands
 
-1. **Windows-only code lives in libdesktop.** This repository talks only to the `core::`, `platform::`, `render::` and `ui::` abstractions in `libdesktop/core.h`, `libdesktop/platform.h`, `libdesktop/render.h` and `libdesktop/ui.h`, from the shared [libdesktop](https://github.com/ZacWalk/libdesktop) repository. No `windows.h`, Win32 calls or types, `HWND`/`HDC` or Win32 constants here. A new OS capability goes into libdesktop first, under its own [AGENTS.md](https://github.com/ZacWalk/libdesktop/blob/main/AGENTS.md); then push it and move the pin in `cmake/dd-dependencies.json`, or CI and a fresh clone build against the old revision. The other apps build against the same headers, so a signature change breaks them until they bump their own pins. Where Rethinkify follows a convention of the system's — its line endings, host system name — it asks `windows_host` in `util.h` or `cmake::host_system_name()`; where Delete sends a file is `platform::wastebasket_name()`, and how a path is spelled is core's question (`core::windows_path_semantics`).
-2. **Build with dd.** On Windows, `.\dd.ps1 debug` (`build` builds both configurations); on Linux and macOS, `./dd debug` or `./dd build`. Change libdesktop in a sibling `..\libdesktop` checkout, which the build picks up ([README.md](README.md#building)). Add no other dependency.
-3. **Run the gate.** `.\dd.ps1 test -L unit` builds both configurations and runs the `/test` suite through CTest without a window; CI runs the same, and on Linux/macOS `./dd test -L unit` does too. `-L headless` adds `rethinkify-agent` (libdesktop's `tools/agent_smoke.py`) and `rethinkify-mcp` (`tools/test_mcp_session.py`). Add a test for every behaviour you fix — `tests.cpp`; `tests_cpp.cpp` for the index and Explore's model; `tests_review_signals.cpp`, `tests_trends.cpp` and `tests_projects.cpp` for the review's signals, the trends and project detection — and run libdesktop's suite after touching it.
-4. **Optimise for small and fast.** This is the point of the project. No per-keystroke or per-paint allocation, no O(document) work for a local edit; prefer `string_view` and reusable buffers. Delete dead code rather than leaving it.
-5. **Temporary files go in `tmp/`.**
-6. **The address box's parts are libdesktop's.** The box, its session, list and popup, the prefix router, the breadcrumbs (`ui/completion_box.h`, `ui/completion.h`, `ui/breadcrumbs.h`) and the fuzzy matcher (`core/fuzzy.h`) serve other applications too: a change to how they behave goes into libdesktop, with its test there. What only Rethinkify needs — its providers, what a choice opens — belongs in `quick_open.*` or `app_bars.cpp`.
-7. **git is only read.** Rethinkify runs five read-only git commands from `workspace.cpp`, `git_history.cpp` and `trends.cpp` with the same read-only prefix — `--no-optional-locks`, no file-system monitor, paths unquoted, and on a Windows drive under WSL Git for Windows' line endings — off the UI thread, for a folder with `.git`: `git::status_arguments` (`status`), `git::numstat_arguments` (`diff HEAD --numstat` with no external diff or text conversion), `git::show_arguments` (`cat-file -p <rev>:<path>`, HEAD's or the checkpoint's commit), `git::log_arguments` (bounded `log --no-merges --max-count=500 --numstat` with `diff.renames=false`), and `trends::batch_arguments` (one `cat-file --batch` per repository while a review or the trends are read, with `GIT_NO_LAZY_FETCH=1` so a partial clone fetches nothing). Add no command that writes, and none that runs as text is typed.
-8. **Nothing of the project's own runs inside Rethinkify.** A project's run, build and test commands, and a console, open in a window of the system's own through `platform::open_terminal`, where their output stays; Rethinkify starts the console and nothing else. A checkpoint is kept in memory, never in git. Package registries are asked about new dependencies only once the user turns Check New Dependencies Online on.
+Run from the repository root: `.\dd.ps1 <command>` in PowerShell on Windows, `./dd <command>` on Linux and macOS.
 
-## Conventions
+| Task | Command |
+| --- | --- |
+| Build | `.\dd.ps1 build` (both); `.\dd.ps1 debug` or `.\dd.ps1 release` (one) |
+| Headless tests | `.\dd.ps1 test-debug`, `.\dd.ps1 test-release`, or `.\dd.ps1 test` (both); `-L unit` skips sessions |
+| One suite | `.\dd.ps1 test-debug -R '^rethinkify-doc$'`; anchoring excludes `rethinkify-docview` |
+| One case | `.\build\debug\rethinkify_testsd.exe doc.should_insert_single_chars` |
+| List Debug cases | `.\build\debug\rethinkify_testsd.exe --list` (each name is `suite.case`) |
+| Sanitizers | `.\dd.ps1 asan` (ASan; also UBSan on Linux); e.g. `.\dd.ps1 asan -R '^rethinkify-search$'` |
+| Format | `.\dd.ps1 fmt` (formats `src` only) |
+| Run | `.\dd.ps1 run` or `.\dd.ps1 run -gpu`; accepts a folder or file and defaults to Release on the CPU |
+| Static analysis | `pwsh ..\tools\analyze.ps1 -Project rethinkify` (`-Tidy` adds clang-tidy), after a Debug build |
+| Check the icon font and art | `python tools/subset_icons.py --check`; `python tools/generate_icon.py --check` |
+| Remove build folders / import MSVC | `.\dd.ps1 clean`; `. .\dd.ps1 env` |
 
-- Modern C++ in `snake_case`. Convert Win32 Hungarian names (`nCrlfStyle`, `bClearModifiedFlag`) when you touch them; add no more.
-- `.clang-format` is the layout: tabs, Allman braces, 120 columns. `.\dd.ps1 fmt` applies it to `src` (dd formats only `include`, `src` and `tests`), given clang-format on `PATH`, the only place dd looks; Visual Studio installs one in `VC\Tools\Llvm\x64\bin`. A hand-laid table — the command table, a run of one-line key dispatches, test data — is fenced with `// clang-format off` and `// clang-format on`.
-- Rethinkify builds at `/W4` with no warnings in Debug and Release, and with GCC at `-Wall -Wextra` on Linux, and `.clang-tidy` names the bug-finding and performance checks the code is kept clean against; a deliberate exception is a `// NOLINTNEXTLINE(check): reason` above its line.
-- Text coordinates are **UTF‑8 byte offsets**, never codepoints or columns. Step with `core::utf8_prev` / `core::utf8_next`; never `++`/`--` a byte index over text that may be non-ASCII.
-- Views never repaint directly. Raise an `invalid::*` bit and let `platform::app::idle` coalesce the work. Live search is debounced by `app_state::frame_tick`, through `platform::set_frame_delay`.
-- Off-thread work operates on a snapshot taken on the UI thread and never touches a live `document` or `index_item`.
-- UI elements and controls follow libdesktop's single-ownership `std::unique_ptr` model ([libdesktop's docs/ui.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/ui.md#the-element-tree)): `app_state` owns its window, bars, splits, views and root element directly, each declared after what it refers to, so it goes first. libdesktop's `title_bar`, `status_bar` and `split_element` hold non-owning pointers to their parts, and `rethinkify_root_element` references; views hold a reference to `app_state`. Nothing holds `app_state` by a shared pointer: work handed to a worker, the address box's results and any callback that may outlast it reach it through its `platform::ui_scope` (`in_background`, `link`).
-- A `document` belongs to one view's event sink: routing another's changes to the document pane would corrupt that pane's wrap cache.
-- Comments explain *why*, in one line. Do not narrate what the next line does.
+**Private test runs.** Audit selectors before launch. For isolated non-native checks, use exact case names, a private
+working directory and `TEMP`/`TMP`, and direct `--out` there; don't launch the desktop app, real watcher or reporter.
+Write only in the case's scratch folder. Use fakes for settings, registry, clipboard and network; never touch the
+user's state or send a crash report.
 
-## Where things live
+**Windows ASan.** Prefer audited CTest selectors through `.\dd.ps1 asan`. Even `--list` launches the binary:
+`build\asan\rethinkify_testsd.exe` is not the Debug runner. Before a direct invocation, dot-source `. .\dd.ps1 env`
+in that process, verify the preset and executable imports, and confirm every imported DLL resolves in private staging
+or on the host, including `clang_rt.asan_dynamic-x86_64.dll` from the same toolset on x64. Use
+`ASAN_OPTIONS=halt_on_error=1`; stop on loader or sanitizer failure. No runtime downloads, global PATH edits or
+repo-wide DLL copies.
 
-| Area | Files |
-|---|---|
-| Platform, drawing and shared UI | the separate **libdesktop** repository: `libdesktop/core.h`, `platform.h`, `render.h` and `ui.h` and their libraries — windowing, drawing, files, settings, clipboard, spell check, tasks and child processes, the widgets, the box with completions and breadcrumbs the address box is made of, the fuzzy matcher, the text buffer, the syntax highlighters and the document, Markdown, CSV, hex and list views |
-| Application | `app.h`, `app.cpp` (main window, panes, splitters, document index, parallel search, commands, session, workspace), `app_state.h` (state and testable logic), `app_review.cpp` (the Review: reading the changes, the checkpoint, the queue, notes, the prompt, dependency checks, trends), `app_projects.cpp` (projects and their consoles), `app_explore.cpp` (Explore mode, Sidebar Overview, git history runner wiring, lexical references, sticky scope, minimap markers, Go to Test), `app_views.cpp` (shared view policy and right-click menus), `app_changes.cpp` (side-by-side changes against the baseline or the disk), `app_disk.cpp` (folder watcher, live external reload) |
-| Bars and address box | `app_bars.cpp` (title bar, status bar, root pane/Explore switcher, address box, one key dispatcher), `quick_open.h`/`.cpp` (files, commands, lines, symbols, text, folders, repos, and `/index` benchmark), `icons.h` and `res/icons.ttf` |
-| Workspace & Git | `workspace.h`/`.cpp` (repositories, read-only status/numstat runners), `git_history.h`/`.cpp` (streaming read-only `git log` parser, interned path table, churn & burst aggregation, async runner) |
-| Review | `review_signals.h`/`.cpp` (what a change did to functions, tests and error handling, from the texts before and after), `review_model.h`/`.cpp` (the queue, priorities, dependency findings and the prompt), `review_audit.h`/`.cpp` (`/audit`: the review run over recent commits, and its report), `deps.h`/`.cpp` (dependencies a manifest gains, and what a registry says of each), `trends.h`/`.cpp` (week-by-week quality trends from history, and the `cat-file --batch` reader) |
-| Projects | `projects.h`/`.cpp` (projects found from manifests, and their console commands), `cmake_project.h`/`.cpp` (CMake presets, File API targets and `compile_commands.json` includes, read as data) |
-| Explore & Sidebar Overview | `code_model.h`/`.cpp` (file classification, workspace stats, sidebar filter), `sidebar_charts.h`/`.cpp` (the health map, health bands, activity and the projects' rows above the file tree), `explore_model.h`/`.cpp` (detail-culled squarified treemap, 3-column `#include` / active-file / repo / CMake target graphs, Size × Churn hotspots, unified timeline, Code Health three ways), `view_explore.h`/`.cpp` (`F4` cross-linked Explore view: Map, Changes, Dependencies, Hotspots, Trends) |
-| Changes | `diff.h`/`.cpp` (Myers' line diff), `view_diff.h`/`.cpp` (side-by-side diff model & view, with the review's findings as chips and the one shown on a row over its line) |
-| Commands & MCP | `commands.h`, `commands.cpp`, `app_commands.cpp` (command table, Chrome-style menu builder), `app_mcp.cpp` (MCP server tools: `open`, `document_*`, `search_files`, `symbols`, `references`, `explore_info`, `code_quality`, `change_briefing`, `review`, `projects`, `git_status`) |
-| Text model | `document.h`, `document.cpp`, `document_syntax.cpp` |
-| Document views | `view_base.h`, `view_doc.h`, `view_doc_edit.h` (the code view: its gutter marks changed lines and the review's findings, sticky enclosing scope overlay and minimap radar markers, and Navigate mode's links - the hovered one tinted and underlined - and refused edits), `view_doc_readonly.h`, `view_doc_markdown.h`, `view_doc_csv.h`, `view_doc_hex.h` |
-| Panel views | `view_list.h`, `view_list_files.h` (folder tree + scrollable `sidebar_overview` prelude + category/day filtering), `view_list_search.h` (search & references panel), `view_list_changes.h` (the Review queue: needs eyes, skim, reviewed, notes), `sidebar_nav.h` (the Review, Files and Search tabs) |
-| Polyglot analysis & reverse index | `cpp_lex.h`/`.cpp` (table-driven lexer + raw-byte `skip_brace_block` with Cognitive Complexity), `cpp_index.h`/`.cpp` (OSS declaration & `#include` parser, compact CSR `frozen_data`, parallel multi-core builder), `lang_parsers.h`/`.cpp` (Rust, C#, TypeScript/JS, Python parsers), `reverse_index.h`/`.cpp` (compact parallel-array VByte identifier & 24-bit trigram reverse index), `cpp_refs.h`/`.cpp` (O(hits) lexical references & Go to Test), `cpp_resolve.h`/`.cpp` (where a C/C++ name leads: locals, members through their types, what the includes reach; links and `F12` ask it) |
-| Widgets and colour | `ui.h` (application helpers around the shared `ui` types), `palette.h` (the one neutral grey every bar, panel and field is drawn in, the accent, and the review's colours) |
-| Utilities | `util.h`/`util.cpp` (string ops and `windows_host`), `json.h`/`json.cpp` (JSON reader), `calc.h` (expression parser for Calculate Selection), `gitignore.h` (index filtering) |
-| Tests | `test.h` (assertions and runner), `test_process.h` (fake processes), `tests.cpp`, `tests_cpp.cpp` (lexer, parser, index and Explore suites), `tests_review_signals.cpp`, `tests_trends.cpp`, `tests_projects.cpp` |
-| Build | `CMakeLists.txt` (declares the app with `libdesktop_add_app()` and registers `/test` with CTest), `CMakePresets.json`, `cmake/dependencies.cmake`, `cmake/dd-dependencies.json`, `dd.ps1` and `./dd`, `pch.h` |
-| Artwork and packages | `tools/generate_icon.py` (the robot, drawn once: `res/app.ico`, `app-icon.bmp` and `app-icon.icns`, `logo.svg` and `robot.svg`, and the installer's `packaging/installer-header.bmp` and `installer-welcome.bmp`; `--check` verifies them), `cmake/Packaging.cmake` (the NSIS setup and the Debian package, [docs/deployment.md](docs/deployment.md)) |
+## Layout
 
-## Adding a command
+- [The module map](docs/design.md#the-parts) owns the source layout; [packaging](docs/deployment.md#building-the-packages)
+  owns the installers. Regenerate art and the font (`src/res/icons.ttf` from `src/rt_icons.h`) by hand, not in the build.
+- **Output:** `exe\rethinkify-64.exe` (`exe\rethinkify-64d.exe` for Debug), `exe/rethinkify-64` on Linux, and
+  `exe/rethinkify-64.app` on macOS. The `rethinkify_tests` runner backs CTest's `rethinkify-<suite>` tests
+  (`rethinkify-mcp-unit` for `mcp`); [session tests](docs/mcp.md#testing) are separate.
 
-1. Add one entry to the table in `app_state::make_commands` (`app_commands.cpp`): description, menu text, `command_id`, accelerator, optional enabled and checked predicates, and the lambda. The table is fenced from clang-format, so lay the entry out like its neighbours.
-2. Name it in `command_name` (`commands.cpp`) — the `command_id` spelled out, `file_open_folder` — give it a symbol in `command_icon` beside the table, and say why it is dimmed, where that is not plain, in `app_state::disabled_reason`: a sentence, which the drawn menu shows beside a dimmed row as the pointer rests on it.
-3. Place it once in `build_menu`, in the group or submenu where a user would look; `should lay the main menu out as Chrome does` holds the menu to one place per command and few enough rows for a small screen. A right-click menu offering Cut, Copy and Paste puts them first.
+## Rules
 
-The entry makes a libdesktop `ui::command`: its `id` is that name, its keys are its `accelerators` and `chord`, and its `update` reads the predicates, bringing its enable and check state, and why it is dimmed, up to date wherever it shows or runs. That command drives the key, through the table's `ui::command_set` (`app_commands::set`) in `app_state::dispatch_key`, and an agent's `command_list` and `command_run`, by its id; a copy of it (`command_menu_item`), found again by the same id, is the main menu's item, a row in the address box's `>` list, and a title-bar button if `create_bars` gives it one; and the entry writes its line of the generated About document. Do not add a parallel dispatch table, and do not also handle the key in a view — `dispatch_key` sees it first, so the view's branch would be dead code.
+- **One state:** the UI thread owns `rt_app`, reached through `rt_state()`; see [Data](docs/design.md#data).
+- **Jobs:** use each kind's strand and `rt_input` snapshots; handlers named by `rt_main_job_done_of` free stale
+  blocks ([thread hand-off](docs/design.md#threads)).
+- **Repaint:** mark changes with `rt_flow_invalidate` so `rt_ui_sync` writes the marked views once; give a new view
+  its own action-code range in `enum rt_action` ([the parts](docs/design.md#the-parts)).
+- **Commands:** add an `rt_cmd_index` entry and update `RT_CMD_COUNT`; add the matching `rt_cmd_rows` row and tier,
+  cases in `command_enabled`, `command_checked`, `disabled_reason_of` and `run_command`, and any `src/rt_menu.c` entry.
+- **Seams:** tests install fakes with `rt_seams_set`; pass arguments as a list, never a shell, when capturing a
+  program's output, and launch project commands only in an external console
+  ([processes](docs/design.md#git-and-other-programs)).
+- **Text:** positions are UTF-8 byte offsets in `txt_buffer`; an edit is one undo step between `txt_group_begin` and
+  `txt_group_end` ([Documents and undo](docs/design.md#documents-and-undo)).
+- **Suites:** put cases in `tests/<suite>_tests.c`, register them in `CMakeLists.txt` (`add_executable` and
+  `rethinkify_suites`) and `tests/rethinkify_tests_main.c` (`suites`), and use `tests/rt_test_support.h` for fixtures.
 
-A second binding goes in `accel_alt`, and a chord's first key in `chord`, as `Ctrl+K` leads Open Folder's `Ctrl+O`; the command set's chords hold the first key until the second comes, and the status bar says so through their hooks. Every binding is unique, a chord's first key is no command's own, and `should keep every binding unique` holds the table to both. A menu text marks its letter with `&` as Windows' and VS Code's do, anywhere in a word — `E&xit`, `Save A&ll` — libdesktop's default rule; a name or a path a menu shows goes through `ui::escape_mnemonic`, or its `&` would mark a letter.
+## Boundaries
 
-The Project menu's list of projects is generated by `project_submenu` and takes no key. Everything with a key is a table entry.
+- **Always:** keep [MCP](docs/mcp.md) in sync with `rt_cmd_rows` and `rt_mcp_tool_table`, and [review](docs/review.md)
+  with `src/rt_signals.h`; allocate through `rt_alloc()` and release packed blocks with `rt_block_free`.
+- **Ask first:** moving the libdesktop pin (`cmake/dd-dependencies.json`); changing a settings key
+  (`src/rt_settings.c`), an MCP tool's name or schema, a command's tier, or what a crash report holds
+  (`src/rt_updates.c`).
+- **Never:** run git writes; use the read-only `rt_git_*_arguments` builders (`--no-optional-locks`, fsmonitor off).
+- **Never:** read live UI state from a job or wait for a process, a large read or the network on the UI thread.
+  Snapshot the input and start a job instead.
+- **Never:** call `malloc` or `free` (`alloc-sites` enforces this), or edit vendored `include/dd.h`
+  ([change the master in dd](../dd/docs/dd-h.md#changing-it)).
 
-The shared `ui` views handle Ctrl+A/C/X/V themselves, because an application with no menu behind a view would otherwise have no way to copy. Here the accelerator wins, so the view's branch is unreachable; do not "fix" that by removing the binding.
+## Before finishing
 
-Global accelerators fire regardless of focus, so a command that acts on "the selection" must decide what the focused pane means — the editor, the file list, the Review queue, or an inline edit box.
+1. Build: `.\dd.ps1 build`. Warnings are errors ([C rules](../dd/docs/c.md#warnings)).
+2. Test what the change touches: `.\dd.ps1 test-debug -R '^rethinkify-<suite>$'`; then `.\dd.ps1 test`.
+3. Format: `.\dd.ps1 fmt`.
+4. A command, tool or tier changed: pass `rethinkify-cmd`, `rethinkify-mcp-unit`, `rethinkify-agent` and `rethinkify-mcp`
+   (the last two need Python 3.9+). Threads or memory changed: `.\dd.ps1 asan`. Icons changed: run both icon checks.
+5. Report the commands you ran, what failed, and the platforms you did not check.
 
-## Command-line modes
+## Documents
 
-`/test`, `/spell:<word>`, `/projects[:<folder>]`, `/index[:<folder>]` and `/audit[:<folder>]` print to stdout without a window and write no configuration ([docs/design.md](docs/design.md#command-line)). The executable is a GUI program, so PowerShell waits for it, and shows its output, only when the output is piped: `& .\exe\rethinkify-64d.exe /test | Out-String`. On Linux it is an ordinary program, `./exe/rethinkify-64d /test`, and these modes need no display. `-mcp` serves [docs/mcp.md](docs/mcp.md) over [libdesktop's MCP server](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md) on stdin and stdout: a window out of sight, which never appears, on the folder named, writing no configuration either. libdesktop's `tools/mcp_client.py` drives it — input, commands, screenshots — and is how `screenshot.png` is taken, and the one way to look at the window from a session that must not show one; `rethinkify-agent` and `rethinkify-mcp` drive sessions headlessly.
-
-`/projects` lists the projects a folder holds and the commands each runs, without a window. In unit tests, give `app_state::spawn_git` a fake (`test_process.h`), stand in for `open_object_reader` (the baseline's texts), `open_terminal` (a project's console) and `check_dependency_online` (a registry), and answer prompts through `app_state::ask_user`; no test opens a console or reaches the network.
-
-## Projects and consoles
-
-`projects.cpp` finds a folder's projects from the manifests the index lists — `dd.ps1`/`dd`, `justfile`, `Makefile`, `CMakeLists.txt`/`CMakePresets.json`, `Cargo.toml`, `*.csproj`/`*.sln`, `package.json`, `pyproject.toml` — reading small text files and running nothing, and works out each one's run, build and test command lines for the console's shell. `platform::open_terminal` opens the console: Windows Terminal, else PowerShell, on Windows; the user's terminal elsewhere. A CMake preset that compiles with cl has Visual Studio's environment entered first (`projects::msvc_prefix`). `cmake_project` reads what CMake wrote as data — presets, File API targets for the Targets graph, `compile_commands.json` include folders for F12 — and runs nothing but `vswhere`. [docs/design.md](docs/design.md#projects) has the rest.
-
-## Build scripts
-
-`dd.ps1` (Windows) and `./dd` (Linux/macOS) are thin local wrappers over `CMakePresets.json`. libdesktop's pin lives in `cmake/dd-dependencies.json` and is fetched by `cmake/dependencies.cmake`.
+| Read | When |
+| --- | --- |
+| [Design](docs/design.md), [apps](../dd/docs/apps.md#the-design-in-brief) | Architecture, views and commands |
+| [Review](docs/review.md) | Signals, levels and limits |
+| [MCP](docs/mcp.md), [libdesktop agent mode](../libdesktop/docs/mcp.md) | Tools, permissions and agent tests |
+| [Deployment](docs/deployment.md) | Packages, releases, updates and crash reports |
+| [Memory](../dd/docs/memory.md#the-rules), [threads](../dd/docs/threads.md#the-rules) | Ownership, jobs and posts |
+| [Testing](../dd/docs/testing.md#what-a-test-may-touch), [build](../dd/docs/build.md) | Tests, CMake, presets and pins |
+| [Applications in C](../dd/docs/c.md#applications-in-c) | C conventions |

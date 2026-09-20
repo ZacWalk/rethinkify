@@ -19,7 +19,8 @@ Commands:
   test          Build and run CTest for Debug and Release
   test-debug    Build and run CTest for Debug
   test-release  Build and run CTest for Release
-  run           Build Release and launch the app
+  asan          Build Debug with AddressSanitizer (and UBSan on Linux) and run CTest
+  run           Build Release and launch on CPU by default (-gpu or -cpu to choose)
   clean         Remove build directories for this OS
   fmt           Run clang-format on repo sources
   help          Show this help
@@ -52,8 +53,14 @@ case "$cmd" in
     test)         test_cfg debug "$@" && test_cfg release "$@" ;;
     test-debug)   test_cfg debug "$@" ;;
     test-release) test_cfg release "$@" ;;
-    run)          build_cfg release && exec "./exe/rethinkify-64" "$@" ;;
-    clean)        rm -rf "build/$os-debug" "build/$os-release" ;;
+    asan)         test_cfg asan "$@" ;;
+    run)
+        build_cfg release
+        app="./exe/rethinkify-64"
+        if [ "$os" = macos ]; then app="$app.app/Contents/MacOS/rethinkify-64"; fi
+        exec "$app" "$@"
+        ;;
+    clean)        rm -rf "build/$os-debug" "build/$os-release" "build/$os-asan" ;;
     fmt)          find src -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' -o -name '*.mm' \) -print0 2>/dev/null | xargs -0 -r clang-format -i ;;
     *)
         echo "Unknown command: $cmd" >&2

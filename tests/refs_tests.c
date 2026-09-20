@@ -1,0 +1,176 @@
+// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// Copyright 2026  Zac Walker
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Tests of lexical references and the counterparts (rt_refs.c): a name's uses skip comments and strings and carry their
+// enclosing symbol, a source's test file, and the header and source names of a file.
+
+#include "rt_refs.h"
+
+#include "rt_test_support.h"
+
+#include "rt_index.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// compute_value is named in a comment and a string, which are no uses, then declared on line 2 and called on line 6, in
+// caller.
+static const dd_string refs_calc_text = DD_STR("// compute_value in comment should be ignored\n"
+                                               "const char* msg = \"compute_value in string\";\n"
+                                               "int compute_value(int n) {\n"
+                                               "\treturn n * 2;\n"
+                                               "}\n"
+                                               "int caller() {\n"
+                                               "\treturn compute_value(21);\n"
+                                               "}\n");
+
+static void should_find_lexical_references_skipping_comments_and_strings(rt_test_run* run)
+{
+	dd_string path;
+	if (!rt_test_file(run, dd_string_cstr("calc.cpp"), &path))
+	{
+		return;
+	}
+	if (!rt_test_write_file(run, path, dd_string_bytes(refs_calc_text)))
+	{
+		return;
+	}
+	const rt_source source = {path, refs_calc_text.len};
+	const rt_source_view sources = {&source, 1};
+	const dd_block* index = NULL;
+	dd_status status = rt_index_scan(sources, NULL, &index);
+	const rt_refs_input input = {0, path, (dd_string){0},
+	                             0, NULL, 0}; // no open text: the find reads the file from disk
+	const rt_refs_input_view inputs = {&input, 1};
+	rt_refs_result result = {0};
+	if (status == DD_OK)
+	{
+		status = rt_refs_find_in(dd_string_cstr("compute_value"), index, NULL, inputs, rt_test_arena(run), &result);
+	}
+	rt_block_free(index);
+	if (!rt_test_expect_true(run, status == DD_OK, dd_string_cstr("the references are found")))
+	{
+		return;
+	}
+	const bool two_hits = rt_test_expect_equal_size(run, 2, result.len,
+	                                                dd_string_cstr(
+														"the declaration and the call, not the comment or the string"));
+	if (!two_hits || result.p == NULL)
+	{
+		return;
+	}
+	if (!rt_test_expect_equal_size(run, 2, result.p[0].line,
+	                               dd_string_cstr("the first use is on the declaration line")))
+	{
+		return;
+	}
+	if (!rt_test_expect_equal_size(run, 4, result.p[0].column, dd_string_cstr("the declaration's name is at column 4")))
+	{
+		return;
+	}
+	if (!rt_test_expect_equal_string(run, dd_string_cstr("int compute_value(int n) {"), result.p[0].line_text,
+	                                 dd_string_cstr("the declaration's line is shown")))
+	{
+		return;
+	}
+	if (!rt_test_expect_equal_size(run, 6, result.p[1].line, dd_string_cstr("the second use is on the call line")))
+	{
+		return;
+	}
+	rt_test_expect_equal_string(run, dd_string_cstr("caller"), result.p[1].enclosing,
+	                            dd_string_cstr("the call is annotated with its enclosing function"));
+}
+
+static void should_find_test_counterpart(rt_test_run* run)
+{
+	static const dd_string files[] = {
+		DD_STR("C:\\repo\\src\\parser.cpp"),
+		DD_STR("C:\\repo\\src\\parser.h"),
+		DD_STR("C:\\repo\\tests\\test_parser.cpp"),
+		DD_STR("C:\\repo\\tests\\test_other.cpp"),
+	};
+	const dd_view_string all = {files, sizeof files / sizeof files[0]};
+	dd_string test = {0};
+	bool found = rt_refs_test_of(files[0], all, &test);
+	if (!rt_test_expect_true(run, found && dd_string_eq(test, files[2]),
+	                         dd_string_cstr("finds the test file for the implementation")))
+	{
+		return;
+	}
+	found = rt_refs_test_of(files[2], all, &test);
+	rt_test_expect_true(run, found && (dd_string_eq(test, files[0]) || dd_string_eq(test, files[1])),
+	                    dd_string_cstr("finds the implementation for the test"));
+}
+
+// Whether a name list holds name.
+static bool names_hold(dd_view_string names, dd_string name)
+{
+	for (size_t i = 0; i < names.len; ++i)
+	{
+		if (dd_string_eq(names.p[i], name))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static void should_name_the_header_and_source_counterparts(rt_test_run* run)
+{
+	dd_view_string names = {0};
+	dd_status status = rt_refs_counterpart_names(dd_string_cstr("app.cpp"), rt_test_arena(run), &names);
+	if (!rt_test_expect_true(run, status == DD_OK && names.len > 0, dd_string_cstr("a source file has counterparts")))
+	{
+		return;
+	}
+	if (!rt_test_expect_equal_string(run, dd_string_cstr("app.h"), names.p[0],
+	                                 dd_string_cstr("the header is tried first")))
+	{
+		return;
+	}
+
+	status = rt_refs_counterpart_names(dd_string_cstr("app.h"), rt_test_arena(run), &names);
+	if (!rt_test_expect_true(run, status == DD_OK && names.len > 0, dd_string_cstr("a header file has counterparts")))
+	{
+		return;
+	}
+	if (!rt_test_expect_equal_string(run, dd_string_cstr("app.cpp"), names.p[0],
+	                                 dd_string_cstr("the source is tried first")))
+	{
+		return;
+	}
+	rt_test_expect_true(run, names_hold(names, dd_string_cstr("app.ixx")),
+	                    dd_string_cstr("module interfaces are sources too"));
+
+	status = rt_refs_counterpart_names(dd_string_cstr("Makefile"), rt_test_arena(run), &names);
+	rt_test_expect_true(run, status == DD_OK && names.len == 0,
+	                    dd_string_cstr("a file with no C++ extension has no counterpart"));
+}
+
+static void should_find_lexical_references_skipping_comments_and_strings_case(dd_test* t)
+{
+	rt_test_case(t, should_find_lexical_references_skipping_comments_and_strings);
+}
+
+static void should_find_test_counterpart_case(dd_test* t)
+{
+	rt_test_case(t, should_find_test_counterpart);
+}
+
+static void should_name_the_header_and_source_counterparts_case(dd_test* t)
+{
+	rt_test_case(t, should_name_the_header_and_source_counterparts);
+}
+
+static const dd_test_case refs_cases[] = {
+	{"should_find_lexical_references_skipping_comments_and_strings", should_find_lexical_references_skipping_comments_and_strings_case},
+	{"should_find_test_counterpart", should_find_test_counterpart_case},
+	{"should_name_the_header_and_source_counterparts", should_name_the_header_and_source_counterparts_case},
+};
+
+const dd_test_suite rt_refs_suite = {"refs", refs_cases, sizeof refs_cases / sizeof refs_cases[0]};

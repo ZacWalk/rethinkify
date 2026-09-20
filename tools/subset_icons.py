@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# subset_icons.py - Makes src/res/icons.ttf: the glyphs of Fluent UI System Icons that src/icons.h names.
+# subset_icons.py - Makes src/res/icons.ttf: the glyphs of Fluent UI System Icons that src/rt_icons.h names.
 #
 # Rethinkify draws its bars' and address box's icons from the font Diffractor, ImageWalker and Potato embed whole,
 # FluentSystemIcons-Resizable.ttf (Microsoft's, MIT licensed), but keeps only the code points it uses, so the
@@ -9,7 +9,7 @@
 #
 #   python tools/subset_icons.py                       # from a sibling checkout's copy of the font
 #   python tools/subset_icons.py --font <path.ttf>     # from another copy
-#   python tools/subset_icons.py --check               # icons.ttf maps every code point icons.h names
+#   python tools/subset_icons.py --check               # icons.ttf maps every code point rt_icons.h names
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ICONS_HEADER = REPO_ROOT / "src" / "icons.h"
+ICONS_HEADER = REPO_ROOT / "src" / "rt_icons.h"
 OUTPUT = REPO_ROOT / "src" / "res" / "icons.ttf"
 SIBLING_FONTS = [
     REPO_ROOT.parent / "imagewalker" / "src30" / "Res" / "FluentSystemIcons-Resizable.ttf",

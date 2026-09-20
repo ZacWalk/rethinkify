@@ -1,0 +1,309 @@
+// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// Copyright 2026  Zac Walker
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// The release check's cases: the fields latest_version reads, as app_updates.cpp reads them, and one fetch through the
+// web layer's data: URL, which needs no network.
+
+#include "rt_updates.h"
+
+#include "rt_app.h"
+#include "rt_main.h"
+#include "rt_seams.h"
+#include "rt_test_support.h"
+#include "rt_ui.h"
+
+#include "libdesktop/sys/path.h"
+#include "libdesktop/sys/thread.h"
+#include "libdesktop/sys/transfer.h"
+
+#include <string.h>
+
+typedef struct post_count
+{
+	size_t posts;
+} post_count;
+
+static int32_t counting_post(void* ctx, const web_request* request)
+{
+	(void)request;
+	((post_count*)ctx)->posts += 1;
+	return 200;
+}
+
+static void should_send_nothing_when_the_folder_holds_no_report(rt_test_run* run)
+{
+	dd_string folder = ld_string_make(NULL, 0);
+	bool ok = rt_test_file(run, dd_string_cstr("crash-folder"), &folder);
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	ok = ok && sys_dir_create_chain(folder, &error) == DD_OK;
+	rt_test_expect_true(run, ok, dd_string_cstr("the folder is made"));
+	post_count counts;
+	memset(&counts, 0, sizeof counts);
+	const web_crash_transport transport = {&counts, counting_post};
+	const web_crash_policy policy = {true, true, true};
+	size_t sent = 99;
+	memset(&error, 0, sizeof error);
+	rt_test_expect_true(
+		run, rt_crash_send_pending(folder, dd_string_cstr("rethinkify"), policy, &transport, &sent, &error) == DD_OK,
+		dd_string_cstr("a folder with no report is not an error"));
+	rt_test_expect_equal_size(run, 0, sent, dd_string_cstr("nothing is sent"));
+	rt_test_expect_equal_size(run, 0, counts.posts, dd_string_cstr("no request reaches the transport"));
+}
+
+static void expect_release(rt_test_run* run, const int32_t status, const char* body, const char* current,
+                           const rt_release_kind kind, const char* text)
+{
+	dd_arena* arena = rt_test_arena(run);
+	rt_release_check check;
+	const dd_status st = rt_updates_latest_version(status, dd_string_cstr(body), dd_string_cstr(current), arena, &check);
+	rt_test_expect_true(run, st == DD_OK, dd_string_cstr("the check answers"));
+	rt_test_expect_equal_size(run, (size_t)kind, (size_t)check.kind, dd_string_cstr("the outcome is of the right kind"));
+	if (kind == RT_RELEASE_AVAILABLE)
+	{
+		rt_test_expect_equal_string(run, dd_string_cstr(text), check.version, dd_string_cstr("the version offered"));
+	}
+	if (kind == RT_RELEASE_FAILED)
+	{
+		rt_test_expect_equal_string(run, dd_string_cstr(text), check.error, dd_string_cstr("the message"));
+	}
+}
+
+static void should_read_the_release_as_the_release_check_does(rt_test_run* run)
+{
+	expect_release(run, 404, "", "1.1.0", RT_RELEASE_NONE, "");
+	expect_release(run, 0, "", "1.1.0", RT_RELEASE_FAILED, "Could not reach GitHub to check for updates.");
+	expect_release(run, 500, "{}", "1.1.0", RT_RELEASE_FAILED, "GitHub update check returned HTTP 500.");
+	expect_release(run, 200, "not json", "1.1.0", RT_RELEASE_FAILED, "GitHub returned an invalid release response.");
+	expect_release(run, 200, "[1]", "1.1.0", RT_RELEASE_FAILED, "GitHub returned an invalid release response.");
+	expect_release(run, 200, "{\"tag_name\":\"v1.2.0\",\"draft\":true}", "1.1.0", RT_RELEASE_NONE, "");
+	expect_release(run, 200, "{\"tag_name\":\"v1.2.0\",\"prerelease\":true}", "1.1.0", RT_RELEASE_NONE, "");
+	expect_release(run, 200, "{\"tag_name\":\"v1.2.0\"}", "1.1.0", RT_RELEASE_AVAILABLE, "1.2.0");
+	expect_release(run, 200, "{\"tag_name\":\"v1.1.0\"}", "1.1.0", RT_RELEASE_NONE, "");
+	expect_release(run, 200, "{\"tag_name\":\"1.10.0\"}", "1.9.0", RT_RELEASE_AVAILABLE, "1.10.0");
+	expect_release(run, 200, "{\"tag_name\":\"1.2\"}", "1.1.0", RT_RELEASE_FAILED, "Could not read the release version.");
+}
+
+static void should_read_a_release_through_the_web_layer(rt_test_run* run)
+{
+	dd_arena* arena = rt_test_arena(run);
+	rt_release_check check;
+	const dd_status st = rt_updates_read_release(
+		dd_string_cstr("data:application/json,{\"tag_name\":\"v9.9.9\",\"draft\":false,\"prerelease\":false}"),
+		dd_string_cstr("1.1.0"), arena, &check);
+	rt_test_expect_true(run, st == DD_OK, dd_string_cstr("the release is read"));
+	rt_test_expect_equal_size(run, RT_RELEASE_AVAILABLE, (size_t)check.kind,
+	                          dd_string_cstr("a newer release is offered"));
+	rt_test_expect_equal_string(run, dd_string_cstr("9.9.9"), check.version,
+	                            dd_string_cstr("its version, without the v"));
+
+	rt_test_expect_true(
+		run,
+		rt_updates_read_release(dd_string_cstr("ftp://example.invalid/latest"), dd_string_cstr("1.1.0"), arena, &check) ==
+			DD_OK,
+		dd_string_cstr("a failure is an outcome, not a status"));
+	rt_test_expect_equal_size(run, RT_RELEASE_FAILED, (size_t)check.kind, dd_string_cstr("the check failed"));
+}
+
+typedef struct update_fixture
+{
+	sys_event delivered;
+	dd_string body;
+	int32_t status;
+	size_t requests;
+	bool latest_url;
+} update_fixture;
+
+static dd_status fetch_release(void* ctx, dd_string url, dd_arena* arena, int32_t* status, dd_string* body,
+                               dd_error* error)
+{
+	(void)error;
+	update_fixture* f = ctx;
+	++f->requests;
+	f->latest_url = dd_string_eq(url, dd_string_cstr("https://api.github.com/repos/ZacWalk/rethinkify/releases/latest"));
+	*status = f->status;
+	*body = dd_arena_string(arena, f->body);
+	return body->p != NULL ? DD_OK : DD_NO_MEMORY;
+}
+
+static dd_status release_post(void* ctx, uint64_t token, int64_t value)
+{
+	if (token == RT_POST_JOB_DONE && value == RT_JOB_UPDATES) sys_event_set(&((update_fixture*)ctx)->delivered);
+	return DD_OK;
+}
+
+static bool finish_check(rt_test_run* run, update_fixture* f)
+{
+	const bool arrived = sys_event_wait(&f->delivered, 5000) == DD_OK;
+	rt_test_expect_true(run, arrived, dd_string_cstr("the worker posts an update result"));
+	if (arrived) rt_on_job_done(RT_JOB_UPDATES);
+	sys_event_reset(&f->delivered);
+	return arrived;
+}
+
+static void should_offer_a_new_release_from_the_startup_job(rt_test_run* run)
+{
+	rt_app* app = rt_state();
+	update_fixture f = {.body = DD_STR("{\"tag_name\":\"v99.10.2\",\"draft\":false,\"prerelease\":false}"), .status = 200};
+	if (sys_event_init(&f.delivered, false, false, NULL) != DD_OK)
+	{
+		rt_test_expect_true(run, false, dd_string_cstr("the delivery event starts"));
+		return;
+	}
+	const rt_seams saved = *rt_seams_get();
+	rt_seams seams = saved;
+	seams.ctx = &f;
+	seams.fetch_text = fetch_release;
+	seams.post = release_post;
+	rt_seams_set(&seams);
+	const bool self_test = app->shell.self_test;
+	const bool started = rt_jobs_start(&app->jobs, 2, NULL) == DD_OK;
+	rt_test_expect_true(run, started, dd_string_cstr("the scheduler starts"));
+	if (started)
+	{
+		app->shell.self_test = true;
+		rt_test_expect_true(run, rt_updates_startup(false) == DD_OK && !app->updates.checking,
+		                    dd_string_cstr("self-test startup does not schedule a check"));
+		app->shell.self_test = false;
+		rt_test_expect_true(run, rt_updates_startup(true) == DD_OK && !app->updates.checking,
+		                    dd_string_cstr("agent startup does not schedule a check"));
+
+		rt_test_expect_true(run, rt_updates_startup(false) == DD_OK && app->updates.checking,
+		                    dd_string_cstr("desktop startup queues a check"));
+		if (finish_check(run, &f))
+		{
+			rt_test_expect_true(run, f.latest_url && f.requests == 1,
+			                    dd_string_cstr("one request goes to GitHub's latest stable endpoint"));
+			rt_test_expect_equal_string(run, dd_string_cstr("99.10.2"), rt_updates_available_version(),
+			                            dd_string_cstr("the new version enables the downloads lightbulb"));
+			rt_test_expect_true(run, rt_updates_message().len == 0,
+			                    dd_string_cstr("startup does not interrupt the user with a dialog"));
+
+			f.status = 503;
+			rt_test_expect_true(run, rt_updates_check_now(false) == DD_OK && rt_updates_check_now(true) == DD_OK,
+			                    dd_string_cstr("a manual request joins the in-flight check"));
+			if (finish_check(run, &f))
+			{
+				rt_test_expect_equal_size(run, 2, f.requests, dd_string_cstr("no duplicate HTTP request"));
+				rt_test_expect_equal_string(run, dd_string_cstr("GitHub update check returned HTTP 503."),
+				                            rt_updates_message(), dd_string_cstr("the manual request hears the failure"));
+				rt_test_expect_equal_string(run, dd_string_cstr("99.10.2"), rt_updates_available_version(),
+				                            dd_string_cstr("a failed check preserves the last known offer"));
+			}
+		}
+		rt_jobs_stop(&app->jobs);
+	}
+	app->shell.self_test = self_test;
+	rt_updates_message_done();
+	dd_arena_free(&app->updates.text);
+	app->updates = (rt_updates_state){0};
+	rt_seams_set(&saved);
+	sys_event_destroy(&f.delivered);
+}
+
+static void should_read_the_release_as_the_release_check_does_case(dd_test* t)
+{
+	rt_test_case(t, should_read_the_release_as_the_release_check_does);
+}
+
+static void should_read_a_release_through_the_web_layer_case(dd_test* t)
+{
+	rt_test_case(t, should_read_a_release_through_the_web_layer);
+}
+
+static void should_send_nothing_when_the_folder_holds_no_report_case(dd_test* t)
+{
+	rt_test_case(t, should_send_nothing_when_the_folder_holds_no_report);
+}
+
+static void should_offer_a_new_release_from_the_startup_job_case(dd_test* t)
+{
+	rt_test_case(t, should_offer_a_new_release_from_the_startup_job);
+}
+
+static dd_status crash_post(void* ctx, uint64_t token, int64_t value)
+{
+	if (token == RT_POST_JOB_DONE && value == RT_JOB_CRASH) sys_event_set((sys_event*)ctx);
+	return DD_OK;
+}
+
+// The start's send is a job of the scheduler, not a thread of its own: a report that is no report is removed on the
+// worker, which reaches no network, and the send's input is given back when the UI takes its end.
+static void should_send_the_crash_reports_on_a_job(rt_test_run* run)
+{
+	rt_app* app = rt_state();
+	dd_string folder = ld_string_make(NULL, 0);
+	dd_string report = ld_string_make(NULL, 0);
+	dd_error error;
+	memset(&error, 0, sizeof error);
+	bool ok = rt_test_file(run, dd_string_cstr("crash-job"), &folder) &&
+	          sys_dir_create_chain(folder, &error) == DD_OK &&
+	          rt_test_file(run, dd_string_cstr("crash-job/rethinkify-crash-1.txt"), &report) &&
+	          rt_test_write_file(run, report, ld_view_u8_make((const uint8_t*)"not a crash report\n", 19));
+	rt_test_expect_true(run, ok, dd_string_cstr("the folder and its report are made"));
+	if (!ok) return;
+	const web_crash_policy policy = {false, false, false};
+
+	rt_test_expect_true(run, rt_crash_send_in(folder, policy) == DD_INVALID_ARGUMENT,
+	                    dd_string_cstr("no send starts before the scheduler"));
+	rt_test_expect_true(run, rt_input_is_free(&app->updates.crash_input) && !rt_job_running(&app->jobs, RT_JOB_CRASH),
+	                    dd_string_cstr("a refused send gives its input back"));
+
+	sys_event delivered;
+	if (sys_event_init(&delivered, false, false, NULL) != DD_OK)
+	{
+		rt_test_expect_true(run, false, dd_string_cstr("the delivery event starts"));
+		return;
+	}
+	const rt_seams saved = *rt_seams_get();
+	rt_seams seams = saved;
+	seams.ctx = &delivered;
+	seams.post = crash_post;
+	rt_seams_set(&seams);
+	const bool started = rt_jobs_start(&app->jobs, 2, NULL) == DD_OK;
+	rt_test_expect_true(run, started, dd_string_cstr("the scheduler starts"));
+	if (started)
+	{
+		rt_test_expect_true(run, rt_crash_send_in(folder, policy) == DD_OK && rt_job_running(&app->jobs, RT_JOB_CRASH),
+		                    dd_string_cstr("the send starts as a job"));
+		rt_test_expect_true(run, rt_crash_send_in(folder, policy) == DD_LIMIT,
+		                    dd_string_cstr("a second send waits for the first to be taken"));
+		const bool arrived = sys_event_wait(&delivered, 5000) == DD_OK;
+		rt_test_expect_true(run, arrived, dd_string_cstr("the worker posts the send's end"));
+		if (arrived)
+		{
+			rt_on_job_done(RT_JOB_CRASH);
+			sys_file_info info;
+			rt_test_expect_true(run, sys_path_info(report, &info, NULL) != DD_OK,
+			                    dd_string_cstr("the report that is no report is removed"));
+			rt_test_expect_true(run,
+			                    rt_input_is_free(&app->updates.crash_input) &&
+			                        !rt_job_running(&app->jobs, RT_JOB_CRASH),
+			                    dd_string_cstr("the UI takes the send's end and gives its input back"));
+		}
+		rt_jobs_stop(&app->jobs);
+	}
+	rt_test_expect_true(run, rt_input_is_free(&app->updates.crash_input), dd_string_cstr("no input outlives the stop"));
+	app->updates = (rt_updates_state){0};
+	rt_seams_set(&saved);
+	sys_event_destroy(&delivered);
+}
+
+static void should_send_the_crash_reports_on_a_job_case(dd_test* t)
+{
+	rt_test_case(t, should_send_the_crash_reports_on_a_job);
+}
+
+static const dd_test_case cases[] = {
+	{"should_read_the_release_as_the_release_check_does", should_read_the_release_as_the_release_check_does_case},
+	{"should_read_a_release_through_the_web_layer", should_read_a_release_through_the_web_layer_case},
+	{"should_send_nothing_when_the_folder_holds_no_report", should_send_nothing_when_the_folder_holds_no_report_case},
+	{"should_offer_a_new_release_from_the_startup_job", should_offer_a_new_release_from_the_startup_job_case},
+	{"should_send_the_crash_reports_on_a_job", should_send_the_crash_reports_on_a_job_case},
+};
+
+const dd_test_suite rt_updates_suite = {"updates", cases, sizeof cases / sizeof cases[0]};
