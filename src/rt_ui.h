@@ -104,6 +104,12 @@ dd_status rt_ui_post(uint64_t token, int64_t value);
 // Starts the shell's timer (rt_app.h's RT_ACT_SHELL_TIMER_*) every interval_ms on the documents view; 0 stops it.
 dd_status rt_ui_timer(uint32_t timer, uint32_t interval_ms);
 
+// The same timer, kept in step with the flag armed that the caller holds for it: rt_ui_timer_arm starts it every tick_ms
+// unless armed is already set, and sets armed when it starts; rt_ui_timer_disarm stops it when armed is set, and clears
+// armed. A caller that arms on one event and disarms on another keeps no branch of its own for either.
+void rt_ui_timer_arm(bool* armed, uint32_t timer, uint32_t tick_ms);
+void rt_ui_timer_disarm(bool* armed, uint32_t timer);
+
 // What every view does with what is not its own: a command (rt_cmd_run_id, then the menus' own rows), a menu's dynamic
 // rows (rt_menu_answer), why a command is disabled, the close question, a post and a timer. UI_DEFAULT when e is none of
 // these.

@@ -49,6 +49,8 @@ typedef enum rt_docview_id
 	RT_DOCVIEW_SCOPE,
 	RT_DOCVIEW_CSV,
 	RT_DOCVIEW_SCOPE_STRIP,
+	RT_DOCVIEW_FOLDER_HEADING,
+	RT_DOCVIEW_FOLDER_FILES,
 } rt_docview_id;
 
 enum
@@ -72,6 +74,9 @@ typedef struct rt_docview_block
 	ui_hex_state hex;
 	ui_diff_state diff;
 	ui_table_state csv;
+	ui_label_state folder_heading;
+	char folder_text[128];
+	ui_list_state folder_files;
 } rt_docview_block;
 
 // The document views' state (rt_app.docview): the view block, the requested reveal, the expanded finding annotation and the
@@ -89,9 +94,10 @@ typedef struct rt_docview_state
 	dd_arena md_arena;  // Markdown text joined for UI_MARKDOWN
 	dd_arena hex_arena; // raw bytes joined for UI_HEX
 	dd_arena csv_arena;
+	dd_arena folder_arena;
 	rt_csv csv;
 	ui_field csv_fields[UI_TABLE_COLUMNS + 2];
-	char csv_headings[UI_TABLE_COLUMNS][16];
+	char csv_headings[UI_TABLE_COLUMNS][sizeof "Column 4294967295"];
 	bool csv_prepared;
 	dd_status csv_status;
 	const dd_block* scope_index;

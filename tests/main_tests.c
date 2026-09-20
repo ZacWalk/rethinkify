@@ -236,11 +236,34 @@ static void should_close_when_no_document_is_modified(rt_test_run* run)
 	if (!open_offscreen(run)) return;
 	set_aside saved;
 	set_aside_state(&saved);
+	rt_app* app = rt_state();
+	const rt_settings before = app->settings;
+	const bool started = app->flow.started;
+	sys_settings* original = app->ini;
+	const sys_settings_config config = {.max_entries = 512, .max_bytes = 65536};
+	const dd_slice_u8 storage = dd_arena_bytes(rt_test_arena(run), sys_settings_size(&config));
+	sys_settings* ini = NULL;
+	rt_test_expect_true(run, sys_settings_open_overlay(storage, &config, NULL, &ini) == DD_OK,
+	                    dd_string_cstr("private settings"));
+	app->ini = ini;
+	app->flow.started = true;
+	app->settings.inline_diff = false;
+	app->docview.view.diff.split = 0.375f;
 	rt_state()->flow.full_screen = true;
 	rt_test_expect_true(run, !rt_flow_request_save(RT_AFTER_CLOSE),
 	                    dd_string_cstr("no question is asked when nothing is modified"));
 	rt_flow_run_after(RT_AFTER_CLOSE);
 	rt_test_expect_true(run, !rt_state()->flow.full_screen, dd_string_cstr("the close runs and leaves full screen"));
+	double split = 0;
+	bool inline_diff = true;
+	rt_test_expect_true(run, ini != NULL &&
+	                         sys_settings_get_f64(ini, dd_string_cstr("Splitter"), dd_string_cstr("DiffRatio"), &split) &&
+	                         split == 0.375 &&
+	                         sys_settings_get_bool(ini, dd_string_cstr("View"), dd_string_cstr("InlineDiff"), &inline_diff) &&
+	                         !inline_diff, dd_string_cstr("the layout is saved before the window disappears"));
+	app->ini = original;
+	app->flow.started = started;
+	app->settings = before;
 	restore_state(&saved);
 	(void)pf_end();
 }

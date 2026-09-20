@@ -136,6 +136,38 @@ static ui_hunk* build_hunks(const rt_diff_row* rows, size_t row_count, uint32_t*
 	return hunks;
 }
 
+// The model pairs replacements. Inline displays all removals in a hunk before its additions.
+static size_t map_row(const ui_diff_state* st, size_t row, bool to_model, size_t* change)
+{
+	size_t paired = 0;
+	size_t shown = 0;
+	size_t changes = 0;
+	for (uint32_t i = 0; i < st->diff.hunk_count; ++i)
+	{
+		const ui_hunk* h = &st->diff.hunks[i];
+		const bool same = h->kind == UI_HUNK_SAME;
+		const bool stacked = st->unified != 0 && !same;
+		const size_t count = h->left_count > h->right_count ? h->left_count : h->right_count;
+		const size_t height = stacked ? (size_t)h->left_count + h->right_count : count;
+		if (to_model && row < shown + height)
+		{
+			if (change != NULL) *change = same ? RT_DIFF_NO_CHANGE : changes;
+			const size_t offset = row - shown;
+			return paired + (stacked && offset >= h->left_count ? offset - h->left_count : offset);
+		}
+		if (!to_model && row < paired + count)
+		{
+			const size_t offset = row - paired;
+			const bool right = offset >= h->left_count || (st->side != 0 && offset < h->right_count);
+			return shown + offset + (stacked && right ? h->left_count : 0);
+		}
+		paired += count;
+		shown += height;
+		if (!same) ++changes;
+	}
+	return RT_DIFF_NO_CHANGE;
+}
+
 void rt_diffview_sync(ui_view* view, uint32_t id)
 {
 	if (view == NULL || !ui_view_shown(view)) return;
@@ -150,7 +182,12 @@ void rt_diffview_sync(ui_view* view, uint32_t id)
 		}
 		return;
 	}
-	if (dv.bound_model != m)
+	ui_diff_state* st = (ui_diff_state*)ui_state(view, id);
+	if (st == NULL) return;
+	const bool switched = (st->unified != 0) != app->settings.inline_diff;
+	st->unified = app->settings.inline_diff ? 1u : 0u;
+	st->minimap = 1;
+	if (dv.bound_model != m || st->diff.left == NULL)
 	{
 		ensure_arena();
 		dd_arena_restore(&dv.arena, dv.mark);
@@ -174,13 +211,15 @@ void rt_diffview_sync(ui_view* view, uint32_t id)
 		diff.hunk_count = hunk_count;
 		diff.language = (uint32_t)txt_language_from_extension(rt_path_extension(rt_path_leaf(path)));
 		diff.generation = ++dv.generation;
-		if (ui_bind_diff(view, id, diff) == DD_OK) dv.bound_model = m;
+		if (ui_bind_diff(view, id, diff) != DD_OK) return;
+		dv.bound_model = m;
 	}
-	ui_diff_state* st = (ui_diff_state*)ui_state(view, id);
-	if (st != NULL && app->diff.cursor_row != RT_DIFF_NO_CHANGE && app->diff.cursor_row < st->rows &&
-	    st->caret_row != (uint32_t)app->diff.cursor_row)
+	else if (switched && ui_bind_diff(view, id, st->diff) != DD_OK) return;
+	if (app->diff.cursor_row == RT_DIFF_NO_CHANGE) return;
+	const size_t row = map_row(st, app->diff.cursor_row, false, NULL);
+	if (row < st->rows && (switched || st->caret_row != row))
 	{
-		st->caret_row = (uint32_t)app->diff.cursor_row;
+		st->caret_row = (uint32_t)row;
 		st->anchor_row = st->caret_row;
 		ui_reveal(view, id, 0);
 	}
@@ -194,8 +233,8 @@ uint32_t rt_diffview_event(ui_view* view, const ui_event* e, ui_reply* reply)
 	switch (e->type)
 	{
 	case UI_EV_SELECT:
-		app->diff.cursor_row = (size_t)e->in.selection.focus;
-		if (e->item > 0) app->diff.current_change = (size_t)(e->item - 1);
+		app->diff.cursor_row = map_row(&app->docview.view.diff, (size_t)e->in.selection.focus, true,
+		                               &app->diff.current_change);
 		return UI_DONE;
 	case UI_EV_OPEN:
 	{

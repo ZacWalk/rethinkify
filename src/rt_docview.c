@@ -24,6 +24,7 @@
 #include "rt_resolve.h"
 #include "rt_review.h"
 #include "rt_settings.h"
+#include "rt_tree.h"
 #include "rt_ui.h"
 
 #include "libdesktop/platform/clipboard.h"
@@ -47,11 +48,12 @@ enum
 	RT_DOC_PAGE_HEX = 3,
 	RT_DOC_PAGE_DIFF = 4,
 	RT_DOC_PAGE_CSV = 5,
+	RT_DOC_PAGE_FOLDER = 6,
 };
 
 // clang-format off
 static const ui_def docview_def[] = {
-	{.kind = UI_SWITCH, .children = 6, .id = RT_DOCVIEW_SWITCH, .grow = 1, .state = offsetof(rt_docview_block, pages)},
+	{.kind = UI_SWITCH, .children = 7, .id = RT_DOCVIEW_SWITCH, .grow = 1, .state = offsetof(rt_docview_block, pages)},
 	{.kind = UI_COLUMN, .id = RT_DOCVIEW_EMPTY, .grow = 1, .state = offsetof(rt_docview_block, empty)},
 	{.kind = UI_COLUMN, .children = 2, .id = RT_DOCVIEW_CODE_PAGE, .grow = 1, .state = offsetof(rt_docview_block, code_page)},
 	{.kind = UI_COLUMN, .children = 1, .id = RT_DOCVIEW_SCOPE_STRIP, .height = 25,
@@ -70,6 +72,12 @@ static const ui_def docview_def[] = {
 	 .text = DD_STR("Changes")},
 	{.kind = UI_TABLE, .id = RT_DOCVIEW_CSV, .grow = 1, .state = offsetof(rt_docview_block, csv),
 	 .text = DD_STR("CSV records")},
+	{.kind = UI_COLUMN, .children = 2, .grow = 1, .pad = 12, .gap = 8},
+	{.kind = UI_LABEL, .id = RT_DOCVIEW_FOLDER_HEADING, .style = UI_TEXT_HEADING,
+	 .state = offsetof(rt_docview_block, folder_heading), .buffer = offsetof(rt_docview_block, folder_text),
+	 .capacity = sizeof(((rt_docview_block*)0)->folder_text)},
+	{.kind = UI_LIST, .id = RT_DOCVIEW_FOLDER_FILES, .grow = 1, .state = offsetof(rt_docview_block, folder_files),
+	 .text = DD_STR("Changed files")},
 };
 // clang-format on
 
@@ -87,7 +95,8 @@ static dd_arena* scratch_arena(rt_app* app)
 // The focused view is a text document, and it is the document pane's (the Changes view takes the pane when shown).
 static bool text_focused(const rt_app* app)
 {
-	return app->flow.focus == RT_FOCUS_TEXT && active_doc(app) != NULL && !rt_changes_shown();
+	return app->flow.focus == RT_FOCUS_TEXT && active_doc(app) != NULL && !rt_changes_shown() &&
+	       app->flow.changes_folder.len == 0;
 }
 
 // Typing changes the document: an editor, not Navigate, and a document the buffer lets change.
@@ -230,6 +239,23 @@ static dd_status doc_findings(const rt_docview_state* view, const dd_string path
 	return DD_OK;
 }
 
+static size_t margin_lines(rt_range_view ranges, size_t line_count, ui_text_range* out)
+{
+	size_t n = 0;
+	for (size_t i = 0; i < ranges.len; ++i)
+	{
+		const rt_line_range range = ranges.p[i];
+		if (range.first < 0 || range.last < range.first) continue;
+		for (size_t y = (size_t)range.first; y <= (size_t)range.last && y < line_count; ++y)
+		{
+			const txt_location at = {0, (int32_t)y};
+			if (out != NULL) out[n] = (ui_text_range){.from = at, .to = at, .kind = UI_RANGE_CHANGED};
+			++n;
+		}
+	}
+	return n;
+}
+
 static dd_status doc_ranges(const rt_doc* doc, ui_document* out, dd_arena* arena)
 {
 	const txt_selection* matches = NULL;
@@ -241,10 +267,16 @@ static dd_status doc_ranges(const rt_doc* doc, ui_document* out, dd_arena* arena
 		match_count = 0;
 	}
 
-	const rt_range_view baseline = rt_review_added_ranges(rt_doc_path(doc));
-	const rt_range_view disk = rt_doc_reloaded_ranges(doc);
+	const rt_changes_model* model = rt_changes_current();
+	const bool compared = model != NULL && rt_path_compare(rt_changes_path(), rt_doc_path(doc)) == 0 &&
+	                      (model->flags & (RT_CHANGES_GIT_FAILED | RT_CHANGES_BASELINE_NOT_TEXT)) == 0;
+	const rt_range_view baseline = compared ? (rt_range_view){0} : rt_review_added_ranges(rt_doc_path(doc));
+	const rt_range_view disk = compared ? (rt_range_view){0} : rt_doc_reloaded_ranges(doc);
 	size_t changed_cap = 0;
-	if (!dd_add_size(baseline.len, disk.len, &changed_cap)) return DD_LIMIT;
+	const size_t line_count = txt_buffer_line_count(out->buffer);
+	if (!dd_add_size(margin_lines(baseline, line_count, NULL), margin_lines(disk, line_count, NULL), &changed_cap))
+		return DD_LIMIT;
+	if (compared) changed_cap = model->added;
 	size_t total_cap = 0;
 	if (!dd_add_size(match_count, changed_cap, &total_cap)) return DD_LIMIT;
 	if (total_cap == 0) return DD_OK;
@@ -262,25 +294,19 @@ static dd_status doc_ranges(const rt_doc* doc, ui_document* out, dd_arena* arena
 			.value = (uint32_t)i + 1,
 		};
 	}
-	const size_t line_count = txt_buffer_line_count(out->buffer);
-	size_t a = 0;
-	size_t b = 0;
-	while (a < baseline.len || b < disk.len)
+	// A zero-width range paints the gutter bar without tinting the source text.
+	if (compared)
 	{
-		const rt_line_range range = b == disk.len || (a < baseline.len && baseline.p[a].first <= disk.p[b].first)
-		                                ? baseline.p[a++]
-		                                : disk.p[b++];
-		if (range.first < 0 || range.last < range.first || line_count == 0) continue;
-		const int32_t last_line = (size_t)range.last < line_count ? range.last : (int32_t)(line_count - 1);
-		if (range.first > last_line) continue;
-		const int32_t end_x = (int32_t)txt_buffer_line(out->buffer, (size_t)last_line).len;
-		ranges[n++] = (ui_text_range){
-			.from = {0, range.first},
-			.to = {end_x, last_line},
-			.kind = (uint32_t)UI_RANGE_CHANGED,
-			.value = 0,
-		};
+		const rt_diff_rows rows = rt_state()->diff.rows;
+		for (size_t i = 0; i < rows.len; ++i)
+		{
+			const rt_diff_row row = rows.p[i];
+			if (row.kind == RT_DIFF_SAME || row.right < 0 || (size_t)row.right >= line_count) continue;
+			ranges[n++] = (ui_text_range){.from = {0, row.right}, .to = {0, row.right}, .kind = UI_RANGE_CHANGED};
+		}
 	}
+	n += margin_lines(baseline, line_count, ranges + n);
+	n += margin_lines(disk, line_count, ranges + n);
 	if (n > 1) qsort(ranges, n, sizeof *ranges, range_order);
 	out->ranges = ranges;
 	out->range_count = (uint32_t)n;
@@ -487,6 +513,54 @@ ui_view* rt_docview_view(void)
 	return &rt_state()->docview.view.view;
 }
 
+static void bind_folder(rt_docview_state* d, dd_string folder)
+{
+	rt_docview_block* v = &d->view;
+	dd_arena next;
+	dd_arena_init_growable(&next, rt_alloc(), 16384);
+	ui_binding binding = {0};
+	bool incomplete;
+	dd_status status = rt_tree_changes(folder, &next, &binding, &incomplete);
+	if (status == DD_OK) status = ui_bind(&v->view, RT_DOCVIEW_FOLDER_FILES, binding);
+	if (status != DD_OK)
+	{
+		ui_unbind(&v->view, RT_DOCVIEW_FOLDER_FILES);
+		(void)snprintf(v->folder_text, sizeof v->folder_text, "Could not list changes");
+		sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("List folder changes"), dd_status_name(status));
+	}
+	else if (incomplete && binding.count == 0)
+		(void)snprintf(v->folder_text, sizeof v->folder_text, "Git status unavailable");
+	else if (binding.count == 0) (void)snprintf(v->folder_text, sizeof v->folder_text, "No changes in this folder");
+	else
+		(void)snprintf(v->folder_text, sizeof v->folder_text, "%" PRIu32 " changed file%s%s", binding.count,
+		               binding.count == 1 ? "" : "s", incomplete ? " (partial Git status)" : "");
+	dd_arena_free(&d->folder_arena);
+	d->folder_arena = next;
+}
+
+static void open_folder_file(rt_app* app, uint64_t key)
+{
+	const ui_binding* binding = &app->docview.view.folder_files.items.binding;
+	const rt_side_record* rows = binding->records;
+	for (uint32_t i = 0; i < binding->count; ++i)
+	{
+		if (rows[i].key != key) continue;
+		dd_arena tmp;
+		dd_arena_init_growable(&tmp, rt_alloc(), 4096);
+		dd_string path;
+		if (rt_path_join(&tmp, app->flow.changes_folder, rows[i].title, &path) != DD_OK)
+			rt_flow_message(dd_string_cstr("Could not open the changed file."));
+		else if (rows[i].deleted)
+		{
+			rt_flow_record();
+			(void)rt_changes_show(path, false);
+		}
+		else (void)rt_flow_open_path(path, 0, 0);
+		dd_arena_free(&tmp);
+		return;
+	}
+}
+
 void rt_docview_sync(uint32_t bits)
 {
 	(void)bits;
@@ -509,7 +583,8 @@ void rt_docview_sync(uint32_t bits)
 
 	uint32_t page = RT_DOC_PAGE_EMPTY;
 	bool csv_parsed = false;
-	if (rt_changes_shown())
+	if (app->flow.changes_folder.len != 0) page = RT_DOC_PAGE_FOLDER;
+	else if (rt_changes_shown())
 	{
 		page = RT_DOC_PAGE_DIFF;
 	}
@@ -556,6 +631,11 @@ void rt_docview_sync(uint32_t bits)
 		else if (d->bound_page == RT_DOC_PAGE_HEX) ui_unbind(&v->view, RT_DOCVIEW_HEX);
 		else if (d->bound_page == RT_DOC_PAGE_DIFF) ui_unbind(&v->view, RT_DOCVIEW_DIFF);
 		else if (d->bound_page == RT_DOC_PAGE_CSV) ui_unbind(&v->view, RT_DOCVIEW_CSV);
+		else if (d->bound_page == RT_DOC_PAGE_FOLDER)
+		{
+			ui_unbind(&v->view, RT_DOCVIEW_FOLDER_FILES);
+			dd_arena_free(&d->folder_arena);
+		}
 		d->bound_page = page;
 	}
 	if (app->flow.mode.content != RT_VIEW_CSV || page == RT_DOC_PAGE_DIFF || doc == NULL) clear_csv(d);
@@ -566,6 +646,7 @@ void rt_docview_sync(uint32_t bits)
 	case RT_DOC_PAGE_MARKDOWN: bind_markdown(app, doc); break;
 	case RT_DOC_PAGE_HEX: bind_hex(app, doc); break;
 	case RT_DOC_PAGE_DIFF: rt_diffview_sync(&v->view, RT_DOCVIEW_DIFF); break;
+	case RT_DOC_PAGE_FOLDER: bind_folder(d, app->flow.changes_folder); break;
 	case RT_DOC_PAGE_CSV:
 		if (page_changed || csv_parsed)
 		{
@@ -588,6 +669,8 @@ void rt_docview_sync(uint32_t bits)
 	default: break;
 	}
 	ui_update_view(&v->view);
+	if (page_changed && page == RT_DOC_PAGE_DIFF && app->flow.focus == RT_FOCUS_DIFF)
+		(void)ui_focus(&v->view, RT_DOCVIEW_DIFF);
 	if ((d->focus_text || page_changed) && app->flow.focus == RT_FOCUS_TEXT)
 	{
 		const uint32_t id = page == RT_DOC_PAGE_CODE       ? RT_DOCVIEW_CODE
@@ -687,16 +770,24 @@ uint32_t rt_docview_fn(void* app_ctx, ui_view* view, const ui_event* e, ui_reply
 	}
 	if (e->type == UI_EV_CLOSED)
 	{
+		app->docview.view.code.document = (ui_document){0};
 		app->docview.hover_key = 0;
 		rt_diffview_free();
 		dd_arena_free(&app->docview.md_arena);
 		dd_arena_free(&app->docview.hex_arena);
+		dd_arena_free(&app->docview.folder_arena);
 		clear_csv(&app->docview);
 		dd_arena_free(&app->docview.hooks);
 		app->docview.scope_cached = false;
 		app->docview.bound_doc = NULL;
 		app->docview.bound_page = RT_DOC_PAGE_EMPTY;
 		return rt_ui_common(view, e, reply);
+	}
+	if (e->id == RT_DOCVIEW_FOLDER_FILES && app->flow.changes_folder.len != 0 &&
+	    (e->type == UI_EV_SELECT || e->type == UI_EV_OPEN))
+	{
+		open_folder_file(app, e->type == UI_EV_SELECT && e->in.selection.focus != 0 ? e->in.selection.focus : e->item);
+		return UI_DONE;
 	}
 	if (e->type == UI_EV_FOCUS && e->in.value == 1)
 	{

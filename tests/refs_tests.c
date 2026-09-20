@@ -44,8 +44,7 @@ static void should_find_lexical_references_skipping_comments_and_strings(rt_test
 	const rt_source_view sources = {&source, 1};
 	const dd_block* index = NULL;
 	dd_status status = rt_index_scan(sources, NULL, &index);
-	const rt_refs_input input = {0, path, (dd_string){0},
-	                             0, NULL, 0}; // no open text: the find reads the file from disk
+	const rt_refs_input input = {.path = path}; // not open: the find reads the file from disk
 	const rt_refs_input_view inputs = {&input, 1};
 	rt_refs_result result = {0};
 	if (status == DD_OK)
@@ -84,6 +83,64 @@ static void should_find_lexical_references_skipping_comments_and_strings(rt_test
 	}
 	rt_test_expect_equal_string(run, dd_string_cstr("caller"), result.p[1].enclosing,
 	                            dd_string_cstr("the call is annotated with its enclosing function"));
+}
+
+static void should_bound_the_files_a_find_reads(rt_test_run* run)
+{
+	dd_string path;
+	dd_string missing;
+	if (!rt_test_file(run, dd_string_cstr("calc.cpp"), &path) ||
+	    !rt_test_file(run, dd_string_cstr("missing.cpp"), &missing) ||
+	    !rt_test_write_file(run, path, dd_string_bytes(refs_calc_text)))
+	{
+		return;
+	}
+	// Files that cannot be read still count against the bound; the readable file behind them is left unread.
+	enum
+	{
+		MISSING = 1000
+	};
+	rt_refs_input* inputs = dd_arena_array(rt_test_arena(run), MISSING + 1, sizeof *inputs, _Alignof(rt_refs_input));
+	if (!rt_test_expect_true(run, inputs != NULL, dd_string_cstr("the inputs are allocated")))
+	{
+		return;
+	}
+	for (size_t i = 0; i < MISSING; ++i)
+		inputs[i] = (rt_refs_input){.file = RT_REFS_NO_FILE, .path = missing, .rank = 3};
+	inputs[MISSING] = (rt_refs_input){.file = RT_REFS_NO_FILE, .path = path, .rank = 3};
+	rt_refs_result result = {0};
+	const dd_status status = rt_refs_find_in(dd_string_cstr("compute_value"), NULL, NULL,
+	                                         (rt_refs_input_view){inputs, MISSING + 1}, rt_test_arena(run), &result);
+	rt_test_expect_true(run, status == DD_OK && result.len == 0 && result.limit_reached,
+	                    dd_string_cstr("a find stops reading at its bound and says its limit was reached"));
+}
+
+// An open document is searched in the text it has, even when that text is empty: a buffer emptied since its file was read is
+// not searched in the file's text on disk, which still holds the uses.
+static void should_search_an_emptied_open_document_not_its_file(rt_test_run* run)
+{
+	dd_string path;
+	if (!rt_test_file(run, dd_string_cstr("emptied.cpp"), &path) ||
+	    !rt_test_write_file(run, path, dd_string_bytes(refs_calc_text)))
+	{
+		return;
+	}
+	const rt_refs_input emptied = {.path = path, .has_text = true}; // open, its text now empty
+	const rt_refs_input_view inputs = {&emptied, 1};
+	rt_refs_result result = {0};
+	const dd_status status = rt_refs_find_in(dd_string_cstr("compute_value"), NULL, NULL, inputs, rt_test_arena(run),
+	                                         &result);
+	rt_test_expect_true(run, status == DD_OK && result.len == 0,
+	                    dd_string_cstr("an emptied open document has no uses, and its file is not read"));
+
+	const dd_string calc = refs_calc_text;
+	const rt_refs_input typed = {.path = path, .has_text = true, .open_text = calc}; // open, unsaved, with the uses
+	const rt_refs_input_view typed_inputs = {&typed, 1};
+	rt_refs_result typed_result = {0};
+	const dd_status typed_status = rt_refs_find_in(dd_string_cstr("compute_value"), NULL, NULL, typed_inputs,
+	                                               rt_test_arena(run), &typed_result);
+	rt_test_expect_true(run, typed_status == DD_OK && typed_result.len == 2,
+	                    dd_string_cstr("an open document's unsaved text is searched in place of the file"));
 }
 
 static void should_find_test_counterpart(rt_test_run* run)
@@ -157,6 +214,16 @@ static void should_find_lexical_references_skipping_comments_and_strings_case(dd
 	rt_test_case(t, should_find_lexical_references_skipping_comments_and_strings);
 }
 
+static void should_bound_the_files_a_find_reads_case(dd_test* t)
+{
+	rt_test_case(t, should_bound_the_files_a_find_reads);
+}
+
+static void should_search_an_emptied_open_document_not_its_file_case(dd_test* t)
+{
+	rt_test_case(t, should_search_an_emptied_open_document_not_its_file);
+}
+
 static void should_find_test_counterpart_case(dd_test* t)
 {
 	rt_test_case(t, should_find_test_counterpart);
@@ -169,6 +236,8 @@ static void should_name_the_header_and_source_counterparts_case(dd_test* t)
 
 static const dd_test_case refs_cases[] = {
 	{"should_find_lexical_references_skipping_comments_and_strings", should_find_lexical_references_skipping_comments_and_strings_case},
+	{"should_bound_the_files_a_find_reads", should_bound_the_files_a_find_reads_case},
+	{"should_search_an_emptied_open_document_not_its_file", should_search_an_emptied_open_document_not_its_file_case},
 	{"should_find_test_counterpart", should_find_test_counterpart_case},
 	{"should_name_the_header_and_source_counterparts", should_name_the_header_and_source_counterparts_case},
 };

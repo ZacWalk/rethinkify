@@ -20,6 +20,7 @@
 #include "libdesktop/sys/pool.h"
 #include "libdesktop/sys/sync.h"
 #include "libdesktop/sys/tasks.h"
+#include "libdesktop/sys/transfer.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -109,6 +110,9 @@ typedef struct rt_jobs
 	uint32_t generation[RT_JOB_COUNT]; // the newest ticket issued per kind; UI thread only
 	bool running[RT_JOB_COUNT];        // a job of the kind is started and its result not yet taken; UI thread only
 	rt_mailbox mailbox[RT_JOB_COUNT];
+	// Requested by rt_jobs_stop while the strands stop, so a job waiting on the network gives up rather than holding the
+	// exit; cleared once they have. Any thread reads it.
+	sys_cancel stopping;
 	bool started;
 } rt_jobs;
 
@@ -117,6 +121,7 @@ typedef struct rt_jobs
 dd_status rt_jobs_start(rt_jobs* jobs, uint32_t participants, dd_error* error);
 
 // Stops the strands, which drop the jobs still waiting and wait for the work in flight, then the scheduler and pool.
+// It requests stopping first, so a fetch in flight ends rather than holding the exit.
 // A work that returns without delivering is delivered null first, so once the stops return no work runs. Only then
 // does the UI thread release the input of each job not yet taken and free its result: a work reads its input until it
 // delivers. The module's own retains are not released here, since no delivery reaches it: it releases them itself.
@@ -146,7 +151,7 @@ dd_status rt_job_run(rt_jobs* jobs, rt_ticket ticket, rt_job_work_fn work, void*
 
 // Worker thread. The job's work gives its result as its last use of its input. Queues the result of ticket under the
 // kind's lock and posts RT_POST_JOB_DONE (rt_ui.h), with the kind as its value, through the post seam. A
-// post the window refuses leaves the result waiting for the next announcement. The UI thread frees results, except for
+// refused post leaves the result for the shell's periodic mailbox drain. The UI thread frees results, except for
 // a second delivery for one job: a bug, which debug builds stop on, and which a release build frees where it arrives,
 // since no reader can take it. Any thread may call it.
 void rt_job_deliver(rt_jobs* jobs, rt_ticket ticket, const dd_block* result);

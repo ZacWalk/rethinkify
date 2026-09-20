@@ -398,11 +398,10 @@ static dd_string join_snapshot_lines(const dd_block* block, const dd_span lines,
 {
 	size_t n = 0;
 	const dd_ref* refs = dd_block_array(block, lines, sizeof(dd_ref), _Alignof(dd_ref), &n);
-	if (n == 0) return (dd_string){0};
 	size_t total = n > 1 ? n - 1 : 0;
 	for (size_t i = 0; i < n; ++i) total += dd_block_string(block, refs[i]).len;
-	if (total == 0) return (dd_string){0};
-	uint8_t* out = dd_arena_alloc_uninit(scratch, total, 1);
+	// An empty document is an empty text, not null: the find reads it as open rather than from disk
+	uint8_t* out = dd_arena_alloc_uninit(scratch, total == 0 ? 1 : total, 1);
 	if (out == NULL) return (dd_string){0};
 	size_t at = 0;
 	for (size_t i = 0; i < n; ++i)
@@ -415,7 +414,7 @@ static dd_string join_snapshot_lines(const dd_block* block, const dd_span lines,
 			at += line.len;
 		}
 	}
-	return dd_string_make(out, total);
+	return ld_string_make(out, total);
 }
 
 static void scan_cpp_refs(search_worker* wk, const search_input_block* block, const search_input_record* rec,
@@ -425,6 +424,7 @@ static void scan_cpp_refs(search_worker* wk, const search_input_block* block, co
 	in.file = rec->index_file;
 	in.path = wk->path;
 	in.rank = rec->rank;
+	in.has_text = rec->has_lines;
 	if (rec->has_lines) in.open_text = join_snapshot_lines(&block->block, rec->lines, scratch);
 	rt_refs_result res = {0};
 	const dd_status status = rt_refs_find_in(wk->text, index_block, NULL, (rt_refs_input_view){&in, 1}, scratch, &res);
@@ -697,8 +697,8 @@ static dd_status start_search(void)
 	if (narrow) status = previous_keys(&arena, ss, &keys, &key_count);
 
 	const dd_block* index_block = mode == RT_SEARCH_REFS && app->index.input != NULL ? app->index.input->block : NULL;
-	const dd_block* rindex_block = mode == RT_SEARCH_REFS && app->rindex.input != NULL ? app->rindex.input->block
-	                                                                                   : NULL;
+	const rt_input* reverse = mode == RT_SEARCH_REFS ? rt_rindex_input() : NULL;
+	const dd_block* rindex_block = reverse != NULL ? reverse->block : NULL;
 	rt_u32_view postings = {0};
 	const bool pruned = rindex_block != NULL && query.len >= 2;
 	if (pruned && status == DD_OK) status = rt_rindex_files_with_in(rindex_block, query, &arena, &postings);
@@ -847,8 +847,7 @@ static void schedule_search(void)
 	rt_search_state* ss = &app->search;
 	ss->pending = true;
 	ss->due_ms = now_ms() + (uint64_t)RT_SEARCH_DEBOUNCE_MS;
-	if (!app->shell.timer_search && rt_ui_timer(RT_ACT_SHELL_TIMER_SEARCH, RT_SEARCH_TICK_MS) == DD_OK)
-		app->shell.timer_search = true;
+	rt_ui_timer_arm(&app->shell.timer_search, RT_ACT_SHELL_TIMER_SEARCH, RT_SEARCH_TICK_MS);
 }
 
 static dd_status set_query(const dd_string text, const bool typed, const bool immediate)
@@ -868,11 +867,7 @@ static dd_status set_query(const dd_string text, const bool typed, const bool im
 		ss->capped = false;
 		ss->searched = dd_string_make(NULL, 0);
 		ss->searched_content = 0;
-		if (app->shell.timer_search)
-		{
-			(void)rt_ui_timer(RT_ACT_SHELL_TIMER_SEARCH, 0);
-			app->shell.timer_search = false;
-		}
+		rt_ui_timer_disarm(&app->shell.timer_search, RT_ACT_SHELL_TIMER_SEARCH);
 		rt_flow_invalidate(RT_INVALID_LISTS);
 		return DD_OK;
 	}
@@ -884,11 +879,7 @@ static dd_status set_query(const dd_string text, const bool typed, const bool im
 	if (immediate && app->flow.verifying == 0 && !rt_job_running(&app->jobs, RT_JOB_DISK) && start_search() == DD_OK)
 	{
 		ss->pending = false;
-		if (app->shell.timer_search)
-		{
-			(void)rt_ui_timer(RT_ACT_SHELL_TIMER_SEARCH, 0);
-			app->shell.timer_search = false;
-		}
+		rt_ui_timer_disarm(&app->shell.timer_search, RT_ACT_SHELL_TIMER_SEARCH);
 		rt_flow_invalidate(RT_INVALID_LISTS);
 		return DD_OK;
 	}
@@ -950,11 +941,7 @@ void rt_search_timer(void)
 		return;
 	}
 	ss->pending = false;
-	if (app->shell.timer_search)
-	{
-		(void)rt_ui_timer(RT_ACT_SHELL_TIMER_SEARCH, 0);
-		app->shell.timer_search = false;
-	}
+	rt_ui_timer_disarm(&app->shell.timer_search, RT_ACT_SHELL_TIMER_SEARCH);
 }
 
 void rt_search_note_changed(void)

@@ -360,6 +360,25 @@ static void should_read_what_each_registry_answers(rt_test_run* run)
 	rt_test_expect_true(run, none_answer.error.len != 0, dd_string_cstr("a failed transfer says so"));
 }
 
+// A 200 whose body is not a JSON object - a sign-in page, say - is no package record, so it gives no verdict and says why.
+static void should_not_take_a_200_answer_that_is_not_a_package_record(rt_test_run* run)
+{
+	const dd_string bodies[] = {
+		DD_STR("<!doctype html><html><body>Sign in to continue</body></html>"),
+		DD_STR("not json at all"),
+		DD_STR("[\"an\",\"array\"]"),
+	};
+	for (size_t i = 0; i < sizeof bodies / sizeof bodies[0]; ++i)
+	{
+		rt_dep_verdict answer;
+		rt_test_expect_true(run,
+		                    rt_deps_parse_registry(RT_DEPS_NPM, 200, bodies[i], rt_test_arena(run), &answer) == DD_OK,
+		                    dd_string_cstr("the answer is read"));
+		rt_test_expect_true(run, !answer.checked && !answer.exists && answer.error.len != 0,
+		                    dd_string_cstr("a 200 that is not a package record gives no verdict"));
+	}
+}
+
 static void should_flag_a_package_that_is_new_or_little_used(rt_test_run* run)
 {
 	const uint32_t today = 160000;
@@ -426,6 +445,11 @@ static void should_flag_a_package_that_is_new_or_little_used_case(dd_test* t)
 	rt_test_case(t, should_flag_a_package_that_is_new_or_little_used);
 }
 
+static void should_not_take_a_200_answer_that_is_not_a_package_record_case(dd_test* t)
+{
+	rt_test_case(t, should_not_take_a_200_answer_that_is_not_a_package_record);
+}
+
 static const dd_test_case cases[] = {
 	{"should_read_cargo_dependencies_but_not_local_ones", should_read_cargo_dependencies_but_not_local_ones_case},
 	{"should_read_package_json_dependencies_but_not_local_ones", should_read_package_json_dependencies_but_not_local_ones_case},
@@ -436,6 +460,8 @@ static const dd_test_case cases[] = {
 	{"should_name_each_registry_url", should_name_each_registry_url_case},
 	{"should_read_what_each_registry_answers", should_read_what_each_registry_answers_case},
 	{"should_flag_a_package_that_is_new_or_little_used", should_flag_a_package_that_is_new_or_little_used_case},
+	{"should_not_take_a_200_answer_that_is_not_a_package_record",
+     should_not_take_a_200_answer_that_is_not_a_package_record_case},
 };
 
 const dd_test_suite rt_deps_suite = {"deps", cases, sizeof cases / sizeof cases[0]};

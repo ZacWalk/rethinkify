@@ -105,14 +105,20 @@ dd_status rt_doc_read_text_scratch(dd_string path, dd_arena* scratch, dd_string*
 // old file whole. The lines are written with the document's line ending (the system's where it has none) and a byte
 // order mark is written if the file had one. A read-only document - binary, truncated or made read-only - is refused
 // with DD_ACCESS_DENIED. On success the modified flag is cleared and the disk time is set. UI thread.
-dd_status rt_doc_save(rt_doc* doc, dd_string path, dd_arena* scratch, dd_error* error);
-
-// Changes the path a document saves to (Save As) without writing it.
-dd_status rt_doc_set_path(rt_doc* doc, dd_string path);
+// Zero expected means create only. Otherwise the target's raw fingerprint must still match before replacement.
+dd_status rt_doc_save(rt_doc* doc, dd_string path, uint64_t expected, dd_arena* scratch, dd_error* error);
+// The raw fingerprint of the file at path, read with writers kept out on Windows. A file whose length changes as it is
+// read answers DD_CHANGED.
+dd_status rt_doc_disk_fingerprint(dd_string path, uint64_t* value, dd_error* error);
+uint64_t rt_doc_saved_fingerprint(const rt_doc* doc);
 
 // ---- Accessors ------------------------------------------------------------------------------------------------------
 
 txt_buffer* rt_doc_buffer(rt_doc* doc);
+// The text of the document as its buffer holds it, its lines joined with LF, copied into arena. An empty document's text is a
+// valid empty string, not null, so the caller tells it from a refusal: DD_TOO_LARGE past max_bytes, DD_NO_MEMORY when arena
+// refuses the copy.
+dd_status rt_doc_text_copy(const rt_doc* doc, uint64_t max_bytes, dd_arena* arena, dd_string* out);
 /* Replaces the ranges from the last successful disk reload. The input is copied, not kept. */
 dd_status rt_doc_set_reloaded_ranges(rt_doc* doc, rt_range_view ranges);
 rt_range_view rt_doc_reloaded_ranges(const rt_doc* doc);

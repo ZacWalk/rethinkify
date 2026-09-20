@@ -11,7 +11,7 @@
 // cmake_project.cpp: the presets of a folder are read as data - CMakePresets.json and CMakeUserPresets.json with their includes,
 // inheritance, conditions and macros - together with the File API replies a configure left in its build folder, the include
 // folders of compile_commands.json, and the Visual Studio and tool lookups. Nothing here runs CMake or writes a file, except the
-// empty File API query that a Run asks for (rt_cmake_ensure_file_api_query).
+// empty File API query of an existing build folder (rt_cmake_ensure_file_api_query).
 
 #include "rt_cmake.h"
 
@@ -24,6 +24,7 @@
 #include "libdesktop/sys/listing.h"
 #include "libdesktop/sys/path.h"
 #include "libdesktop/sys/program.h"
+#include "libdesktop/sys/transfer.h"
 #include "libdesktop/text/compare.h"
 #include "libdesktop/text/wildcard.h"
 
@@ -1620,15 +1621,10 @@ bool rt_cmake_ensure_file_api_query(dd_string binary_dir)
 	dd_arena_init_growable(&scratch, rt_alloc(), 0);
 	static const char* const parts[] = {".cmake", "api", "v1", "query"};
 	dd_string dir = binary_dir;
-	bool ok = true;
-	for (size_t i = 0; ok && i < sizeof parts / sizeof parts[0]; ++i)
-	{
-		dir = join(&scratch, dir, dd_string_cstr(parts[i]));
-		if (rt_cmake_path_is_dir(dir)) continue;
-		dd_error se;
-		memset(&se, 0, sizeof se);
-		ok = sys_dir_create(dir, &se) == DD_OK;
-	}
+	for (size_t i = 0; i < sizeof parts / sizeof parts[0]; ++i) dir = join(&scratch, dir, dd_string_cstr(parts[i]));
+	dd_error se;
+	memset(&se, 0, sizeof se);
+	bool ok = sys_dir_create_chain(dir, &se) == DD_OK;
 	if (ok)
 	{
 		const dd_string query = join(&scratch, dir, dd_string_cstr("codemodel-v2"));

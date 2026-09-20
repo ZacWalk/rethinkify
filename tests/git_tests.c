@@ -42,9 +42,11 @@ static void should_build_the_argument_lists_byte_for_byte(rt_test_run* run)
 
 	rt_test_expect_true(run, rt_git_status_arguments(repo, arena, out) == DD_OK, dd_string_cstr("the status list builds"));
 	rt_test_expect_equal_string(
-	    run,
-	    dd_string_cstr("--no-optional-locks -c core.fsmonitor=false -c core.quotePath=false status --porcelain=v2 --branch"),
-	    join_args(args, arena), dd_string_cstr("the status run, as workspace.cpp's status_arguments writes it"));
+		run,
+		dd_string_cstr(
+			"--no-optional-locks -c core.fsmonitor=false -c core.quotePath=false -c status.renames=false status "
+			"--porcelain=v2 --branch --untracked-files=all"),
+		join_args(args, arena), dd_string_cstr("the status run, as workspace.cpp's status_arguments writes it"));
 
 	rt_test_expect_true(run, rt_git_numstat_arguments(repo, arena, out) == DD_OK, dd_string_cstr("the numstat list builds"));
 	rt_test_expect_equal_string(
@@ -106,10 +108,10 @@ static void should_compare_line_endings_only_for_a_windows_drive_under_wsl(rt_te
 	rt_test_expect_true(run, rt_git_on_windows_drive(repo), dd_string_cstr("a folder on a drive under /mnt is one"));
 	rt_test_expect_true(run, rt_git_status_arguments(repo, arena, &args) == DD_OK, dd_string_cstr("the status list builds"));
 	rt_test_expect_equal_string(
-	    run,
-	    dd_string_cstr("--no-optional-locks -c core.fsmonitor=false -c core.quotePath=false -c core.autocrlf=true status "
-	                   "--porcelain=v2 --branch"),
-	    join_args(args, arena), dd_string_cstr("the status run takes core.autocrlf=true on a drive"));
+		run,
+		dd_string_cstr("--no-optional-locks -c core.fsmonitor=false -c core.quotePath=false -c core.autocrlf=true "
+	                   "-c status.renames=false status --porcelain=v2 --branch --untracked-files=all"),
+		join_args(args, arena), dd_string_cstr("the status run takes core.autocrlf=true on a drive"));
 	rt_test_expect_true(run, rt_git_log_arguments(repo, arena, &args) == DD_OK, dd_string_cstr("the log list builds"));
 	rt_test_expect_equal_string(
 	    run,

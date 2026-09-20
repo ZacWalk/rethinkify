@@ -34,6 +34,10 @@ enum
 	RT_REFERENCES_SCOPES = 32,  // the scopes a qualified name is built from, innermost first
 	RT_REFERENCES_CHUNK = 64 * 1024,
 	RT_REFS_NAME_MAX = 256, // the name at the caret a find copies
+	// A find runs on the UI thread, so the files it reads from disk are bounded: at most this many, and once this many
+	// bytes have been read it stops reading. A find that stops early reports limit_reached, as one that hits its cap.
+	RT_REFERENCES_READ_FILES = 1000,
+	RT_REFERENCES_READ_BYTES = 32 * 1024 * 1024,
 };
 
 static const uint32_t RT_REFS_OVERLAY_BIT = UINT32_C(0x80000000); // the overlay's ids carry this bit
@@ -360,7 +364,7 @@ static bool contains_id(rt_u32_view sorted, uint32_t id)
 // With the reverse index's postings, an input is scanned when it is open, when the index lacks it, or its id is listed.
 static bool refs_keep(const rt_refs_input* input, rt_u32_view postings, size_t reverse_files)
 {
-	if (input->open_text.len != 0 || input->file >= reverse_files)
+	if (input->has_text || input->file >= reverse_files)
 	{
 		return true;
 	}
@@ -375,6 +379,9 @@ typedef struct rt_refs_scan
 	rt_ref_hit* hits;
 	size_t count;
 	rt_source_reader* reader;
+	size_t files_read; // the files read from disk, readable or not
+	size_t bytes_read;
+	bool reads_exhausted; // a file was left unread because the reads reached their bounds
 } rt_refs_scan;
 
 static dd_status refs_fill_hit(rt_refs_scan* scan, const rt_refs_input* input, dd_string text, const rt_token* token,
@@ -456,8 +463,14 @@ static dd_status refs_scan_input(rt_refs_scan* scan, const rt_refs_input* input)
 		return DD_OK;
 	}
 	dd_string text = input->open_text;
-	if (text.len == 0)
+	if (!input->has_text)
 	{
+		if (scan->files_read >= RT_REFERENCES_READ_FILES || scan->bytes_read >= RT_REFERENCES_READ_BYTES)
+		{
+			scan->reads_exhausted = true;
+			return DD_OK;
+		}
+		++scan->files_read;
 		const dd_status status = rt_source_read(scan->reader, input->path, &text);
 		if (status == DD_NO_MEMORY)
 		{
@@ -468,6 +481,7 @@ static dd_status refs_scan_input(rt_refs_scan* scan, const rt_refs_input* input)
 			// An unreadable file has no uses.
 			return DD_OK;
 		}
+		scan->bytes_read += text.len;
 	}
 	if (!contains_bytes(text, scan->name))
 	{
@@ -516,7 +530,7 @@ dd_status rt_refs_find_in(dd_string name, const dd_block* index, const dd_block*
 
 	rt_source_reader reader;
 	rt_source_reader_init(&reader);
-	rt_refs_scan scan = {name, index, answer, hits, 0, &reader};
+	rt_refs_scan scan = {name, index, answer, hits, 0, &reader, 0, 0, false};
 	dd_status status = DD_OK;
 	for (size_t k = 0; k < kept && scan.count < RT_REFERENCES_MAX && status == DD_OK; ++k)
 	{
@@ -527,7 +541,7 @@ dd_status rt_refs_find_in(dd_string name, const dd_block* index, const dd_block*
 	{
 		out->p = hits;
 		out->len = scan.count;
-		out->limit_reached = scan.count >= RT_REFERENCES_MAX;
+		out->limit_reached = scan.count >= RT_REFERENCES_MAX || scan.reads_exhausted;
 	}
 	return status;
 }
@@ -600,29 +614,8 @@ static void refs_overlay_of(const dd_block* overlay_block, dd_string path, rt_re
 	}
 }
 
-// The document's text as it is open, its lines joined with LF, in arena; empty when it does not fit.
-static dd_string refs_open_text(rt_doc* doc, dd_arena* arena)
-{
-	const txt_buffer* buffer = rt_doc_buffer(doc);
-	size_t len = 0;
-	if (buffer == NULL)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	const dd_status measured = txt_buffer_document(buffer, dd_slice_u8_make(NULL, 0), &len);
-	if ((measured != DD_OK && measured != DD_TOO_SMALL) || len == 0)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	uint8_t* p = dd_arena_alloc_uninit(arena, len, 1);
-	if (p == NULL || txt_buffer_document(buffer, dd_slice_u8_make(p, len), &len) != DD_OK)
-	{
-		return dd_string_make(NULL, 0);
-	}
-	return dd_string_make(p, len);
-}
-
-// An open document is scanned in the text it has open (collect_open_reference_inputs), which may be unsaved.
+// An open document is scanned in the text it has open (collect_open_reference_inputs), which may be unsaved. A document whose
+// text cannot be copied is read from disk instead.
 static rt_refs_input open_input(const dd_block* index_block, const dd_block* overlay_block, const refs_context* context,
                                 rt_doc* doc, dd_arena* arena)
 {
@@ -635,7 +628,7 @@ static rt_refs_input open_input(const dd_block* index_block, const dd_block* ove
 		input.file = file;
 	}
 	input.path = path;
-	input.open_text = refs_open_text(doc, arena);
+	input.has_text = rt_doc_text_copy(doc, UINT64_MAX, arena, &input.open_text) == DD_OK;
 	input.rank = refs_rank(context, path);
 	refs_overlay_of(overlay_block, path, &input);
 	return input;
@@ -660,7 +653,8 @@ dd_status rt_refs_find(dd_string name)
 	refs->limit_reached = false;
 	refs->generation += 1;
 	const dd_block* index_block = app->index.input != NULL ? app->index.input->block : NULL;
-	const dd_block* rindex_block = app->rindex.input != NULL ? app->rindex.input->block : NULL;
+	const rt_input* reverse = rt_rindex_input();
+	const dd_block* rindex_block = reverse != NULL ? reverse->block : NULL;
 	const dd_block* overlay_block = app->symbols.symbols;
 
 	rt_u32_view candidates = {0};

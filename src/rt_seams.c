@@ -34,9 +34,15 @@ static dd_status production_open_terminal(void* ctx, const dd_string folder, con
 	return st;
 }
 
+// The most a registry or release answer may hold, and the longest its whole transfer may take: npm's larger package
+// documents run to tens of megabytes, and a peer that trickles past either is given up on.
+#define RT_FETCH_MAX_BYTES ((size_t)64 * 1024 * 1024)
+#define RT_FETCH_MAX_HEADER_BYTES ((size_t)64 * 1024)
+#define RT_FETCH_TOTAL_MS 120000u
+
 // Registry and release checks read the HTTP status and a copy of the response body.
-static dd_status production_fetch_text(void* ctx, const dd_string url, dd_arena* arena, int32_t* status,
-                                       dd_string* body, dd_error* error)
+static dd_status production_fetch_text(void* ctx, const dd_string url, const sys_cancel* cancel, dd_arena* arena,
+                                       int32_t* status, dd_string* body, dd_error* error)
 {
 	(void)ctx;
 	*status = 0;
@@ -50,6 +56,10 @@ static dd_status production_fetch_text(void* ctx, const dd_string url, dd_arena*
 	request.verb = WEB_GET;
 	request.headers.p = headers;
 	request.headers.len = sizeof headers / sizeof headers[0];
+	request.max_response_bytes = RT_FETCH_MAX_BYTES;
+	request.max_header_bytes = RT_FETCH_MAX_HEADER_BYTES;
+	request.total_timeout_ms = RT_FETCH_TOTAL_MS;
+	request.cancel = cancel;
 
 	dd_arena scratch;
 	dd_arena_init_growable(&scratch, rt_alloc(), 16 * 1024);

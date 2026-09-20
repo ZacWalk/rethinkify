@@ -124,6 +124,8 @@ static void should_fit_the_bars_without_losing_the_active_input(rt_test_run* run
 		rt_status_view* status = &state->chrome.status;
 		rt_explore_view_block* explore = (rt_explore_view_block*)rt_explore_view_view();
 		const rt_view_content content = state->flow.mode.content;
+		const bool navigate = state->settings.navigate;
+		state->settings.navigate = true;
 		const dd_string update = state->updates.available;
 		const rt_explore_lens lens = state->explore.lens;
 		const uint32_t invalid = state->flow.invalid;
@@ -156,7 +158,7 @@ static void should_fit_the_bars_without_losing_the_active_input(rt_test_run* run
 		DD_EXPECT(t, title->forward.control.bounds.width == 0 && title->new_version.control.bounds.width == 0);
 		DD_EXPECT(t, title->compact_view.control.bounds.width > 0 && title->menu.control.bounds.width > 0);
 		DD_EXPECT(t, title->close.control.bounds.x + title->close.control.bounds.width <= 480);
-		DD_EXPECT(t, status->changes.control.bounds.width > 0 && status->wrap.control.bounds.width == 0);
+		DD_EXPECT(t, status->markers.control.bounds.width == 0 && status->wrap.control.bounds.width == 0);
 		DD_EXPECT(t, status->message.control.bounds.width >= 200 && status->compact_mode.control.bounds.width > 0);
 		DD_EXPECT(t, explore->lens_picker.key == RT_EXPLORE_TAB_MAP && explore->lens_picker.control.bounds.width > 0);
 		DD_EXPECT(t, explore->option_picker.binding.count == 5 && explore->legend.control.bounds.width == 0);
@@ -190,6 +192,7 @@ static void should_fit_the_bars_without_losing_the_active_input(rt_test_run* run
 		DD_EXPECT(t, title->compact_view.checked && title->compact_view.control.bounds.width > 0);
 		state->timeline.shown = false;
 		state->flow.mode.content = content;
+		state->settings.navigate = navigate;
 		state->updates.available = update;
 		state->explore.lens = lens;
 		(void)pf_window_close(RT_WINDOW_MAIN);

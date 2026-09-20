@@ -19,10 +19,9 @@
 // The saved content and outstanding checks for one open document.
 typedef struct rt_disk_mark
 {
-	uint64_t key;        // rt_path_key of the document's path; zero for a free mark
-	bool missing;        // its file was found gone, and the document kept
-	uint64_t conflict;   // the file time of the edits it was last told were kept over a change; zero for none
-	uint64_t saved_text; // fingerprint of the last load or save, for a change with the same timestamp
+	uint64_t key;      // rt_path_key of the document's path; zero for a free mark
+	bool missing;      // its file was found gone, and the document kept
+	uint64_t conflict; // the file time of the edits it was last told were kept over a change; zero for none
 	bool content_conflict;
 	bool verify; // a manual refresh still needs a read on the load strand
 } rt_disk_mark;
@@ -60,7 +59,8 @@ dd_status rt_disk_list(void);
 void rt_disk_refresh(void);
 
 // Reads a file whole into arena, up to max_bytes: too_large is set, and bytes left empty, for a longer file. Its status is
-// the system's, so a file that is not there answers DD_NOT_FOUND.
+// the system's, so a file that is not there answers DD_NOT_FOUND. A file that keeps changing length as it is read answers
+// DD_CHANGED: a short or long read is never given as the file.
 dd_status rt_disk_read_file(dd_string path, uint64_t max_bytes, dd_arena* arena, dd_view_u8* bytes, bool* too_large);
 
 #endif

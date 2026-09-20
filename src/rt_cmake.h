@@ -126,8 +126,9 @@ const rt_cmake_target* rt_cmake_default_run_target(const rt_cmake_target* target
 // Whether a folder holds a CMake project: a CMakePresets.json, a CMakeUserPresets.json or a CMakeLists.txt beside it.
 bool rt_cmake_is_project(dd_string folder);
 
-// Writes the empty codemodel-v2 query under binary_dir, so the configure that follows writes its File API replies
-// (ensure_file_api_query). False when the folder cannot be made.
+// Writes the empty codemodel-v2 query under binary_dir, making binary_dir's folders as they are missing, so the configure that
+// follows writes its File API replies (ensure_file_api_query). It is written only where it is missing. False when a folder
+// cannot be made.
 bool rt_cmake_ensure_file_api_query(dd_string binary_dir);
 
 // Reads the targets of the File API replies under binary_dir, filtered to the configuration config (the first configuration

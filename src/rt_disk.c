@@ -19,6 +19,7 @@
 #include "rt_rindex.h"
 #include "rt_search.h"
 #include "rt_sys.h"
+#include "rt_tree.h"
 #include "rt_workspace.h"
 
 #include "rt_ui.h"
@@ -37,6 +38,8 @@
 #define RT_DISK_REPOS_CAPPED_OVER 20
 #define RT_DISK_REPO_FILES_CAP 3000u
 #define RT_DISK_DEPTH_MAX 128u
+// The reads of a file another program is writing, before rt_disk_read_file gives up on it
+#define RT_DISK_READ_TRIES 3
 
 static dd_status start_listing(void);
 
@@ -79,43 +82,52 @@ dd_status rt_disk_read_file(const dd_string path, const uint64_t max_bytes, dd_a
 	dd_status st = sys_file_open(rt_sys_text(path), mode, &file, &se);
 	if (st != DD_OK) return st;
 
-	uint64_t size = 0;
-	st = sys_file_size(&file, &size, &se);
-	if (st != DD_OK)
+	// A file another program writes as it is read can come out shorter or longer than its size: such a read is a prefix of
+	// no version of the file, so it is read again, and after RT_DISK_READ_TRIES the read fails with DD_CHANGED.
+	const dd_arena_mark start = dd_arena_save(arena);
+	st = DD_CHANGED;
+	for (int attempt = 0; attempt < RT_DISK_READ_TRIES && st == DD_CHANGED; ++attempt)
 	{
-		sys_file_close(&file);
-		return st;
-	}
-	if (size > max_bytes)
-	{
-		sys_file_close(&file);
-		*too_large = true;
-		return DD_OK;
-	}
-
-	const size_t want = (size_t)size;
-	uint8_t* data = dd_arena_alloc_uninit(arena, want == 0 ? 1 : want, 1);
-	if (data == NULL)
-	{
-		sys_file_close(&file);
-		return DD_NO_MEMORY;
-	}
-	size_t got = 0;
-	while (got < want)
-	{
-		size_t done = 0;
-		st = sys_file_read_at(&file, got, rt_sys_storage(dd_slice_u8_make(data + got, want - got)), &done, &se);
-		if (st != DD_OK)
+		dd_arena_restore(arena, start);
+		uint64_t size = 0;
+		st = sys_file_size(&file, &size, &se);
+		if (st != DD_OK) break;
+		if (size > max_bytes)
 		{
-			sys_file_close(&file);
-			return st;
+			*too_large = true;
+			break;
 		}
-		if (done == 0) break;
-		got += done;
+
+		const size_t want = (size_t)size;
+		uint8_t* data = dd_arena_alloc_uninit(arena, want + 1, 1);
+		if (data == NULL)
+		{
+			st = DD_NO_MEMORY;
+			break;
+		}
+		size_t got = 0;
+		while (got < want && st == DD_OK)
+		{
+			size_t done = 0;
+			st = sys_file_read_at(&file, got, rt_sys_storage(dd_slice_u8_make(data + got, want - got)), &done, &se);
+			if (st == DD_OK && done == 0) break;
+			got += done;
+		}
+		if (st != DD_OK) break;
+		// One byte past the size tells a file that grew from one that is whole.
+		size_t past = 0;
+		st = sys_file_read_at(&file, want, rt_sys_storage(dd_slice_u8_make(data + want, 1)), &past, &se);
+		if (st != DD_OK) break;
+		if (got != want || past != 0)
+		{
+			st = DD_CHANGED;
+			continue;
+		}
+		*bytes = dd_view_u8_make(data, got);
 	}
 	sys_file_close(&file);
-	*bytes = dd_view_u8_make(data, got);
-	return DD_OK;
+	if (st != DD_OK || *too_large) dd_arena_restore(arena, start);
+	return *too_large ? DD_OK : st;
 }
 
 // ---- The listing -----------------------------------------------------------------------------------------------------------
@@ -734,8 +746,9 @@ static dd_status rebuild_indexes(const dd_block* files, const dd_string root)
 	if (status == DD_OK)
 	{
 		const rt_source_view sources = {list, n};
-		(void)rt_index_build(sources);
-		(void)rt_rindex_build(sources);
+		status = rt_index_build(sources);
+		if (status == DD_OK) status = rt_rindex_build(sources);
+		if (status == DD_OK) rt_state()->rindex.paired_index = rt_state()->index.generation;
 	}
 	dd_arena_free(&arena);
 	return status;
@@ -759,6 +772,7 @@ void rt_disk_job_done(const rt_ticket ticket, const dd_block* result)
 		rt_block_free(result);
 		return;
 	}
+	app->rindex.paired_index = 0;
 	rt_workspace_set_files(result);
 	rt_search_note_changed();
 	if (app->jobs.started)
@@ -794,6 +808,8 @@ dd_status rt_disk_set_root(const dd_string folder)
 		rt_workspace_reset();
 		return DD_OK;
 	}
+	if (app->ini != NULL && !app->flow.started && rt_tree_restore_layout(app->ini, folder) != DD_OK)
+		rt_flow_message(dd_string_cstr("Could not restore expanded folders."));
 	const dd_status status = rt_workspace_scan(folder);
 	if (status != DD_OK) return status;
 	(void)start_listing();

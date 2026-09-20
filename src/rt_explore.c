@@ -22,6 +22,7 @@
 #include "rt_projects.h"
 #include "rt_review.h"
 #include "rt_sort.h"
+#include "rt_ui.h"
 #include "rt_workspace.h"
 
 #include "libdesktop/sys/log.h"
@@ -876,6 +877,30 @@ static void request_trends(rt_app* app)
 	}
 }
 
+// The wanted build is dropped: Explore is hidden, or the workspace it was asked for has gone.
+static void drop_wanted_build(rt_explore_state* s)
+{
+	s->build_wanted = false;
+	rt_ui_timer_disarm(&s->build_armed, RT_ACT_SHELL_TIMER_EXPLORE);
+}
+
+// Starts the wanted build, when one is wanted and Explore still shows. DD_LIMIT (a slot or the queue is busy) keeps it
+// wanted for the next ask; any other failure is logged and drops it, so it is never left to be retried for nothing.
+static void start_wanted_build(rt_explore_state* s)
+{
+	if (!s->build_wanted) return;
+	if (!s->shown)
+	{
+		drop_wanted_build(s);
+		return;
+	}
+	const dd_status status = rt_explore_build();
+	if (status == DD_LIMIT) return;
+	drop_wanted_build(s);
+	if (status != DD_OK)
+		sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("Explore model"), dd_status_name(status));
+}
+
 void rt_explore_refresh(void)
 {
 	rt_app* app = rt_state();
@@ -885,15 +910,23 @@ void rt_explore_refresh(void)
 	}
 	if (app->explore.shown)
 	{
-		(void)rt_explore_build();
+		app->explore.build_wanted = true;
+		rt_ui_timer_arm(&app->explore.build_armed, RT_ACT_SHELL_TIMER_EXPLORE, RT_EXPLORE_RETRY_TICK_MS);
+		start_wanted_build(&app->explore);
 	}
 	request_trends(app);
+}
+
+void rt_explore_timer(void)
+{
+	start_wanted_build(&rt_state()->explore);
 }
 
 void rt_explore_reset_workspace(void)
 {
 	rt_app* app = rt_state();
 	rt_explore_state* s = &app->explore;
+	drop_wanted_build(s);
 	s->generation = 0;
 	s->running = false;
 	rt_block_free(s->model);
@@ -920,17 +953,20 @@ void rt_explore_job_done(const rt_ticket ticket, const dd_block* result)
 	if (ticket.generation != s->generation || !rt_job_is_current(&app->jobs, ticket))
 	{
 		rt_block_free(result);
-		return;
 	}
-	s->running = false;
-	if (result == NULL)
+	else
 	{
-		return;
+		s->running = false;
+		if (result != NULL)
+		{
+			rt_block_free(s->model);
+			s->model = result;
+			rt_explore_view_model_changed();
+			rt_flow_invalidate(RT_INVALID_EXPLORE | RT_INVALID_LISTS | RT_INVALID_STATUS);
+		}
 	}
-	rt_block_free(s->model);
-	s->model = result;
-	rt_explore_view_model_changed();
-	rt_flow_invalidate(RT_INVALID_EXPLORE | RT_INVALID_LISTS | RT_INVALID_STATUS);
+	// A slot this delivery freed may be the one a wanted build was refused for
+	start_wanted_build(s);
 }
 
 const dd_block* rt_explore_model(void)
@@ -1005,6 +1041,7 @@ void rt_explore_show(const bool show)
 	s->shown = show;
 	if (!show)
 	{
+		drop_wanted_build(s);
 		rt_block_free(s->focus);
 		s->focus = NULL;
 	}

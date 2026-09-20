@@ -409,12 +409,17 @@ static void should_build_test_and_run_a_cmake_preset(rt_test_run* run)
 	            lit("cmake --build --preset debug; if ($LASTEXITCODE -eq 0) { ctest --preset debug } }")));
 	expect_bool(run, true, p.needs_msvc, lit("Ninja with cl needs Visual Studio's environment"));
 	rt_test_expect_equal_string(run, lit("x64"), p.msvc_arch, lit("the preset's architecture"));
+	expect_bool(run, false, rt_cmake_path_exists(fixture_path(&fx, lit("build"))),
+	            lit("detection makes no build folder"));
 
 	fixture_touch(&fx, "build/debug/CMakeCache.txt");
 	fixture_file_api_reply(&fx, "build/debug", demo_names, 2);
 	const dd_string artifact = fixture_path(&fx, lit("build/debug/demo.exe"));
 
 	const dd_block* after = fixture_detect(&fx, true, "Windows");
+	rt_test_expect_true(run,
+	                    rt_cmake_path_exists(fixture_path(&fx, lit("build/debug/.cmake/api/v1/query/codemodel-v2"))),
+	                    lit("an existing build folder is given the File API query its next configure answers"));
 	(void)rt_projects_block_at(after, 0, &p);
 	expect_project(run, &p, lit("CMake"), lit("demo"), lit("CMake \xC2\xB7 Debug"),
 	               text_of(arena, 3, lit("cmake --build --preset debug; if ($LASTEXITCODE -eq 0) { & "),

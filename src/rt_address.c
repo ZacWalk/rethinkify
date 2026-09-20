@@ -378,18 +378,29 @@ static void accept_entry(rt_address_state* a)
 	rt_chrome_set_message(join_text(&a->query, parts, 3));
 }
 
-// What a chosen row of quick open does (rt_quick_kind).
-static void perform(rt_address_state* a, const rt_quick_row* row)
+static void query(rt_address_state* a, dd_string text);
+
+// What a chosen row of quick open does (rt_quick_kind). Answers whether the box stays open: a prefix, and a folder of a
+// breadcrumb (or its '..'), which the box takes as its text and answers again, so browsing goes on in the box.
+static bool perform(rt_address_state* a, const rt_quick_row* row)
 {
 	const dd_string path = rt_quick_text(row->path);
 	const dd_string text = rt_quick_text(row->edit_text);
 	const dd_string label = rt_quick_text(row->label);
 	switch ((rt_quick_kind)row->kind)
 	{
+	case RT_QUICK_FOLDER_ENTRY:
+		if (row->target != 0)
+		{
+			set_box_text(a, text);
+			query(a, text);
+			return true;
+		}
+		(void)rt_flow_open_path(path, row->line, row->column);
+		break;
 	case RT_QUICK_FILE:
 	case RT_QUICK_PATH:
 	case RT_QUICK_FOLDER:
-	case RT_QUICK_FOLDER_ENTRY:
 		if ((rt_quick_kind)row->kind != RT_QUICK_FILE && row->target != 0) (void)rt_flow_set_root(path);
 		else (void)rt_flow_open_path(path, row->line, row->column);
 		break;
@@ -410,10 +421,11 @@ static void perform(rt_address_state* a, const rt_quick_row* row)
 		select_in_document(row->line, row->column, row->length);
 		break;
 	case RT_QUICK_TEXT_SEARCH: rt_searchview_show(text, RT_SEARCH_TEXT, false); break;
-	case RT_QUICK_PREFIX: set_box_text(a, text); break;
+	case RT_QUICK_PREFIX: set_box_text(a, text); return true;
 	case RT_QUICK_ENTRY: accept_entry(a); break;
 	case RT_QUICK_MESSAGE: break;
 	}
+	return false;
 }
 
 // 0 when nothing exists at path, 1 for a file, 2 for a folder.
@@ -454,7 +466,17 @@ static void commit(rt_address_state* a, dd_string typed)
 	}
 }
 
-// Return: the row whose text is what the box holds, else the first row, else the typed text itself.
+// The row Return takes when the box holds no row's text: the row quick open selected, else the first one.
+static size_t selected_row(const size_t count)
+{
+	uint32_t query = 0;
+	int32_t selected = -1;
+	dd_string message = {0};
+	rt_quick_answer_info(&query, &selected, &message);
+	return selected >= 0 && (size_t)selected < count ? (size_t)selected : 0;
+}
+
+// Return: the row whose text is what the box holds, else the row quick open selected, else the typed text itself.
 static void choose(rt_address_state* a, dd_string typed)
 {
 	keep_text(a, typed);
@@ -485,11 +507,15 @@ static void choose(rt_address_state* a, dd_string typed)
 		if (dd_string_eq(row_text(a, &rows[i]), typed)) chosen = i;
 	}
 	dd_arena_restore(&a->query, mark);
-	if (chosen == count && count > 0 && rows[0].kind != RT_QUICK_MESSAGE) chosen = 0;
-	const bool keeps_open = chosen < count && rows[chosen].kind == RT_QUICK_PREFIX;
+	if (chosen == count && count > 0)
+	{
+		const size_t selected = selected_row(count);
+		if (rows[selected].kind != RT_QUICK_MESSAGE) chosen = selected;
+	}
+	bool keeps_open = false;
 	if (chosen < count)
 	{
-		perform(a, &rows[chosen]);
+		keeps_open = perform(a, &rows[chosen]);
 	}
 	else
 	{

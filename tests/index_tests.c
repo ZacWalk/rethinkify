@@ -18,6 +18,7 @@
 #include "rt_code.h"
 #include "rt_path.h"
 
+#include "libdesktop/sys/listing.h"
 #include "libdesktop/sys/path.h"
 #include "libdesktop/sys/pool.h"
 
@@ -63,7 +64,8 @@ static size_t app_count(rt_test_run* run, const char* name)
 static void should_keep_symbols_from_two_files_apart(rt_test_run* run)
 {
 	rt_source files[2];
-	if (!write_source(run, "a.cpp", "void shared() {}", &files[0]) || !write_source(run, "b.cpp", "void shared() {}", &files[1]))
+	if (!write_source(run, "a.cpp", "void shared() {}", &files[0]) ||
+	    !write_source(run, "b.cpp", "void shared() {}", &files[1]))
 		return;
 
 	const dd_block* both = build(run, files, 2, NULL);
@@ -197,7 +199,8 @@ static void should_record_declaration_ranges_enclosing_scopes_and_includes(rt_te
 	const rt_symbol_view symbols = rt_index_in_file_in(block, 0);
 	rt_symbol_view chain = {0};
 	(void)rt_index_enclosing_chain(symbols, 6, rt_test_arena(run), &chain);
-	if (rt_test_expect_equal_size(run, 3, chain.len, dd_string_cstr("enclosing symbols are namespace, struct and function")))
+	if (rt_test_expect_equal_size(run, 3, chain.len,
+	                              dd_string_cstr("enclosing symbols are namespace, struct and function")))
 	{
 		(void)rt_test_expect_equal_string(run, dd_string_cstr("demo"), rt_index_name_in(block, chain.p[0].name),
 		                                  dd_string_cstr("outermost scope is namespace"));
@@ -233,19 +236,19 @@ static void should_index_this_repository(rt_test_run* run)
 	memset(&error, 0, sizeof error);
 	const dd_block* listing = NULL;
 	dd_pack pack = dd_pack_alloc(rt_alloc());
-	if (sys_dir_list(folder, rt_test_arena(run), &pack, &listing, &error) != DD_OK) return;
+	if (sys_listing_list(folder, true, rt_test_arena(run), &pack, &listing, &error) != DD_OK) return;
 
 	dd_arena* arena = rt_test_arena(run);
 	size_t entries = 0;
-	const sys_dir_record* records = sys_dir_list_entries(listing, &entries);
+	const sys_entry* records = sys_listing_entries(listing, &entries);
 	rt_source* sources = dd_arena_alloc(arena, (entries != 0 ? entries : 1) * sizeof *sources, _Alignof(rt_source));
 	size_t count = 0;
 	uint64_t bytes = 0;
 	bool joined = sources != NULL;
 	for (size_t i = 0; joined && i < entries; ++i)
 	{
-		if (records[i].kind != SYS_KIND_FILE) continue;
-		const dd_string name = dd_block_string(listing, records[i].name);
+		if ((records[i].flags & SYS_STATE_DIRECTORY) != 0) continue;
+		const dd_string name = sys_listing_name(listing, &records[i]);
 		if (rt_code_language_of(name) == RT_LANG_NONE) continue;
 		dd_string path = {0};
 		joined = rt_path_join(arena, folder, name, &path) == DD_OK;
@@ -272,11 +275,7 @@ static void should_index_this_repository(rt_test_run* run)
 		const char* name;
 		const char* scope;
 	} expected[] = {
-	    {"rt_index_scan", ""},
-	    {"rt_cparse_file", ""},
-	    {"rt_lex_next", ""},
-	    {"rt_names_id", ""},
-	    {"rt_symbol", ""},
+		{"rt_index_scan", ""}, {"rt_cparse_file", ""}, {"rt_lex_next", ""}, {"rt_names_id", ""}, {"rt_symbol", ""},
 	};
 	for (size_t e = 0; e < sizeof expected / sizeof expected[0]; ++e)
 	{
@@ -306,6 +305,33 @@ static void should_read_a_files_path_language_and_id(rt_test_run* run)
 	                          dd_string_cstr("found by its path"));
 	(void)rt_test_expect_equal_string(run, dd_string_cstr(""), rt_index_name_in(block, 0),
 	                                  dd_string_cstr("name 0 is the empty text"));
+	rt_block_free(block);
+}
+
+// The files are found as rt_path_compare matches paths: a spelling in another case finds the file where the file system
+// ignores case (Windows and macOS), and the files whose case orders them apart from their bytes are found too.
+static void should_find_a_file_by_its_path_as_paths_compare(rt_test_run* run)
+{
+	rt_source files[] = {
+		{dd_string_cstr("no-such-folder\\Beta.cpp"), 1},
+		{dd_string_cstr("no-such-folder\\alpha.cpp"), 1},
+		{dd_string_cstr("no-such-folder\\Gamma.cpp"), 1},
+		{dd_string_cstr("no-such-folder\\delta.cpp"), 1},
+	};
+	const size_t count = sizeof files / sizeof files[0];
+	const dd_block* block = build(run, files, count, NULL);
+	if (block == NULL) return;
+	for (uint32_t f = 0; f < count; ++f)
+	{
+		uint32_t id = 99;
+		(void)rt_test_expect_true(run, rt_index_find_file_in(block, files[f].path, &id) && id == f, files[f].path);
+	}
+	const dd_string upper = dd_string_cstr("NO-SUCH-FOLDER\\ALPHA.CPP");
+	uint32_t id = 99;
+	const bool found = rt_index_find_file_in(block, upper, &id);
+	const bool same = rt_path_compare(upper, files[1].path) == 0;
+	(void)rt_test_expect_true(run, found == same && (!found || id == 1),
+	                          dd_string_cstr("another case finds the file where paths ignore case"));
 	rt_block_free(block);
 }
 
@@ -379,7 +405,8 @@ static void should_give_the_same_index_from_one_worker_and_from_several(rt_test_
 	memset(&pool, 0, sizeof pool);
 	dd_error error;
 	memset(&error, 0, sizeof error);
-	if (!rt_test_expect_true(run, sys_pool_start(&pool, 4, &error) == DD_OK, dd_string_cstr("a four-participant pool starts")))
+	if (!rt_test_expect_true(run, sys_pool_start(&pool, 4, &error) == DD_OK,
+	                         dd_string_cstr("a four-participant pool starts")))
 	{
 		rt_block_free(one);
 		return;
@@ -421,6 +448,11 @@ static void should_read_a_files_path_language_and_id_case(dd_test* t)
 	rt_test_case(t, should_read_a_files_path_language_and_id);
 }
 
+static void should_find_a_file_by_its_path_as_paths_compare_case(dd_test* t)
+{
+	rt_test_case(t, should_find_a_file_by_its_path_as_paths_compare);
+}
+
 static void should_keep_a_file_that_cannot_be_read_without_symbols_case(dd_test* t)
 {
 	rt_test_case(t, should_keep_a_file_that_cannot_be_read_without_symbols);
@@ -444,13 +476,18 @@ static void should_give_the_same_index_from_one_worker_and_from_several_case(dd_
 static const dd_test_case index_cases[] = {
 	{"should_keep_symbols_from_two_files_apart", should_keep_symbols_from_two_files_apart_case},
 	{"should_replace_a_file_when_it_is_reparsed", should_replace_a_file_when_it_is_reparsed_case},
-	{"should_record_declaration_ranges_enclosing_scopes_and_includes", should_record_declaration_ranges_enclosing_scopes_and_includes_case},
+	{"should_record_declaration_ranges_enclosing_scopes_and_includes",
+     should_record_declaration_ranges_enclosing_scopes_and_includes_case},
 	{"should_index_this_repository", should_index_this_repository_case},
 	{"should_read_a_files_path_language_and_id", should_read_a_files_path_language_and_id_case},
-	{"should_keep_a_file_that_cannot_be_read_without_symbols", should_keep_a_file_that_cannot_be_read_without_symbols_case},
+	{"should_find_a_file_by_its_path_as_paths_compare", should_find_a_file_by_its_path_as_paths_compare_case},
+	{"should_keep_a_file_that_cannot_be_read_without_symbols",
+     should_keep_a_file_that_cannot_be_read_without_symbols_case},
 	{"should_index_no_sources_as_an_empty_index", should_index_no_sources_as_an_empty_index_case},
-	{"should_pack_32_bytes_a_declaration_and_12_bytes_an_include", should_pack_32_bytes_a_declaration_and_12_bytes_an_include_case},
-	{"should_give_the_same_index_from_one_worker_and_from_several", should_give_the_same_index_from_one_worker_and_from_several_case},
+	{"should_pack_32_bytes_a_declaration_and_12_bytes_an_include",
+     should_pack_32_bytes_a_declaration_and_12_bytes_an_include_case},
+	{"should_give_the_same_index_from_one_worker_and_from_several",
+     should_give_the_same_index_from_one_worker_and_from_several_case},
 };
 
 const dd_test_suite rt_index_suite = {"index", index_cases, sizeof index_cases / sizeof index_cases[0]};

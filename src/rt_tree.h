@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Owner: WP4. The Files tab's folder tree (view_list_files.h) as the sidebar's stock UI_TREE (RT_SIDE_FILES): its rows,
+// Owner: WP4. The Files tab's folder tree (view_list_files.h) as the sidebar's stock UI_LIST (UI_LIST_TREE, RT_SIDE_FILES): its rows,
 // its category and day filters, and the file operations the tree
 // offers. The rows are rebuilt by rt_tree_populate from the workspace's listing; the tree keeps the key of the row chosen,
 // a hash of its path, which a rebuild keeps.
@@ -17,6 +17,7 @@
 
 #include "rt_sidebar.h"
 
+#include "libdesktop/sys/settings.h"
 #include "libdesktop/ui.h"
 
 #include <stdbool.h>
@@ -71,6 +72,11 @@ typedef struct rt_tree_state
 
 // Rebuilds the rows from the workspace's folder listing (the files the index and the listing hold).
 dd_status rt_tree_populate(void);
+dd_status rt_tree_save_layout(sys_settings* ini);
+dd_status rt_tree_restore_layout(const sys_settings* ini, dd_string root);
+
+// A snapshot of the changed files below folder, including paths absent from the disk listing.
+dd_status rt_tree_changes(dd_string folder, dd_arena* arena, ui_binding* out, bool* incomplete);
 
 // The rows of the last populate, valid until the next one: the key, the path relative to the root ('/' between parts), the name,
 // the depth, and whether a folder, lazy or open. The strings lie in the listing, valid while it is.
@@ -91,8 +97,14 @@ bool rt_tree_row_at(size_t index, rt_tree_row_view* out);
 bool rt_tree_project_of(uint64_t key, size_t* index);
 
 // Populates the rows and binds them to the sidebar's tree, each a record with its name, git's marks as its badge, its
-// depth and whether it is a folder; the cursor's record is focused and selected, and an open folder expanded.
+// depth and whether it is a folder; the cursor's record is focused and selected, and an open folder expanded. The rows selected in
+// the records bound last stay selected (rt_tree_keep_selection).
 void rt_tree_bind(void);
+
+// Marks the records of the rows selected in before as selected, matching by key: records[j] belongs to rows[j]. A rebuild gives
+// each record its state from the cursor alone, so this puts back the selection the control holds, by key.
+void rt_tree_keep_selection(const rt_side_record* before, size_t before_count, const rt_tree_row* rows,
+                            size_t row_count, rt_side_record* records);
 
 // The tree control's events, from rt_sidebar_fn: a selection opens the file it reaches; Enter or a double click opens the
 // row (a folder opens or shuts, a file opens with the keyboard); a folder's chevron opens or shuts it, reading a lazy one;
@@ -109,8 +121,12 @@ dd_string rt_tree_path_of(uint64_t key);
 // The row the tree's commands act on: the selected row, or the active file when none is selected. False when neither exists.
 bool rt_tree_target(dd_string* path, bool* is_folder);
 
-// The file operations on that row. Each answers DD_OK when it began. Delete
-// asks first (rt_main_ask) and moves the row to the wastebasket on Yes.
+// The file or folder the file commands act on (C++ target_item): the Files row the keyboard holds while the list has it, else
+// the active document when its path is saved. False when neither is. Copy Path, Relative Path and Reveal act on it.
+bool rt_tree_command_target(dd_string* path, bool* is_folder);
+
+// The file operations on the command target. Each answers DD_OK when it began. Delete asks first (rt_main_ask) and moves the
+// row to the wastebasket on Yes; it acts on the Files cursor, which the list holds when it is asked.
 dd_status rt_tree_delete_target(void);
 dd_status rt_tree_reveal_target(void);
 dd_status rt_tree_copy_target_path(bool relative);

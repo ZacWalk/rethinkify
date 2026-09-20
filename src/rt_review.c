@@ -1184,11 +1184,7 @@ dd_status rt_review_build(void)
 	rt_app* app = rt_state();
 	rt_review_state* rs = &app->review;
 	rs->due_ms = 0;
-	if (app->shell.timer_review)
-	{
-		(void)rt_ui_timer(RT_ACT_SHELL_TIMER_REVIEW, 0);
-		app->shell.timer_review = false;
-	}
+	rt_ui_timer_disarm(&app->shell.timer_review, RT_ACT_SHELL_TIMER_REVIEW);
 	if (rs->running)
 	{
 		review_again = true;
@@ -1268,11 +1264,7 @@ void rt_review_restart(void)
 {
 	rt_app* app = rt_state();
 	app->review.due_ms = rev_now_ms() + (uint64_t)RT_REVIEW_DEBOUNCE_MS;
-	if (!app->shell.timer_review && rt_ui_window() != NULL &&
-	    rt_ui_timer(RT_ACT_SHELL_TIMER_REVIEW, RT_REVIEW_TICK_MS) == DD_OK)
-	{
-		app->shell.timer_review = true;
-	}
+	if (rt_ui_window() != NULL) rt_ui_timer_arm(&app->shell.timer_review, RT_ACT_SHELL_TIMER_REVIEW, RT_REVIEW_TICK_MS);
 }
 
 void rt_review_timer(void)
@@ -1280,11 +1272,7 @@ void rt_review_timer(void)
 	rt_app* app = rt_state();
 	rt_review_state* rs = &app->review;
 	if (rs->due_ms != 0 && rev_now_ms() < rs->due_ms) return;
-	if (app->shell.timer_review)
-	{
-		(void)rt_ui_timer(RT_ACT_SHELL_TIMER_REVIEW, 0);
-		app->shell.timer_review = false;
-	}
+	rt_ui_timer_disarm(&app->shell.timer_review, RT_ACT_SHELL_TIMER_REVIEW);
 	if (rs->due_ms != 0)
 	{
 		rs->due_ms = 0;
@@ -1615,11 +1603,7 @@ void rt_review_reset_workspace(void)
 	review_again = false;
 	rt_review_clear_notes();
 	app->review.due_ms = 0;
-	if (app->shell.timer_review)
-	{
-		(void)rt_ui_timer(RT_ACT_SHELL_TIMER_REVIEW, 0);
-		app->shell.timer_review = false;
-	}
+	rt_ui_timer_disarm(&app->shell.timer_review, RT_ACT_SHELL_TIMER_REVIEW);
 	rt_flow_invalidate(RT_INVALID_REVIEW | RT_INVALID_LISTS | RT_INVALID_STATUS);
 }
 

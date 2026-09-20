@@ -65,7 +65,9 @@ bool rt_ignore_matches(const rt_ignore_rules* rules, dd_string relative_path, bo
 // Releases the arenas. Safe on rules that were never loaded or are already freed.
 void rt_ignore_free(rt_ignore_rules* rules);
 
-// The glob rule of .gitignore on its own, for tests: '*' and '**' (any depth, "**/" also none), '?', and ASCII case folding.
+// The glob rule of .gitignore on its own, for tests: '*' and '**' (any depth, "**/" also none), '?', bracket expressions ('!' or '^'
+// negates, ranges, a ']' first is a byte, [:class:] names, never '/'), a backslash that makes the byte after it literal, and ASCII
+// case folding. A '[' with no closing ']' is an ordinary byte.
 bool rt_ignore_glob(dd_string pattern, dd_string text);
 
 #endif

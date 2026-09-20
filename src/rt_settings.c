@@ -413,6 +413,11 @@ dd_status rt_settings_load(const sys_settings* ini, rt_settings* s, rt_session* 
 	s->list_size = clamp_i32(read_i32(ini, "Font", "ListSize", RT_FONT_LIST_DEFAULT), RT_FONT_MIN, RT_FONT_MAX);
 	s->panel_ratio = clamp_f64(read_f64(ini, "Splitter", "PanelRatio", 0.2), 0.05, 0.95);
 	s->review_ratio = clamp_f64(read_f64(ini, "Splitter", "ReviewRatio", 0.28), 0.05, 0.95);
+	s->diff_ratio = clamp_f64(read_f64(ini, "Splitter", "DiffRatio", 0.5), 0.1, 0.9);
+	s->inline_diff = true;
+	const bool has_layout = sys_settings_get_bool(ini, dd_string_cstr("View"), dd_string_cstr("InlineDiff"),
+	                                              &s->inline_diff);
+	s->diff_markers = read_bool(ini, "View", "DiffMarkers", !has_layout);
 	s->sidebar_overview = read_bool(ini, "View", "SidebarOverview", true);
 	s->projects_expanded = read_bool(ini, "View", "ProjectsExpanded", true);
 	s->check_dependencies_online = read_bool(ini, "Review", "CheckDependenciesOnline", false);
@@ -465,6 +470,9 @@ dd_status rt_settings_save(sys_settings* ini, const rt_settings* s, const rt_ses
 	note(&ok, sys_settings_set_i32(ini, dd_string_cstr("Font"), dd_string_cstr("ListSize"), s->list_size));
 	note(&ok, sys_settings_set_f64(ini, dd_string_cstr("Splitter"), dd_string_cstr("PanelRatio"), s->panel_ratio));
 	note(&ok, sys_settings_set_f64(ini, dd_string_cstr("Splitter"), dd_string_cstr("ReviewRatio"), s->review_ratio));
+	note(&ok, sys_settings_set_f64(ini, dd_string_cstr("Splitter"), dd_string_cstr("DiffRatio"), s->diff_ratio));
+	note(&ok, sys_settings_set_bool(ini, dd_string_cstr("View"), dd_string_cstr("InlineDiff"), s->inline_diff));
+	note(&ok, sys_settings_set_bool(ini, dd_string_cstr("View"), dd_string_cstr("DiffMarkers"), s->diff_markers));
 	note(&ok,
 	     sys_settings_set_bool(ini, dd_string_cstr("View"), dd_string_cstr("SidebarOverview"), s->sidebar_overview));
 	note(&ok,
@@ -501,13 +509,11 @@ dd_status rt_settings_save(sys_settings* ini, const rt_settings* s, const rt_ses
 	note(&ok, sys_settings_set_bool(ini, dd_string_cstr("View"), dd_string_cstr("Navigate"), s->navigate));
 	note(&ok, rt_settings_save_spell_check(ini, s->spell_check));
 
-	// The startup folder and document are written when they are set; a store keeps what it holds when they are not.
 	const dd_string startup_folder = text_or_none(&ses->startup_folder, 0);
 	if (startup_folder.len != 0)
 		note(&ok, sys_settings_set_text(ini, dd_string_cstr("Recent"), dd_string_cstr("Folder"), startup_folder));
 	const dd_string startup_document = text_or_none(&ses->startup_document, 0);
-	if (startup_document.len != 0)
-		note(&ok, sys_settings_set_text(ini, dd_string_cstr("Recent"), dd_string_cstr("Document"), startup_document));
+	note(&ok, sys_settings_set_text(ini, dd_string_cstr("Recent"), dd_string_cstr("Document"), startup_document));
 
 	for (size_t i = 0; i < RT_RECENT_FOLDERS; ++i)
 	{

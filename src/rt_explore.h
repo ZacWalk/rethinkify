@@ -76,6 +76,8 @@ typedef struct rt_explore_state
 	uint32_t generation;   // the newest build requested; a result with another generation is dropped
 	bool running;          // a RT_JOB_EXPLORE job is out
 	bool shown;            // Explore is the document pane (F4)
+	bool build_wanted;     // a build was asked for and has not started, because its slot or the job queue was busy
+	bool build_armed;      // the shell timer that asks for the wanted build again is set
 	rt_explore_lens lens;
 	rt_explore_color color;
 	rt_explore_dep_scope dep_scope;
@@ -85,12 +87,16 @@ typedef struct rt_explore_state
 } rt_explore_state;
 
 // Starts RT_JOB_EXPLORE over the workspace (rebuild_explore_model). DD_OK with nothing started when there is no root;
-// DD_LIMIT when the job queue is full.
+// DD_LIMIT when the job queue is full or the slot the build would take is still held.
 dd_status rt_explore_build(void);
 
 // Builds again when the model is wanted: Explore is shown or the sidebar's overview is (the invalidation of
-// explore_model). The flow calls it for RT_INVALID_EXPLORE.
+// explore_model). The flow calls it for RT_INVALID_EXPLORE. A build that is refused as busy stays wanted: the shell's timer
+// (rt_explore_timer) and each delivery ask again, so a refresh is never dropped; repeated refreshes make one build.
 void rt_explore_refresh(void);
+
+// The shell's timer for a wanted build (RT_ACT_SHELL_TIMER_EXPLORE): asks for it again.
+void rt_explore_timer(void);
 
 void rt_explore_reset_workspace(void);
 

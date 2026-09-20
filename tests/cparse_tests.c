@@ -594,6 +594,36 @@ static void should_discard_stale_overlay_job(rt_test_run* run)
 	app->docs = saved_docs;
 }
 
+static void should_not_settle_symbols_until_the_edit_is_parsed(rt_test_run* run)
+{
+	rt_app* app = rt_state();
+	const rt_docs saved_docs = app->docs;
+	app->docs = (rt_docs){.active = RT_RESIDENT_DOCUMENTS};
+	cparse_jobs cj;
+	if (!cparse_jobs_start(&cj, run))
+	{
+		app->docs = saved_docs;
+		return;
+	}
+
+	rt_doc* doc = open_overlay_doc(run, "settle.cpp", "void first();");
+	if (rt_test_expect_true(run, doc != NULL, dd_string_cstr("document opens")) &&
+	    rt_test_expect_true(run, rt_cparse_request() == DD_OK, dd_string_cstr("overlay job starts")))
+	{
+		rt_test_expect_true(run, !rt_cparse_settled(), dd_string_cstr("a running parse is not settled"));
+		rt_test_expect_true(run, drain_symbols(&cj, 1) && rt_cparse_settled(),
+		                    dd_string_cstr("the parsed overlay is settled"));
+		rt_test_expect_true(run, replace_doc_all(doc, "void second();") && !rt_cparse_settled(),
+		                    dd_string_cstr("an edit not yet asked for is not settled"));
+		rt_test_expect_true(run, rt_cparse_request() == DD_OK && drain_symbols(&cj, 1) && rt_cparse_settled(),
+		                    dd_string_cstr("the edit's parse settles"));
+	}
+
+	cparse_jobs_stop(&cj);
+	if (doc != NULL) rt_doc_free(rt_docs_remove(&app->docs, doc));
+	app->docs = saved_docs;
+}
+
 static void should_index_namespaces_and_types_case(dd_test* t)
 {
 	rt_test_case(t, should_index_namespaces_and_types);
@@ -714,6 +744,11 @@ static void should_discard_stale_overlay_job_case(dd_test* t)
 	rt_test_case(t, should_discard_stale_overlay_job);
 }
 
+static void should_not_settle_symbols_until_the_edit_is_parsed_case(dd_test* t)
+{
+	rt_test_case(t, should_not_settle_symbols_until_the_edit_is_parsed);
+}
+
 static const dd_test_case cparse_cases[] = {
 	{"should_index_namespaces_and_types", should_index_namespaces_and_types_case},
 	{"should_index_a_nested_namespace_name", should_index_a_nested_namespace_name_case},
@@ -739,6 +774,7 @@ static const dd_test_case cparse_cases[] = {
 	{"should_index_real_world_oss_cpp_idioms", should_index_real_world_oss_cpp_idioms_case},
 	{"should_refresh_unsaved_and_undone_open_documents", should_refresh_unsaved_and_undone_open_documents_case},
 	{"should_discard_stale_overlay_job", should_discard_stale_overlay_job_case},
+	{"should_not_settle_symbols_until_the_edit_is_parsed", should_not_settle_symbols_until_the_edit_is_parsed_case},
 };
 
 const dd_test_suite rt_cparse_suite = {"cparse", cparse_cases, sizeof cparse_cases / sizeof cparse_cases[0]};

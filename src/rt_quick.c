@@ -1375,6 +1375,7 @@ static void folder_rows(rt_build* b, dd_string text, dd_string folder)
 	const dd_string filter = within_any ? sub(text, split) : text;
 
 	dd_string target = folder;
+	dd_string above = folder; // the folder one level above target, which '..' goes to
 	size_t at = 0;
 	while (at < within.len)
 	{
@@ -1383,7 +1384,11 @@ static void folder_rows(rt_build* b, dd_string text, dd_string folder)
 		if (end > at)
 		{
 			dd_string next = {0};
-			if (rt_path_join(b->arena, target, ld_string_sub(within, at, end - at), &next) == DD_OK) target = next;
+			if (rt_path_join(b->arena, target, ld_string_sub(within, at, end - at), &next) == DD_OK)
+			{
+				above = target;
+				target = next;
+			}
 		}
 		at = end + 1;
 	}
@@ -1400,6 +1405,7 @@ static void folder_rows(rt_build* b, dd_string text, dd_string folder)
 			up->target = 1;
 			up->icon = RT_ICON_FOLDER;
 			up->label = dd_string_cstr("..");
+			up->path = above;
 			up->edit_text = cut > 0 ? ld_string_sub(trimmed, 0, cut) : (dd_string){0};
 			up->accept_on_enter = 1;
 		}

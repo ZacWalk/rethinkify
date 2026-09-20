@@ -155,7 +155,8 @@ dd_status rt_updates_read_release(const dd_string url, const dd_string current, 
 	int32_t status = 0;
 	dd_string body = empty_text();
 	const rt_seams* seams = rt_seams_get();
-	if (seams->fetch_text(seams->ctx, url, &scratch, &status, &body, NULL) != DD_OK) status = 0;
+	if (seams->fetch_text(seams->ctx, url, &rt_state()->jobs.stopping, &scratch, &status, &body, NULL) != DD_OK)
+		status = 0;
 	const dd_status result = rt_updates_latest_version(status, body, current, arena, out);
 	dd_arena_free(&scratch);
 	return result;

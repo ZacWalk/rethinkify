@@ -5,7 +5,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-
 #include "rt_sidebar.h"
 
 #include "rt_app.h"
@@ -65,7 +64,7 @@ static void drag_rail(ui_window* window, float x, float y, float dx, float dy)
 }
 
 static void check_rail(dd_test* t, rt_sidebar_view* v, ui_window* window, rt_sidebar_tab tab, uint32_t id,
-                       ui_scroll_state* scroll, ui_tree_state* tree, const rt_side_record* rows, uint32_t count)
+                       ui_scroll_state* scroll, ui_list_state* tree, const rt_side_record* rows, uint32_t count)
 {
 	v->pages.shown = (uint32_t)tab;
 	ui_update_view(&v->view);
@@ -80,7 +79,7 @@ static void check_rail(dd_test* t, rt_sidebar_view* v, ui_window* window, rt_sid
 	if (!DD_EXPECT_OK(t, rt_sidebar_bind(id, rows, count, NULL))) return;
 	pointer(window, UI_IN_POINTER_MOVE, 10.0f, 10.0f);
 	const ld_rectf bounds = scroll->control.bounds;
-	if (!DD_EXPECT(t, bounds.height > 0.0f && scroll->scroll.content.height > bounds.height)) return;
+	if (!DD_EXPECT(t, bounds.height > 0.0f && scroll->scroll.content.height > (double)bounds.height)) return;
 	const float split = v->view.bounds.y + bounds.y + bounds.height * 0.4f;
 	width = ui_window_slot_size(window, 1);
 	drag_rail(window, v->view.bounds.x + width + 3.0f, split - 2.0f, 12.0f, 0.0f);
@@ -90,7 +89,7 @@ static void check_rail(dd_test* t, rt_sidebar_view* v, ui_window* window, rt_sid
 	width = ui_window_slot_size(window, 1);
 	drag_rail(window, v->view.bounds.x + width + 3.0f, split + 3.0f, 12.0f, 25.0f);
 	DD_EXPECT_NEAR(t, width, ui_window_slot_size(window, 1), 0.01);
-	DD_EXPECT(t, scroll->scroll.offset.y > 0.0f);
+	DD_EXPECT(t, scroll->scroll.offset.y > 0.0);
 	DD_EXPECT_NEAR(t, 0.0, tree->items.scroll.offset.y, 0.01);
 
 	const double offset = scroll->scroll.offset.y;
@@ -102,7 +101,7 @@ static void check_rail(dd_test* t, rt_sidebar_view* v, ui_window* window, rt_sid
 	const ui_input end = {.kind = UI_IN_KEY_DOWN, .via = UI_VIA_KEY, .key = UI_KEY_END};
 	DD_EXPECT(t, ui_window_input(window, &end));
 	DD_EXPECT_EQ_U64(t, rows[count - 1].key, tree->items.focus);
-	DD_EXPECT_NEAR(t, scroll->scroll.content.height - bounds.height, scroll->scroll.offset.y, 1.0);
+	DD_EXPECT_NEAR(t, scroll->scroll.content.height - (double)bounds.height, scroll->scroll.offset.y, 1.0);
 }
 
 static void should_resize_above_and_scroll_below_the_same_sidebar_rail(rt_test_run* run)
@@ -175,8 +174,7 @@ static void should_resize_above_and_scroll_below_the_same_sidebar_rail_case(dd_t
 static const dd_test_case cases[] = {
 	{"should_start_on_files_with_no_filter", should_start_on_files_with_no_filter_case},
 	{"should_select_the_tab_it_is_given", should_select_the_tab_it_is_given_case},
-	{"should_clear_filters_on_button_press",
-     should_clear_filters_on_button_press_case},
+	{"should_clear_filters_on_button_press", should_clear_filters_on_button_press_case},
 	{"should_resize_above_and_scroll_below_the_same_sidebar_rail",
      should_resize_above_and_scroll_below_the_same_sidebar_rail_case},
 };

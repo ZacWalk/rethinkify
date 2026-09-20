@@ -68,12 +68,15 @@ typedef enum rt_status_id
 	RT_STATUS_MESSAGE,
 	RT_STATUS_CURSOR,
 	RT_STATUS_WRAP,
-	RT_STATUS_CHANGES,
 	RT_STATUS_ZOOM,
 	RT_STATUS_NAVIGATE,
 	RT_STATUS_EDIT,
 	RT_STATUS_MODES,
 	RT_STATUS_COMPACT_MODE,
+	RT_STATUS_LAYOUTS,
+	RT_STATUS_MARKERS,
+	RT_STATUS_INLINE,
+	RT_STATUS_SIDE_BY_SIDE,
 } rt_status_id;
 
 // In order of removal. Widths include any gap lost with the control. A zero compact id means menu access only.
@@ -128,7 +131,10 @@ typedef struct rt_status_view
 	ui_button_state cursor;
 	char cursor_text[32];
 	ui_button_state wrap;
-	ui_button_state changes;
+	ui_box_state layouts;
+	ui_button_state markers;
+	ui_button_state inline_diff;
+	ui_button_state side_by_side;
 	ui_button_state zoom;
 	char zoom_text[16];
 	ui_button_state navigate;

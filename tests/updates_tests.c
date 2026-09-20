@@ -169,14 +169,16 @@ typedef struct update_fixture
 	int32_t status;
 	size_t requests;
 	bool latest_url;
+	bool cancellable;
 } update_fixture;
 
-static dd_status fetch_release(void* ctx, dd_string url, dd_arena* arena, int32_t* status, dd_string* body,
-                               dd_error* error)
+static dd_status fetch_release(void* ctx, dd_string url, const sys_cancel* cancel, dd_arena* arena, int32_t* status,
+                               dd_string* body, dd_error* error)
 {
 	(void)error;
 	update_fixture* f = ctx;
 	++f->requests;
+	f->cancellable = cancel == &rt_state()->jobs.stopping && !sys_cancel_requested(cancel);
 	f->latest_url = dd_string_eq(url,
 	                             dd_string_cstr("https://api.github.com/repos/ZacWalk/rethinkify/releases/latest"));
 	*status = f->status;
@@ -252,6 +254,8 @@ static void should_offer_a_new_release_from_the_startup_job(rt_test_run* run)
 			}
 		}
 		rt_jobs_stop(&app->jobs);
+		rt_test_expect_true(run, f.cancellable,
+		                    dd_string_cstr("the fetch is given the token that stopping the jobs cancels"));
 	}
 	app->shell.self_test = self_test;
 	rt_updates_message_done();

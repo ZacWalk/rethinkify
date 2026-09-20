@@ -78,6 +78,55 @@ static void should_match_gitignore_double_star(rt_test_run* run)
 	rt_ignore_free(&rules);
 }
 
+// Bracket expressions: a set, a range, a negated set (either '!' or '^'), a ']' first as a byte of the set, POSIX classes; a
+// bracket never takes a '/'. A '[' with no ']' is an ordinary byte.
+static void should_match_gitignore_bracket_expressions(rt_test_run* run)
+{
+	rt_test_expect_true(run, rt_ignore_glob(text("[abc].txt"), text("b.txt")), text("a set takes each of its bytes"));
+	rt_test_expect_true(run, !rt_ignore_glob(text("[abc].txt"), text("d.txt")), text("and no other"));
+	rt_test_expect_true(run, rt_ignore_glob(text("file[0-9].log"), text("file7.log")), text("a range takes its bytes"));
+	rt_test_expect_true(run, !rt_ignore_glob(text("file[0-9].log"), text("filex.log")), text("and no byte beyond it"));
+	rt_test_expect_true(run, rt_ignore_glob(text("[A-C]x"), text("bx")), text("a range folds case as the rest does"));
+	rt_test_expect_true(run, rt_ignore_glob(text("[!abc].txt"), text("d.txt")), text("'!' negates a set"));
+	rt_test_expect_true(run, !rt_ignore_glob(text("[!abc].txt"), text("a.txt")),
+	                    text("and a negated set takes no member"));
+	rt_test_expect_true(run, rt_ignore_glob(text("[^abc].txt"), text("z.txt")), text("'^' negates a set too"));
+	rt_test_expect_true(run, rt_ignore_glob(text("[]]x"), text("]x")), text("a ']' first is a byte of the set"));
+	rt_test_expect_true(run, rt_ignore_glob(text("[[:digit:]]"), text("5")), text("a POSIX class takes its bytes"));
+	rt_test_expect_true(run, !rt_ignore_glob(text("[[:digit:]]"), text("a")), text("and no others"));
+	rt_test_expect_true(run, rt_ignore_glob(text("a["), text("a[")), text("a '[' with no ']' is a byte"));
+	rt_test_expect_true(run, !rt_ignore_glob(text("a[/]b"), text("a/b")), text("a bracket never takes a '/'"));
+	rt_test_expect_true(run, rt_ignore_glob(text("\\*.txt"), text("*.txt")), text("a backslash makes '*' a byte"));
+	rt_test_expect_true(run, !rt_ignore_glob(text("\\*.txt"), text("a.txt")), text("so it takes no run"));
+	rt_test_expect_true(run, rt_ignore_glob(text("\\[x]"), text("[x]")), text("an escaped '[' is a byte"));
+}
+
+// Lines keep what git keeps: a backslash escapes a '#' or '!' that would begin a line, a leading space is part of the pattern, and
+// the spaces at the end go unless a backslash escapes them.
+static void should_keep_the_escapes_and_leading_spaces_of_a_gitignore_line(rt_test_run* run)
+{
+	rt_ignore_rules rules = {0};
+	rt_test_expect_true(run,
+	                    rt_ignore_add_text(&rules, text("\\#hash\n\\!bang\n  spaced\nname\\ \ntrail   \n"),
+	                                       ld_string_make(NULL, 0)) == DD_OK,
+	                    text("the lines are read"));
+	rt_test_expect_true(run, rt_ignore_matches(&rules, text("#hash"), false),
+	                    text("an escaped '#' is a name, not a comment"));
+	rt_test_expect_true(run, rt_ignore_matches(&rules, text("!bang"), false),
+	                    text("an escaped '!' is a name, not a negation"));
+	rt_test_expect_true(run, rt_ignore_matches(&rules, text("  spaced"), false),
+	                    text("a leading space is part of the name"));
+	rt_test_expect_true(run, !rt_ignore_matches(&rules, text("spaced"), false),
+	                    text("so the name without it is not ignored"));
+	rt_test_expect_true(run, rt_ignore_matches(&rules, text("name "), false),
+	                    text("an escaped space at the end is kept"));
+	rt_test_expect_true(run, !rt_ignore_matches(&rules, text("name"), false),
+	                    text("so the name without it is not ignored"));
+	rt_test_expect_true(run, rt_ignore_matches(&rules, text("trail"), false),
+	                    text("unescaped trailing spaces are dropped"));
+	rt_ignore_free(&rules);
+}
+
 // The .gitignore files above a folder, read from the root down in the order git reads them: a folder's rule can re-include
 // what the root's dropped, and a root rule applies below the folder it is in.
 static void should_read_the_gitignore_files_above_a_folder_in_order(rt_test_run* run)
@@ -134,6 +183,16 @@ static void should_match_gitignore_double_star_case(dd_test* t)
 	rt_test_case(t, should_match_gitignore_double_star);
 }
 
+static void should_match_gitignore_bracket_expressions_case(dd_test* t)
+{
+	rt_test_case(t, should_match_gitignore_bracket_expressions);
+}
+
+static void should_keep_the_escapes_and_leading_spaces_of_a_gitignore_line_case(dd_test* t)
+{
+	rt_test_case(t, should_keep_the_escapes_and_leading_spaces_of_a_gitignore_line);
+}
+
 static void should_read_the_gitignore_files_above_a_folder_in_order_case(dd_test* t)
 {
 	rt_test_case(t, should_read_the_gitignore_files_above_a_folder_in_order);
@@ -143,7 +202,11 @@ static const dd_test_case cases[] = {
 	{"should_apply_gitignore_rules", should_apply_gitignore_rules_case},
 	{"should_apply_nested_gitignore_relative_to_its_folder", should_apply_nested_gitignore_relative_to_its_folder_case},
 	{"should_match_gitignore_double_star", should_match_gitignore_double_star_case},
-	{"should_read_the_gitignore_files_above_a_folder_in_order", should_read_the_gitignore_files_above_a_folder_in_order_case},
+	{"should_match_gitignore_bracket_expressions", should_match_gitignore_bracket_expressions_case},
+	{"should_keep_the_escapes_and_leading_spaces_of_a_gitignore_line",
+     should_keep_the_escapes_and_leading_spaces_of_a_gitignore_line_case},
+	{"should_read_the_gitignore_files_above_a_folder_in_order",
+     should_read_the_gitignore_files_above_a_folder_in_order_case},
 };
 
 const dd_test_suite rt_gitignore_suite = {"gitignore", cases, sizeof cases / sizeof cases[0]};

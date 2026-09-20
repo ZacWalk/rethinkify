@@ -41,7 +41,7 @@ static const ui_def sidebar_def[] = {
 	{.kind = UI_BUTTON, .id = RT_SIDE_FILTER_CLEAR, .width = 20, .height = 20,
 	 .state = offsetof(rt_sidebar_view, filter_clear), .icon = RT_ICON_CLOSE, .style = UI_BUTTON_ICON,
 	 .flags = UI_NO_FOCUS},
-	{.kind = UI_TREE, .id = RT_SIDE_FILES, .state = offsetof(rt_sidebar_view, files),
+	{.kind = UI_LIST, .id = RT_SIDE_FILES, .style = UI_LIST_TREE, .state = offsetof(rt_sidebar_view, files),
 	 .text = DD_STR("Files"), .flags = UI_SCROLL_CONTENT},
 	// RT_TAB_SEARCH: the query, the mode switch, the count and the results
 	{.kind = UI_COLUMN, .children = 2, .grow = 1},
@@ -60,7 +60,7 @@ static const ui_def sidebar_def[] = {
 	 .style = UI_TEXT_SMALL},
 	{.kind = UI_SCROLL, .children = 1, .id = RT_SIDE_RESULTS_SCROLL, .grow = 1,
 	 .state = offsetof(rt_sidebar_view, results_scroll), .flags = UI_SCROLL_SPLIT_RAIL},
-	{.kind = UI_TREE, .id = RT_SIDE_RESULTS, .state = offsetof(rt_sidebar_view, results),
+	{.kind = UI_LIST, .id = RT_SIDE_RESULTS, .style = UI_LIST_TREE, .state = offsetof(rt_sidebar_view, results),
 	 .text = DD_STR("Search results"), .flags = UI_SCROLL_CONTENT},
 	// RT_TAB_REVIEW: the summary, then the queue
 	{.kind = UI_COLUMN, .children = 2, .grow = 1},
@@ -68,8 +68,18 @@ static const ui_def sidebar_def[] = {
 	 .buffer = offsetof(rt_sidebar_view, review_summary_text), .capacity = sizeof(((rt_sidebar_view*)0)->review_summary_text)},
 	{.kind = UI_SCROLL, .children = 1, .id = RT_SIDE_REVIEW_SCROLL, .grow = 1,
 	 .state = offsetof(rt_sidebar_view, review_scroll), .flags = UI_SCROLL_SPLIT_RAIL},
-	{.kind = UI_TREE, .id = RT_SIDE_REVIEW, .state = offsetof(rt_sidebar_view, review),
+	{.kind = UI_LIST, .id = RT_SIDE_REVIEW, .style = UI_LIST_TREE, .state = offsetof(rt_sidebar_view, review),
 	 .text = DD_STR("Review"), .flags = UI_SCROLL_CONTENT},
+};
+
+enum
+{
+	FILE_TITLE = 2,
+	FILE_BADGE = 3,
+	FILE_ICON = 4,
+	TREE_FIELDS = 7,
+	FILE_ADDED = TREE_FIELDS + 1,
+	FILE_REMOVED,
 };
 
 static const ui_field tree_fields[] = {
@@ -80,9 +90,44 @@ static const ui_field tree_fields[] = {
 	{.use = UI_USE_STATE, .type = UI_TYPE_U8, .at = offsetof(rt_side_record, state)},
 	{.use = UI_USE_DEPTH, .type = UI_TYPE_U32, .at = offsetof(rt_side_record, depth)},
 	{.use = UI_USE_HAS_CHILDREN, .type = UI_TYPE_BOOL, .at = offsetof(rt_side_record, has_children)},
+	{.use = UI_USE_COLUMN, .type = UI_TYPE_STRING, .at = offsetof(rt_side_record, added)},
+	{.use = UI_USE_COLUMN, .type = UI_TYPE_STRING, .at = offsetof(rt_side_record, removed)},
+	{.use = UI_USE_COLOR, .type = UI_TYPE_COLOR, .at = offsetof(rt_side_record, tint)},
 };
 
+static const ui_def file_row[] = {
+	{.kind = UI_ROW, .children = 5, .gap = 4, .align = UI_ALIGN_CENTRE},
+	{.kind = UI_ICON, .field = FILE_ICON},
+	// Give the name the remaining space rather than clipping digits off the counts.
+	{.kind = UI_LABEL, .width = 1, .grow = 1, .field = FILE_TITLE},
+	{.kind = UI_LABEL, .style = UI_TEXT_SMALL, .field = FILE_BADGE},
+	{.kind = UI_LABEL, .style = UI_TEXT_BADGE, .field = FILE_ADDED},
+	{.kind = UI_LABEL, .style = UI_TEXT_ERROR, .field = FILE_REMOVED},
+};
+static const ui_template file_template = {file_row, sizeof file_row / sizeof file_row[0], 0, 0};
+
+static const ui_def change_row[] = {
+	{.kind = UI_ROW, .children = 5, .gap = 8, .pad_y = 3, .align = UI_ALIGN_CENTRE},
+	{.kind = UI_ICON, .field = FILE_ICON},
+	{.kind = UI_LABEL, .field = FILE_TITLE},
+	{.kind = UI_LABEL, .style = UI_TEXT_SMALL, .field = FILE_BADGE},
+	{.kind = UI_LABEL, .style = UI_TEXT_BADGE, .field = FILE_ADDED},
+	{.kind = UI_LABEL, .style = UI_TEXT_ERROR, .field = FILE_REMOVED},
+};
+static const ui_template change_template = {change_row, sizeof change_row / sizeof change_row[0], 0, 0};
+
 // clang-format on
+
+ui_binding rt_file_binding(rt_side_record* rows, uint32_t count)
+{
+	return (ui_binding){.records = rows,
+	                    .count = count,
+	                    .stride = sizeof *rows,
+	                    .fields = tree_fields,
+	                    .field_count = sizeof tree_fields / sizeof tree_fields[0],
+	                    .templates = &change_template,
+	                    .template_count = 1};
+}
 
 static rt_sidebar_view* view_block(void)
 {
@@ -118,10 +163,6 @@ dd_status rt_sidebar_bind(uint32_t id, const rt_side_record* records, uint32_t c
 	case RT_SIDE_REVIEW: slot = 2; break;
 	default: return DD_INVALID_ARGUMENT;
 	}
-	ui_binding binding;
-	memset(&binding, 0, sizeof binding);
-	binding.fields = tree_fields;
-	binding.field_count = (uint32_t)(sizeof tree_fields / sizeof tree_fields[0]);
 	// Keep the old binding live during rebind, even if its source model has already been replaced.
 	dd_arena next;
 	dd_arena_init_growable(&next, rt_alloc(), 16 * 1024);
@@ -132,12 +173,20 @@ dd_status rt_sidebar_bind(uint32_t id, const rt_side_record* records, uint32_t c
 		rows[i] = records[i];
 		if (records[i].title.len != 0) rows[i].title = dd_arena_string(&next, records[i].title);
 		if (records[i].badge.len != 0) rows[i].badge = dd_arena_string(&next, records[i].badge);
-		if (rows[i].title.len != records[i].title.len || rows[i].badge.len != records[i].badge.len)
+		if (records[i].added.len != 0) rows[i].added = dd_arena_string(&next, records[i].added);
+		if (records[i].removed.len != 0) rows[i].removed = dd_arena_string(&next, records[i].removed);
+		if (rows[i].title.len != records[i].title.len || rows[i].badge.len != records[i].badge.len ||
+		    rows[i].added.len != records[i].added.len || rows[i].removed.len != records[i].removed.len)
 			status = DD_NO_MEMORY;
 	}
-	binding.records = rows;
-	binding.count = count;
-	binding.stride = (uint32_t)sizeof(rt_side_record);
+	ui_binding binding = rt_file_binding(rows, count);
+	if (id == RT_SIDE_FILES) binding.templates = &file_template;
+	else
+	{
+		binding.templates = NULL;
+		binding.template_count = 0;
+		binding.field_count = TREE_FIELDS;
+	}
 	if (status == DD_OK) status = ui_bind(&v->view, id, binding);
 	if (status != DD_OK)
 	{

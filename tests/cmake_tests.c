@@ -63,6 +63,22 @@ static bool write_reply_file(rt_test_run* run, const dd_string dir, const char* 
 	return rt_test_write_file(run, path, dd_string_bytes(text(content)));
 }
 
+// The codemodel-v2 query under a build folder, <binary>/.cmake/api/v1/query/codemodel-v2, joined and not made.
+static bool query_of(rt_test_run* run, const dd_string binary_dir, dd_string* query)
+{
+	static const char* const parts[] = {".cmake", "api", "v1", "query", "codemodel-v2"};
+	dd_string path = binary_dir;
+	for (size_t i = 0; i < sizeof parts / sizeof parts[0]; ++i)
+	{
+		if (rt_path_join(rt_test_arena(run), path, text(parts[i]), &path) != DD_OK)
+		{
+			return rt_test_expect_true(run, false, text("the query path joins"));
+		}
+	}
+	*query = path;
+	return true;
+}
+
 static bool write_fake_file_api_reply(rt_test_run* run, const dd_string binary_dir, const char* target_name,
                                       const char* target_type, const char* artifact_rel, const char* config_name)
 {
@@ -298,15 +314,10 @@ static void should_read_cmake_file_api_targets_and_includes(rt_test_run* run)
 	}
 
 	rt_test_expect_true(run, rt_cmake_ensure_file_api_query(bin), text("File API query written"));
-	dd_string query = bin;
-	static const char* const query_parts[] = {".cmake", "api", "v1", "query", "codemodel-v2"};
-	for (size_t i = 0; i < sizeof query_parts / sizeof query_parts[0]; ++i)
+	dd_string query = {0};
+	if (!query_of(run, bin, &query))
 	{
-		if (rt_path_join(arena, query, text(query_parts[i]), &query) != DD_OK)
-		{
-			(void)rt_test_expect_true(run, false, text("the query path joins"));
-			return;
-		}
+		return;
 	}
 	rt_test_expect_true(run, rt_cmake_path_exists(query), text("codemodel-v2 query exists"));
 
@@ -370,9 +381,44 @@ static void should_read_cmake_file_api_targets_and_includes_case(dd_test* t)
 	rt_test_case(t, should_read_cmake_file_api_targets_and_includes);
 }
 
+// A build folder not made yet gets the query and its folders in one call, and a second call finds the query written.
+static void should_write_the_file_api_query_into_a_build_folder_not_made_yet(rt_test_run* run)
+{
+	dd_string marker = {0};
+	if (!rt_test_file(run, text("marker.txt"), &marker))
+	{
+		return;
+	}
+	dd_string build = {0};
+	dd_string bin = {0};
+	if (rt_path_join(rt_test_arena(run), rt_path_parent(marker), text("build"), &build) != DD_OK ||
+	    rt_path_join(rt_test_arena(run), build, text("fresh"), &bin) != DD_OK)
+	{
+		(void)rt_test_expect_true(run, false, text("the build folder path joins"));
+		return;
+	}
+	rt_test_expect_true(run, !rt_cmake_path_exists(bin), text("the build folder is not made yet"));
+	rt_test_expect_true(run, rt_cmake_ensure_file_api_query(bin), text("the query is written with its folders made"));
+	dd_string query = {0};
+	if (!query_of(run, bin, &query))
+	{
+		return;
+	}
+	rt_test_expect_true(run, rt_cmake_path_exists(query), text("the codemodel-v2 query exists"));
+	rt_test_expect_true(run, rt_cmake_ensure_file_api_query(bin) && rt_cmake_path_exists(query),
+	                    text("a second call finds the query written"));
+}
+
+static void should_write_the_file_api_query_into_a_build_folder_not_made_yet_case(dd_test* t)
+{
+	rt_test_case(t, should_write_the_file_api_query_into_a_build_folder_not_made_yet);
+}
+
 static const dd_test_case cases[] = {
 	{"should_parse_cmake_presets_and_conditions", should_parse_cmake_presets_and_conditions_case},
 	{"should_read_cmake_file_api_targets_and_includes", should_read_cmake_file_api_targets_and_includes_case},
+	{"should_write_the_file_api_query_into_a_build_folder_not_made_yet",
+     should_write_the_file_api_query_into_a_build_folder_not_made_yet_case},
 };
 
 const dd_test_suite rt_cmake_suite = {"cmake", cases, sizeof cases / sizeof cases[0]};

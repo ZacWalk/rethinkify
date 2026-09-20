@@ -1001,14 +1001,16 @@ static void sort_trigrams(rt_rindex_trigram_pair* pairs, size_t count, dd_arena*
 	rt_rindex_trigram_pair* tmp = count >= bins
 	                                  ? dd_arena_array(scratch, count, sizeof *tmp, _Alignof(rt_rindex_trigram_pair))
 	                                  : NULL;
-	if (tmp == NULL)
+	size_t* next = tmp != NULL ? dd_arena_array(scratch, bins, sizeof *next, _Alignof(size_t)) : NULL;
+	if (next == NULL)
 	{
+		dd_arena_restore(scratch, mark);
 		rt_sort(pairs, count, sizeof *pairs, compare_trigram_pairs);
 		return;
 	}
 	for (unsigned shift = 0; shift < 24; shift += bits)
 	{
-		size_t next[bins] = {0};
+		memset(next, 0, bins * sizeof *next);
 		const rt_rindex_trigram_pair* from = shift == 0 ? pairs : tmp;
 		rt_rindex_trigram_pair* to = shift == 0 ? tmp : pairs;
 		for (size_t i = 0; i < count; ++i) ++next[(from[i].key >> shift) & (bins - 1u)];
@@ -1263,13 +1265,12 @@ void rt_rindex_builder_free(rt_rindex_builder* builder)
 
 rt_input* rt_rindex_input(void)
 {
-	rt_rindex_state* state = &rt_state()->rindex;
-	if (state->input == NULL)
-	{
-		// No build has landed: the first version holds the state's reference, and its block is null (an empty index).
-		rt_input_init(&state->versions[0], NULL);
-		state->input = &state->versions[0];
-	}
+	rt_app* app = rt_state();
+	rt_rindex_state* state = &app->rindex;
+	if (state->generation == 0 || state->published != state->generation || state->paired_index == 0 ||
+	    state->paired_index != app->index.generation || state->paired_index != app->index.published ||
+	    app->index.input == NULL || app->index.input->block == NULL)
+		return NULL;
 	return state->input;
 }
 
@@ -1331,6 +1332,7 @@ dd_status rt_rindex_build(rt_source_view sources)
 	job->builder = &state->builder;
 
 	const rt_ticket ticket = rt_job_begin(&app->jobs, RT_JOB_REVERSE);
+	state->paired_index = 0;
 	state->generation = ticket.generation;
 	const dd_status status = rt_job_run_input(&app->jobs, ticket, &job->input, rindex_job_work, job);
 	if (status != DD_OK)
@@ -1373,6 +1375,7 @@ void rt_rindex_job_done(rt_ticket ticket, const dd_block* result)
 	rt_input_init(slot, result);
 	rt_input* previous = state->input;
 	state->input = slot;
+	state->published = ticket.generation;
 	if (previous != NULL)
 	{
 		rt_input_release(previous);

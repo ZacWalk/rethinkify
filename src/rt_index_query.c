@@ -12,6 +12,7 @@
 #include "rt_index.h"
 
 #include "rt_app.h"
+#include "rt_path.h"
 
 #include <string.h>
 
@@ -98,7 +99,8 @@ static bool block_name_id(const dd_block* b, const rt_index_head* h, const dd_st
 	return false;
 }
 
-// The position of the file with path, by binary search over the block's paths in byte order; false when none has it.
+// The position of the file with path, by binary search over the block's paths in rt_path_compare order (case-insensitive
+// on Windows and macOS); false when none has it.
 static bool block_path_position(const dd_block* b, const rt_index_head* h, const dd_string path, uint32_t* file)
 {
 	size_t n = 0;
@@ -110,7 +112,7 @@ static bool block_path_position(const dd_block* b, const rt_index_head* h, const
 	{
 		const size_t mid = lo + (hi - lo) / 2;
 		const uint32_t position = order[mid];
-		const int32_t c = compare_text(block_path(b, h, position), path);
+		const int32_t c = rt_path_compare(block_path(b, h, position), path);
 		if (c == 0)
 		{
 			*file = position;

@@ -86,6 +86,8 @@ enum
 	RT_SEARCH_TICK_MS = 25,
 	RT_REVIEW_DEBOUNCE_MS = 350,
 	RT_REVIEW_TICK_MS = 100,
+	// Explore's model waits for a job slot that is still held, and is asked again every tick until one is free.
+	RT_EXPLORE_RETRY_TICK_MS = 100,
 };
 
 #endif

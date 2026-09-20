@@ -15,9 +15,11 @@
 #include "rt_test_support.h"
 
 #include "rt_alloc.h"
+#include "rt_app.h"
 #include "rt_code.h"
 #include "rt_git.h"
 #include "rt_index.h"
+#include "rt_job.h"
 #include "rt_path.h"
 
 #include "libdesktop/sys/transfer.h"
@@ -889,6 +891,41 @@ static void should_write_the_agent_documents_over_a_model(rt_test_run* run)
 
 // ---- The suite ----------------------------------------------------------------------------------------------------------
 
+// A refresh that the job queue cannot take yet stays wanted: while its slot is still held, a refresh and a timer tick both leave it
+// due, and hiding Explore drops it, so nothing is built for a view that is not shown.
+static void should_keep_a_refused_explore_build_wanted_until_explore_hides(rt_test_run* run)
+{
+	rt_app* app = rt_state();
+	rt_explore_state* s = &app->explore;
+	const bool saved_shown = s->shown;
+	const dd_string saved_root = app->workspace.root;
+	rt_explore_slot* slot = &s->slots[s->started % RT_JOB_QUEUE_MAX];
+	rt_input* saved_index = slot->index;
+	rt_input held;
+	memset(&held, 0, sizeof held);
+
+	app->workspace.root = dd_string_cstr("workspace");
+	s->shown = true;
+	s->build_wanted = false;
+	slot->index = &held; // the slot holds an index until its delivery is handled, so the build is refused
+	const uint32_t started = s->started;
+	rt_explore_refresh();
+	rt_test_expect_true(run, s->build_wanted && s->started == started,
+	                    dd_string_cstr("a refresh its slot refuses stays wanted, and no build starts"));
+	rt_explore_timer();
+	rt_test_expect_true(run, s->build_wanted && s->started == started,
+	                    dd_string_cstr("the timer asks again, and a held slot still refuses it"));
+	rt_explore_refresh();
+	rt_test_expect_true(run, s->build_wanted && s->started == started,
+	                    dd_string_cstr("repeated refreshes wait for the one build"));
+	rt_explore_show(false);
+	rt_test_expect_true(run, !s->build_wanted && !s->shown, dd_string_cstr("hiding Explore drops the wanted build"));
+
+	slot->index = saved_index;
+	s->shown = saved_shown;
+	app->workspace.root = saved_root;
+}
+
 static void should_build_explore_model_and_cull_large_treemap_case(dd_test* t)
 {
 	rt_test_case(t, should_build_explore_model_and_cull_large_treemap);
@@ -939,6 +976,11 @@ static void should_write_the_agent_documents_over_a_model_case(dd_test* t)
 	rt_test_case(t, should_write_the_agent_documents_over_a_model);
 }
 
+static void should_keep_a_refused_explore_build_wanted_until_explore_hides_case(dd_test* t)
+{
+	rt_test_case(t, should_keep_a_refused_explore_build_wanted_until_explore_hides);
+}
+
 static const dd_test_case cases[] = {
 	{"should_build_explore_model_and_cull_large_treemap", should_build_explore_model_and_cull_large_treemap_case},
 	{"should_prioritize_code_and_polyglot_graphs_in_explore", should_prioritize_code_and_polyglot_graphs_in_explore_case},
@@ -951,6 +993,8 @@ static const dd_test_case cases[] = {
 	{"should_resolve_rust_modules_within_their_crate", should_resolve_rust_modules_within_their_crate_case},
 	{"should_pack_and_read_back_the_explore_request", should_pack_and_read_back_the_explore_request_case},
 	{"should_write_the_agent_documents_over_a_model", should_write_the_agent_documents_over_a_model_case},
+	{"should_keep_a_refused_explore_build_wanted_until_explore_hides",
+     should_keep_a_refused_explore_build_wanted_until_explore_hides_case},
 };
 
 const dd_test_suite rt_explore_suite = {"explore", cases, sizeof cases / sizeof cases[0]};

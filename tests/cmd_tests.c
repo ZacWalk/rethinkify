@@ -117,6 +117,29 @@ static void should_leave_an_id_outside_the_table_alone(rt_test_run* run)
 	rt_test_expect_true(run, !rt_cmd_run_id(UI_CMD_MORE), dd_string_cstr("an unowned built-in id is not run"));
 }
 
+static void should_save_turning_crash_reports_off_at_once(rt_test_run* run)
+{
+	rt_app* app = rt_state();
+	sys_settings* original = app->ini;
+	const bool before = app->settings.send_crash_reports;
+	const sys_settings_config config = {.max_entries = 64, .max_bytes = 4096};
+	const dd_slice_u8 storage = dd_arena_bytes(rt_test_arena(run), sys_settings_size(&config));
+	sys_settings* ini = NULL;
+	if (!rt_test_expect_true(run, sys_settings_open_overlay(storage, &config, NULL, &ini) == DD_OK,
+	                         dd_string_cstr("private settings")))
+		return;
+	app->ini = ini;
+	app->settings.send_crash_reports = true;
+	rt_test_expect_true(run, rt_cmd_run(RT_CMD_HELP_SEND_CRASH_REPORTS), dd_string_cstr("the command runs"));
+	bool on = true;
+	rt_test_expect_true(run,
+	                    sys_settings_get_bool(ini, dd_string_cstr("Help"), dd_string_cstr("SendCrashReports"), &on) &&
+	                        !on,
+	                    dd_string_cstr("the choice is in the store before the window closes"));
+	app->ini = original;
+	app->settings.send_crash_reports = before;
+}
+
 static void should_keep_every_binding_unique_case(dd_test* t)
 {
 	rt_test_case(t, should_keep_every_binding_unique);
@@ -132,10 +155,16 @@ static void should_leave_an_id_outside_the_table_alone_case(dd_test* t)
 	rt_test_case(t, should_leave_an_id_outside_the_table_alone);
 }
 
+static void should_save_turning_crash_reports_off_at_once_case(dd_test* t)
+{
+	rt_test_case(t, should_save_turning_crash_reports_off_at_once);
+}
+
 static const dd_test_case cases[] = {
 	{"should_keep_every_binding_unique", should_keep_every_binding_unique_case},
 	{"should_name_every_row_uniquely", should_name_every_row_uniquely_case},
 	{"should_leave_an_id_outside_the_table_alone", should_leave_an_id_outside_the_table_alone_case},
+	{"should_save_turning_crash_reports_off_at_once", should_save_turning_crash_reports_off_at_once_case},
 };
 
 const dd_test_suite rt_cmd_suite = {"cmd", cases, sizeof cases / sizeof cases[0]};

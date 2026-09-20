@@ -1123,7 +1123,10 @@ static bool try_cmake(pj_context* ctx, pj_folder* f, rt_project* p)
 		test_step = text_done(&t);
 	}
 
-	// What a configure wrote: the File API targets of the build folder, for the Run that launches the executable.
+	// What a configure wrote: the File API targets of the build folder, for the Run that launches the executable. A configure
+	// writes its replies only where the query is, so the query goes into a build folder that has none. Opening a folder never
+	// makes a build folder, so a project's first configure runs without it.
+	if (rt_cmake_path_exists(binary)) (void)rt_cmake_ensure_file_api_query(binary);
 	const rt_cmake_target* targets = NULL;
 	size_t target_count = 0;
 	(void)rt_cmake_read_targets(binary, configuration, ctx->arena, &targets, &target_count);

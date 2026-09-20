@@ -65,11 +65,15 @@ typedef struct rt_side_record
 	uint64_t key;
 	dd_string title;
 	dd_string badge; // the trailing marks: git's counts and letter, a hit count, the findings
+	dd_string added;
+	dd_string removed;
+	ui_color tint;
 	uint32_t depth;
 	uint32_t icon;
 	uint8_t state; // UI_ITEM_*: the control's, written again from the module's selection at each bind
 	uint8_t has_children;
-	uint8_t reserved[6];
+	bool deleted;
+	uint8_t reserved[5];
 } rt_side_record;
 
 // The sidebar view's block: ui_view first, then each control's state and buffers.
@@ -84,7 +88,7 @@ typedef struct rt_sidebar_view
 	ui_label_state filter_label;
 	char filter_text[RT_SIDE_LINE];
 	ui_button_state filter_clear;
-	ui_tree_state files;
+	ui_list_state files;
 	ui_edit_state query;
 	char query_text[RT_SIDE_QUERY_TEXT];
 	char query_undo[RT_SIDE_QUERY_TEXT];
@@ -92,11 +96,11 @@ typedef struct rt_sidebar_view
 	ui_label_state search_count;
 	char search_count_text[RT_SIDE_LINE];
 	ui_scroll_state results_scroll;
-	ui_tree_state results;
+	ui_list_state results;
 	ui_label_state review_summary;
 	char review_summary_text[RT_SIDE_LINE];
 	ui_scroll_state review_scroll;
-	ui_tree_state review;
+	ui_list_state review;
 } rt_sidebar_view;
 
 // The sidebar state (rt_app.sidebar).
@@ -147,6 +151,7 @@ void rt_sidebar_sync(uint32_t bits);
 // shown.
 // Copies rows and strings for the control to borrow. If requested, bound receives the mutable rows until the next bind.
 dd_status rt_sidebar_bind(uint32_t id, const rt_side_record* records, uint32_t count, rt_side_record** bound);
+ui_binding rt_file_binding(rt_side_record* rows, uint32_t count);
 
 // The state byte of a record at a bind (UI_ITEM_*): selected, focused (the cursor) and open.
 uint8_t rt_sidebar_item_state(bool selected, bool focused, bool open);

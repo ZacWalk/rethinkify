@@ -25,6 +25,7 @@
 #include "libdesktop/platform/clipboard.h"
 #include "libdesktop/platform/window.h"
 #include "libdesktop/sys/info.h"
+#include "libdesktop/sys/log.h"
 #include "libdesktop/ui/agent.h"
 
 #include <stdio.h>
@@ -647,23 +648,6 @@ static bool inline_edit_focus(void)
 	return focus == RT_FOCUS_LIST || focus == RT_FOCUS_ADDRESS;
 }
 
-// The file or folder the file commands act on (C++ target_item): the browser's selected row while the list has the focus,
-// else the active document, when its path is saved.
-static bool target_of(dd_string* path, bool* folder)
-{
-	dd_string selected = {0};
-	bool selected_folder = false;
-	if (rt_state()->flow.focus == RT_FOCUS_LIST && rt_tree_target(&selected, &selected_folder) && selected.len > 0)
-	{
-		*path = selected;
-		*folder = selected_folder;
-		return true;
-	}
-	*path = active_path();
-	*folder = false;
-	return saved_path(*path);
-}
-
 // C++ can_find_in_document: the active document is shown as text, with no changes in its place.
 static bool can_find_in_document(const rt_doc* doc)
 {
@@ -715,7 +699,7 @@ static bool can_show_changes(void)
 	dd_string path = {0};
 	bool folder = false;
 	rt_repo repo = {0};
-	return target_of(&path, &folder) && !folder && rt_workspace_repo_of(path, &repo) && repo.git;
+	return rt_tree_command_target(&path, &folder) && !folder && rt_workspace_repo_of(path, &repo) && repo.git;
 }
 
 // True when the workspace holds a repository with git (C++ the repositories' git flags).
@@ -733,7 +717,7 @@ static dd_string console_folder(void)
 {
 	dd_string path = {0};
 	bool folder = false;
-	if (!target_of(&path, &folder)) return rt_flow_root();
+	if (!rt_tree_command_target(&path, &folder)) return rt_flow_root();
 	return folder ? path : rt_path_parent(path);
 }
 
@@ -839,7 +823,7 @@ static bool command_enabled(uint32_t index)
 	{
 		dd_string path = {0};
 		bool folder = false;
-		return target_of(&path, &folder);
+		return rt_tree_command_target(&path, &folder);
 	}
 	default: return true;
 	}
@@ -979,13 +963,12 @@ static void toggle_changes(void)
 {
 	dd_string path = {0};
 	bool folder = false;
-	const bool target = target_of(&path, &folder);
+	const bool target = rt_tree_command_target(&path, &folder);
 	const bool back_to_editor = rt_state()->flow.focus != RT_FOCUS_LIST ||
 	                            (target && rt_path_compare(path, active_path()) == 0);
 	if (rt_state()->changes.shown && !rt_state()->changes.against_disk && back_to_editor)
 	{
-		rt_flow_record();
-		rt_changes_close();
+		rt_changes_set_markers(true);
 	}
 	else if (target && !folder)
 	{
@@ -1027,10 +1010,22 @@ static void copy_prompt(void)
 	dd_arena_free(&arena);
 }
 
-// Help > Send Crash Reports (C++ set_send_crash_reports): the setting is kept and saved, and the message says what follows.
+// Help > Send Crash Reports (C++ set_send_crash_reports): the setting is kept and saved at once, since the next start
+// reads it to decide whether to send what a crash leaves, and the message says what follows.
 static void set_send_crash_reports(bool on)
 {
-	rt_state()->settings.send_crash_reports = on;
+	rt_app* app = rt_state();
+	app->settings.send_crash_reports = on;
+	if (app->ini != NULL)
+	{
+		sys_settings_begin(app->ini);
+		const bool set = rt_settings_save_send_crash_reports(app->ini, on);
+		dd_error error = {0};
+		const dd_status status = sys_settings_commit(app->ini, &error);
+		if (!set || status != DD_OK)
+			sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("Save SendCrashReports"),
+			              dd_status_name(set ? status : DD_IO));
+	}
 	rt_chrome_set_message(
 		on ? dd_string_cstr("A crash will be reported to diffractor.com by the start after it, so it can be fixed.")
 		   : dd_string_cstr("Crash reports are no longer sent."));
@@ -1147,7 +1142,7 @@ static void run_command(uint32_t index)
 	case RT_CMD_FILE_SAVE_AS: rt_flow_show_save_as(); break;
 	case RT_CMD_FILE_SAVE_ALL: (void)rt_flow_save_all(); break;
 	case RT_CMD_FILE_COMPARE_DISK:
-		if (changes && against_disk) rt_changes_close();
+		if (changes && against_disk) rt_changes_set_markers(true);
 		else if (doc) (void)rt_changes_show(rt_doc_path(doc), true);
 		break;
 	case RT_CMD_FILE_RELOAD: (void)rt_flow_reload_active(); break;

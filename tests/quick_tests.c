@@ -194,6 +194,63 @@ static void should_find_files_by_name_in_their_folders(rt_test_run* run)
 	rt_quick_free();
 }
 
+// The folder picker's '..' row goes to the folder above the one the text names, and stores that folder's path: the workspace for a
+// folder one level below it, and the text it shows is the folder's own text.
+static void should_store_the_parent_folder_on_the_up_row(rt_test_run* run)
+{
+	rt_app* app = rt_state();
+	const dd_string saved_root = app->flow.root;
+	const dd_string root = dd_string_cstr("workspace");
+	app->flow.root = root;
+	const rt_workspace_entry entries[] = {
+		{.path = DD_STR("src"),
+	     .name = DD_STR("src"),
+	     .repo = RT_WORKSPACE_NO_REPO,
+	     .flags = RT_WORKSPACE_ENTRY_FOLDER,
+	     .below = 1},
+		{.path = DD_STR("src/net"),
+	     .name = DD_STR("net"),
+	     .repo = RT_WORKSPACE_NO_REPO,
+	     .flags = RT_WORKSPACE_ENTRY_FOLDER},
+	};
+	const dd_block* listing = NULL;
+	if (set_listing(run, entries, sizeof entries / sizeof entries[0], &listing))
+	{
+		dd_string src = {0};
+		(void)rt_path_join(rt_test_arena(run), root, dd_string_cstr("src"), &src);
+		(void)rt_quick_query(RT_PREFIX_FOLDER_PICK, dd_string_cstr("src/net/"), root, 1);
+		size_t count = 0;
+		const rt_quick_row* rows = rt_quick_rows(&count);
+		const rt_quick_row* up = NULL;
+		for (size_t i = 0; i < count && up == NULL; ++i)
+			if (dd_string_eq(rt_quick_text(rows[i].label), dd_string_cstr(".."))) up = &rows[i];
+		if (rt_test_expect_true(run, up != NULL, dd_string_cstr("a '..' row is offered below a typed folder")))
+		{
+			rt_test_expect_true(run, up->kind == RT_QUICK_FOLDER_ENTRY && up->target != 0,
+			                    dd_string_cstr("it is a folder entry that the box browses to"));
+			rt_test_expect_equal_string(run, src, rt_quick_text(up->path),
+			                            dd_string_cstr("it stores the folder above the typed one"));
+			rt_test_expect_equal_string(run, dd_string_cstr("src/"), rt_quick_text(up->edit_text),
+			                            dd_string_cstr("and the box shows that folder's text"));
+		}
+		(void)rt_quick_query(RT_PREFIX_FOLDER_PICK, dd_string_cstr("src/"), root, 2);
+		rows = rt_quick_rows(&count);
+		up = NULL;
+		for (size_t i = 0; i < count && up == NULL; ++i)
+			if (dd_string_eq(rt_quick_text(rows[i].label), dd_string_cstr(".."))) up = &rows[i];
+		if (rt_test_expect_true(run, up != NULL, dd_string_cstr("a '..' row is offered below the workspace's folder")))
+		{
+			rt_test_expect_equal_string(run, root, rt_quick_text(up->path),
+			                            dd_string_cstr("the folder above one level down is the workspace"));
+			rt_test_expect_equal_size(run, 0, rt_quick_text(up->edit_text).len,
+			                          dd_string_cstr("the box shows the workspace's own text, which is empty"));
+		}
+	}
+	rt_workspace_set_files(NULL);
+	app->flow.root = saved_root;
+	rt_quick_free();
+}
+
 // An allocator that keeps the one block given back to it and hands it out again for the next request of its size, as a
 // heap may: a listing made after one is freed can be given the freed one's address.
 typedef struct reuse_alloc
@@ -279,6 +336,11 @@ static void should_catalog_a_new_listing_at_an_old_address_case(dd_test* t)
 	rt_test_case(t, should_catalog_a_new_listing_at_an_old_address);
 }
 
+static void should_store_the_parent_folder_on_the_up_row_case(dd_test* t)
+{
+	rt_test_case(t, should_store_the_parent_folder_on_the_up_row);
+}
+
 static void should_list_the_menu_commands_in_the_palette_case(dd_test* t)
 {
 	rt_test_case(t, should_list_the_menu_commands_in_the_palette);
@@ -289,6 +351,7 @@ static const dd_test_case cases[] = {
 	{"should_list_the_menu_commands_in_the_palette", should_list_the_menu_commands_in_the_palette_case},
 	{"should_find_files_by_name_in_their_folders", should_find_files_by_name_in_their_folders_case},
 	{"should_catalog_a_new_listing_at_an_old_address", should_catalog_a_new_listing_at_an_old_address_case},
+	{"should_store_the_parent_folder_on_the_up_row", should_store_the_parent_folder_on_the_up_row_case},
 };
 
 const dd_test_suite rt_quick_suite = {"quick", cases, sizeof cases / sizeof cases[0]};

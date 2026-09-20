@@ -19,8 +19,13 @@ def check_navigation(session, check, source, markdown):
     state = session.call("status", {}, check=True)["structuredContent"]
     check(state.get("view") == "text" and state.get("mode") == "edit", "Edit shows Markdown source")
     session.call("press", {"view": "status", "name": "Navigate"}, check=True)
+    bar = session.call("snapshot", {"view": "status"}, check=True)["structuredContent"]["nodes"]
+    if any(n["name"] == "Markers" for n in bar):
+        session.call("press", {"view": "status", "name": "Markers"}, check=True)
+    session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
     state = session.call("status", {}, check=True)["structuredContent"]
-    check(state.get("view") == "markdown" and state.get("mode") == "navigate", "Navigate renders Markdown")
+    check(state.get("view") == "markdown" and state.get("mode") == "navigate",
+          f"Navigate renders Markdown ({state.get('view')}, {state.get('mode')})")
 
     def follow(line, column):
         session.call("open", {"path": source, "line": line, "column": column, "wait_s": 2}, timeout=10, check=True)
@@ -130,6 +135,54 @@ def check_document_views(session, check, scope_file, csv_file, malformed_csv):
         check(read["cursor"]["line"] == 1 and "sticky_scope" not in state,
               "Pressing the sticky declaration jumps to its source and hides the strip")
         check(visible_code() == before, "Hiding scope restores the same view of the top of the file")
+
+
+def check_folder_changes(session, check, second):
+    def nodes(view):
+        return session.call("snapshot", {"view": view}, check=True)["structuredContent"]["nodes"]
+
+    def first(view, role):
+        control = next(n for n in nodes(view) if n["role"] == role)
+        session.call("act", {"action": "focus", "view": view, "id": control["id"]}, check=True)
+        session.call("keys", {"keys": ["home"]}, check=True)
+        session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+
+    if session.call("status", {}, check=True)["structuredContent"]["mode"] != "navigate":
+        session.call("run_command", {"command": "view_navigate_mode"}, check=True)
+    side = nodes("sidebar")
+    tabs = next(n for n in side if n["role"] == "tab_list")
+    files = next(n for n in side if n["role"] == "tab" and n["name"] == "Files")
+    session.call("act", {"action": "select", "view": "sidebar", "id": tabs["id"], "value": files["value"]},
+                 check=True)
+    first("sidebar", "tree")
+    items = [n for n in nodes("documents") if n["role"] == "list_item"]
+    check([n["name"] for n in items] == [second.name] and "+1" in items[0]["text"] and "−1" in items[0]["text"],
+          "The project root lists only changed files with both line counts")
+    if items:
+        first("documents", "list")
+        check(session.call("status", {}, check=True)["structuredContent"]["document"] == str(second),
+              "Selecting a changed file opens the working document")
+        for button in ("Inline", "Side by side", "Edit", "Navigate", "Markers"):
+            session.call("press", {"view": "status", "name": button}, check=True)
+            session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+            bar = nodes("status")
+            state = session.call("status", {}, check=True)["structuredContent"]
+            layouts = [n for n in bar if n["name"] in ("Markers", "Inline", "Side by side")]
+            if button == "Edit":
+                check(state["mode"] == "edit" and not layouts and state["view"] != "changes",
+                      "Edit keeps the source and hides the Navigate layouts")
+                continue
+            selected = [n["name"] for n in layouts if n["state"] & 0x10]
+            check(state["mode"] == "navigate" and selected == ["Side by side" if button == "Navigate" else button],
+                  f"Navigate keeps the selected layout ({selected})")
+            if button != "Markers":
+                check(any("against HEAD" in n.get("text", "") + n["name"] for n in bar),
+                      f"{button} shows the working document against HEAD")
+            else:
+                check(state["view"] != "changes", "Markers restores the normal source view")
+        session.call("run_command", {"command": "nav_back"}, check=True)
+        check(session.call("status", {}, check=True)["structuredContent"]["view"] == "folder changes",
+              "Back restores the folder changes")
 
 
 def check_sidebar_scroll(session, check, folder):
@@ -334,6 +387,8 @@ def main():
             deleted.unlink()
             emptied.write_text("", encoding="utf-8")
             second = Path(other, "second.c")
+            Path(other, "dd.ps1").write_text("# project\n", encoding="utf-8")
+            Path(other, "dd").write_text("# project\n", encoding="utf-8")
             second.write_text("int second;\n", encoding="utf-8")
             run_git(other, "init", "-q")
             run_git(other, "add", "-A")
@@ -355,7 +410,7 @@ def main():
                 check(expected.issubset(tools), f"rethinkify tools offered ({sorted(expected & tools)})")
 
                 title = session.call("snapshot", {"view": "title"}, check=True)["structuredContent"]["nodes"]
-                check(any(n["role"] == "image" and n["name"] == "Rethinkify" for n in title),
+                check(any(n["role"] == "image" and n["name"] == "Rethinkify: Recent workspaces" for n in title),
                       "The title bar exposes Rethinkify's icon")
                 title_tabs = {n["name"]: n for n in title if n["role"] == "tab"}
                 check(set(title_tabs) == {"Navigate", "History"} and title_tabs["Navigate"]["state"] & 0x40,
@@ -429,6 +484,8 @@ def main():
 
                 if git:
                     repo = gs["repositories"][0]
+                    # The compact status bar hides the repository label first.
+                    session.call("resize_window", {"width": 1440, "height": 800}, check=True)
                     status_nodes = session.call("snapshot", {"view": "status"}, check=True)["structuredContent"]["nodes"]
                     check(any(n["role"] == "text" and repo["name"] in n["name"] and repo["branch"] in n["name"]
                               for n in status_nodes), "The current repository and branch are plain status text")
@@ -468,6 +525,12 @@ def main():
                     check(any("deleted.c: +1 \u22120 against the checkpoint" in (n.get("text", "") + n["name"])
                               for n in nodes), "Changes shows the restored file added against the checkpoint")
                     session.call("run_command", {"command": "git_show_changes"}, check=True)
+
+                    session.call("press", {"view": "status", "name": "Inline"}, check=True)
+                    session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+                    check(session.call("status", {}, check=True)["structuredContent"]["view"] != "changes",
+                          "Navigate keeps a HEAD-identical file in source view despite a review checkpoint")
+                    session.call("press", {"view": "status", "name": "Markers"}, check=True)
 
                 # 6. Projects found from manifests.
                 pj = session.call("projects", {}, check=True)["structuredContent"]
@@ -546,6 +609,13 @@ def main():
                           and "Handle the error" not in prompt
                           and [f["rel_path"] for f in rv["files"]] == ["second.c"],
                           "A workspace switch drops its old checkpoint, notes and queued review")
+                    check_folder_changes(session, check, second)
+                    session.call("press", {"view": "title", "name": "Rethinkify: Recent workspaces"}, check=True)
+                    session.call("keys", {"keys": ["home", "down", "enter"]}, check=True)
+                    session.call("wait_until_idle", {"timeout_ms": 10000}, check=True)
+                    state = session.call("status", {}, check=True)["structuredContent"]
+                    check(Path(state["folder"]).resolve() == Path(root).resolve(),
+                          "The app icon opens the previous workspace from the recent list")
 
                 check_sidebar_scroll(session, check, Path(temp, "sidebar-scroll"))
                 code = session.close()

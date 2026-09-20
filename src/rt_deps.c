@@ -1602,11 +1602,16 @@ dd_status rt_deps_parse_registry(rt_deps_ecosystem ecosystem, int32_t status, dd
 	}
 	else
 	{
-		v.checked = true;
-		v.exists = true;
+		// A 200 that is not a JSON object, such as a captive portal's page, is no package record: it is not a verdict
 		const txt_json* doc = parse_object(strip_bom(body));
-		if (doc != NULL)
+		if (doc == NULL)
 		{
+			v.error = copy_text(arena, dd_string_cstr("the answer is not a package record"));
+		}
+		else
+		{
+			v.checked = true;
+			v.exists = true;
 			read_registry_document(ecosystem, doc, &v);
 			rt_json_free(doc);
 		}
@@ -1639,7 +1644,8 @@ static void check_one(rt_deps_ecosystem ecosystem, dd_string name, dd_arena* are
 	dd_string body = none();
 	dd_error error;
 	memset(&error, 0, sizeof error);
-	if (seams->fetch_text(seams->ctx, url, arena, &status, &body, &error) != DD_OK) status = 0;
+	if (seams->fetch_text(seams->ctx, url, &rt_state()->jobs.stopping, arena, &status, &body, &error) != DD_OK)
+		status = 0;
 	(void)rt_deps_parse_registry(ecosystem, status, body, arena, out);
 	if (status == 0)
 	{

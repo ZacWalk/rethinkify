@@ -118,9 +118,13 @@ dd_status rt_git_status_arguments(const dd_string repo, dd_arena* arena, dd_slic
 {
 	arglist a = {arena, NULL, 0, 0, DD_OK};
 	read_only_prefix(&a, repo);
+	// A rename is a deletion and an addition, as numstat counts it (rt_git_numstat_arguments' --no-renames), so both runs agree
+	arg_lit(&a, "-c");
+	arg_lit(&a, "status.renames=false");
 	arg_lit(&a, "status");
 	arg_lit(&a, "--porcelain=v2");
 	arg_lit(&a, "--branch");
+	arg_lit(&a, "--untracked-files=all");
 	return finish_args(&a, args);
 }
 

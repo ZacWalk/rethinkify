@@ -175,7 +175,9 @@ A manifest's new dependencies are findings of their own (`dependency_added`, inf
 With Review > Check New Dependencies Online on - it is off by default, and kept as `Review/CheckDependenciesOnline` -
 each new package's registry is asked once a session: crates.io, npm, PyPI or NuGet (`rt_deps_check`). vcpkg, CMake
 and dd dependencies are reported, never checked. `dependency_unverified` is a warning where the registry does not list
-the package or first published it less than 30 days before, and a caution where it has fewer than 1000 downloads.
+the package or first published it less than 30 days before, and a caution where it has fewer than 1000 downloads. A
+registry answer of 200 that is not a JSON package record (a captive portal's or a proxy's HTML page, say) is no answer:
+the package is neither found nor listed as missing, and no finding is made from it.
 
 Why: a model can name a package that does not exist, and a name invented often enough is one an attacker can
 register. Nothing is asked of a registry until the check is turned on.

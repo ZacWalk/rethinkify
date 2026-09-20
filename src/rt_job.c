@@ -149,6 +149,7 @@ void rt_jobs_stop(rt_jobs* jobs)
 {
 	if (jobs->started)
 	{
+		sys_cancel_request(&jobs->stopping);
 		for (size_t k = 0; k < RT_JOB_COUNT; ++k)
 		{
 			if (jobs->strands[k].started) sys_strand_stop(&jobs->strands[k]);
@@ -158,6 +159,7 @@ void rt_jobs_stop(rt_jobs* jobs)
 		sys_tasks_destroy(jobs->tasks, rt_alloc());
 		jobs->tasks = NULL;
 		jobs->started = false;
+		jobs->stopping.requested = 0;
 	}
 	// The strands and the scheduler have stopped, so no work runs and no input is read: the jobs not yet taken give up
 	// their inputs and results here, on the UI thread.
@@ -239,7 +241,7 @@ dd_status rt_job_run(rt_jobs* jobs, const rt_ticket ticket, rt_job_work_fn work,
 }
 
 // The worker's announcement: RT_POST_JOB_DONE for kind, posted to the main window. A post the window refuses leaves
-// the result waiting for the next announcement.
+// the result waiting for the shell's periodic mailbox drain.
 static void announce(const rt_job_kind kind)
 {
 	const rt_seams* seams = rt_seams_get();

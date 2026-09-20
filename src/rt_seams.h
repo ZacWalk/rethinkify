@@ -21,6 +21,7 @@
 #include "rt_proc.h"
 
 #include "libdesktop/platform.h"
+#include "libdesktop/sys/transfer.h"
 
 #include <stdint.h>
 
@@ -37,9 +38,10 @@ typedef struct rt_seams
 	dd_status (*open_terminal)(void* ctx, dd_string folder, dd_string command, dd_string title, dd_error* error);
 
 	// Fetches JSON for the registry and release checks: status is HTTP, body is copied into arena. A transfer failure
-	// returns its status with HTTP status 0.
-	dd_status (*fetch_text)(void* ctx, dd_string url, dd_arena* arena, int32_t* status, dd_string* body,
-	                        dd_error* error);
+	// returns its status with HTTP status 0. The transfer ends early, failing, once cancel (may be null) is requested.
+	// Production bounds the response's size and the whole transfer's time.
+	dd_status (*fetch_text)(void* ctx, dd_string url, const sys_cancel* cancel, dd_arena* arena, int32_t* status,
+	                        dd_string* body, dd_error* error);
 
 	// Posts token with value to the main window's documents view from any thread (rt_ui_post, on pf_post): the job
 	// mailbox's way back to the UI thread. token is an rt_post (rt_ui.h). Production: rt_ui_post.

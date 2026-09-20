@@ -2,23 +2,29 @@
 
 [![Build](https://github.com/ZacWalk/rethinkify/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/rethinkify/actions/workflows/build.yml)
 
-Rethinkify is a native code browser and editor for working across repositories.
-It indexes C/C++, Rust, C#, JavaScript/TypeScript and Python without a language server or an on-disk index.
+Rethinkify is a native code browser for Windows, Linux and macOS. The goal is to make it as fast as possible
+to go from a folder of repositories to the line of code you need.
 
 [Website](https://rethinkify.com) · [Published downloads](https://github.com/ZacWalk/rethinkify/releases)
 
-**Navigate** shows the folder tree or code search beside the document. Open a file with `Ctrl+P`, follow a
-definition with `F12`, or read rendered Markdown. Switch to **Edit** (`Ctrl+Shift+E`) to work on the source.
-Right-click a folder in Files and choose **Open Console Here** to start a shell there without running a script.
+Open a folder and start browsing. Rethinkify indexes C, C++, Rust, C#, JavaScript, TypeScript and Python
+in memory, without a language server or an index on disk.
 
-**History** (`F4`) puts commits from all workspace repositories on one timeline, newest first. Select a commit
-to see the files it changed, then select a file to read its diff. History never writes to Git.
+![Rethinkify browsing source code in Navigate](screenshot.png)
 
-Press `F5` to rescan the workspace, update search and indexes, and check open files against disk. Unsaved edits
-stay in the editor. Rethinkify does not watch folders.
+| To find | Shortcut |
+| --- | --- |
+| A file or a workspace symbol | `Ctrl+P` or `Ctrl+T` |
+| A symbol in this file or a line number | `Ctrl+Shift+O` or `Ctrl+G` |
+| A definition or the place you came from | `F12` or `Alt+Left` |
+| Text across repositories | `Ctrl+Shift+F` |
+| Commits across repositories | `F4` |
 
-The title-bar lightbulb links to a newer stable release when one is available. Updates are not installed
-automatically. See [deployment](docs/deployment.md) for update checks and crash-report settings.
+In **Navigate**, click a folder to see its Git changes, then a file to read it. Choose **Markers**, **Inline**
+or **Side by side** in the status bar. **Edit** (`Ctrl+Shift+E`) keeps changes in the margin. Git access is read-only.
+
+Press `F5` to pick up changes on disk. Rethinkify keeps unsaved edits and doesn't watch folders. It restores
+your workspace and layout on launch. Click the app icon to reopen a recent workspace.
 
 ## Building
 

@@ -16,6 +16,7 @@
 #include "rt_cmd.h"
 #include "rt_explore.h"
 #include "rt_flow.h"
+#include "rt_menu.h"
 #include "rt_path.h"
 #include "rt_queue.h"
 #include "rt_ui.h"
@@ -33,7 +34,7 @@ static const ui_def title_def[] = {
 	{.kind = UI_ROW, .children = 3, .id = RT_TITLE_BAR, .height = 48, .pad_x = 8, .gap = 12,
 	 .state = offsetof(rt_title_view, bar), .flags = UI_CAPTION | UI_CHROME},
 	{.kind = UI_PICTURE, .id = RT_TITLE_ICON, .state = offsetof(rt_title_view, icon), .width = 32, .height = 32,
-	 .text = DD_STR("Rethinkify"), .flags = UI_NO_FOCUS},
+	 .text = DD_STR("Rethinkify: Recent workspaces"), .flags = UI_NO_FOCUS | UI_TOOLTIP},
 	{.kind = UI_ROW, .children = 3, .grow = 1, .gap = 8},
 	{.kind = UI_ROW, .children = 5, .gap = 4},
 	{.kind = UI_BUTTON, .id = RT_TITLE_NEW_VERSION, .state = offsetof(rt_title_view, new_version), .icon = RT_ICON_LIGHTBULB,
@@ -94,8 +95,13 @@ static const ui_def status_def[] = {
 	 .height = 24, .max_width = 172, .flags = UI_NO_FOCUS},
 	{.kind = UI_BUTTON, .id = RT_STATUS_WRAP, .state = offsetof(rt_status_view, wrap), .text = DD_STR("Wrap"),
 	 .height = 24, .command = RT_CMD_ID_BASE + RT_CMD_VIEW_WORD_WRAP, .style = UI_BUTTON_FLAT, .flags = UI_NO_FOCUS},
-	{.kind = UI_BUTTON, .id = RT_STATUS_CHANGES, .state = offsetof(rt_status_view, changes), .text = DD_STR("Changes"),
-	 .height = 24, .command = RT_CMD_ID_BASE + RT_CMD_GIT_SHOW_CHANGES, .style = UI_BUTTON_FLAT, .flags = UI_NO_FOCUS | UI_HIDDEN},
+	{.kind = UI_ROW, .children = 3, .id = RT_STATUS_LAYOUTS, .state = offsetof(rt_status_view, layouts), .gap = 2, .flags = UI_HIDDEN},
+	{.kind = UI_BUTTON, .id = RT_STATUS_MARKERS, .state = offsetof(rt_status_view, markers), .text = DD_STR("Markers"),
+	 .height = 24, .style = UI_BUTTON_TOGGLE, .flags = UI_NO_FOCUS},
+	{.kind = UI_BUTTON, .id = RT_STATUS_INLINE, .state = offsetof(rt_status_view, inline_diff), .text = DD_STR("Inline"),
+	 .height = 24, .style = UI_BUTTON_TOGGLE, .flags = UI_NO_FOCUS},
+	{.kind = UI_BUTTON, .id = RT_STATUS_SIDE_BY_SIDE, .state = offsetof(rt_status_view, side_by_side), .text = DD_STR("Side by side"),
+	 .height = 24, .style = UI_BUTTON_TOGGLE, .flags = UI_NO_FOCUS},
 	{.kind = UI_BUTTON, .id = RT_STATUS_ZOOM, .state = offsetof(rt_status_view, zoom), .buffer = offsetof(rt_status_view, zoom_text),
 	 .capacity = sizeof(((rt_status_view*)0)->zoom_text), .height = 24, .group = RT_MENU_ZOOM, .style = UI_BUTTON_MENU,
 	 .flags = UI_NO_FOCUS | UI_HIDDEN},
@@ -190,7 +196,9 @@ static void sync_crumbs(rt_chrome_state* chrome)
 {
 	rt_doc* doc = rt_docs_active(&rt_state()->docs);
 	const dd_string root = rt_flow_root();
-	const dd_string path = doc != NULL ? rt_doc_path(doc) : (dd_string){0};
+	const dd_string folder = rt_state()->flow.changes_folder;
+	if (folder.len != 0) doc = NULL;
+	const dd_string path = doc != NULL ? rt_doc_path(doc) : folder;
 	const dd_string source = path.len > 0 ? path : root;
 	chrome->crumb_count = 0;
 	chrome->crumb_path_length = source.len < RT_CHROME_PATH ? source.len : RT_CHROME_PATH;
@@ -311,12 +319,13 @@ void rt_chrome_sync_status(void)
 {
 	rt_status_view* v = &rt_state()->chrome.status;
 	rt_doc* doc = rt_docs_active(&rt_state()->docs);
+	if (rt_state()->flow.changes_folder.len != 0) doc = NULL;
 	const rt_view_content content = rt_state()->flow.mode.content;
 	const bool history = rt_state()->timeline.shown;
 	const bool explore = rt_explore_shown() || history;
 	const bool changes = rt_changes_shown();
-	const bool document_controls = doc != NULL && !explore && !changes && content != RT_VIEW_HEX;
-	const bool editing_text = document_controls && content == RT_VIEW_EDIT_TEXT;
+	const bool document_controls = doc != NULL && !explore && content != RT_VIEW_HEX;
+	const bool editing_text = document_controls && !changes && content == RT_VIEW_EDIT_TEXT;
 	sync_repository(v, explore ? NULL : doc);
 	const dd_string hover = rt_docview_hover_text();
 	put_text(v->message_text, sizeof v->message_text, hover.len == 0 ? message_text() : hover);
@@ -333,16 +342,21 @@ void rt_chrome_sync_status(void)
 	v->edit.checked = (uint8_t)(navigating ? 0u : 1u);
 	v->compact_mode.icon = navigating ? RT_ICON_NAVIGATE : RT_ICON_EDIT;
 	v->compact_mode.checked = v->navigate.checked;
+	const bool markers = rt_state()->settings.diff_markers && !changes;
+	v->markers.checked = markers ? 1u : 0u;
+	v->inline_diff.checked = !markers && rt_state()->settings.inline_diff ? 1u : 0u;
+	v->side_by_side.checked = !markers && !rt_state()->settings.inline_diff ? 1u : 0u;
 	if (!ui_view_shown(&v->view)) return;
-	// Changes shows while the changes are shown, or while the document has edits they would compare (app_bars.cpp).
-	const bool modified = doc != NULL && txt_buffer_is_modified(rt_doc_buffer(doc));
+	const bool layouts = navigating && !explore &&
+	                     (changes || (document_controls && (rt_changes_can_show_git(rt_doc_path(doc)) ||
+	                                                        txt_buffer_is_modified(rt_doc_buffer(doc)))));
 	const rt_bar_part parts[] = {
 		{RT_STATUS_REPOSITORY, 0, 276, 0, v->repository_text[0] != '\0'},
 		{RT_STATUS_ZOOM, 0, 88, 0, !explore && zoom != 100},
 		{RT_STATUS_WRAP, 0, 68, 0, editing_text},
-		{RT_STATUS_MODES, RT_STATUS_COMPACT_MODE, 200, 32, document_controls},
 		{RT_STATUS_CURSOR, 0, 174, 0, editing_text},
-		{RT_STATUS_CHANGES, 0, 96, 0, !explore && (changes || modified)},
+		{RT_STATUS_MODES, RT_STATUS_COMPACT_MODE, 200, 32, document_controls},
+		{RT_STATUS_LAYOUTS, 0, 272, 0, layouts},
 	};
 	rt_bar_fit(&v->view, 24 + 16 + (v->message_text[0] != '\0' ? 200.0f : 0.0f), parts, sizeof parts / sizeof parts[0]);
 	ui_update(&v->view, 0);
@@ -376,6 +390,11 @@ uint32_t rt_chrome_title_fn(void* app, ui_view* view, const ui_event* e, ui_repl
 	(void)app;
 	rt_title_view* title = &rt_state()->chrome.title;
 	if (e->type == UI_EV_OPENED) load_title_icon(title);
+	if (e->type == UI_EV_PRESS && e->id == RT_TITLE_ICON)
+	{
+		(void)ui_menu_show(view, RT_MENU_FOLDER, 0, 0, (ld_pointf){8.0f, view->bounds.height});
+		return UI_DONE;
+	}
 	if (e->type == UI_EV_RESIZED) fit_title(title);
 	if (e->type == UI_EV_CLOSED && title->icon.texture.generation != 0)
 	{
@@ -407,6 +426,12 @@ uint32_t rt_chrome_status_fn(void* app, ui_view* view, const ui_event* e, ui_rep
 	if (e->type == UI_EV_RESIZED) rt_chrome_sync_status();
 	if (e->type == UI_EV_TOGGLE || e->type == UI_EV_PRESS)
 	{
+		if (e->id == RT_STATUS_MARKERS || e->id == RT_STATUS_INLINE || e->id == RT_STATUS_SIDE_BY_SIDE)
+		{
+			if (e->id != RT_STATUS_MARKERS) rt_state()->settings.inline_diff = e->id == RT_STATUS_INLINE;
+			rt_changes_set_markers(e->id == RT_STATUS_MARKERS);
+			return UI_DONE;
+		}
 		if (e->id == RT_STATUS_NAVIGATE)
 		{
 			rt_flow_set_navigating(true);

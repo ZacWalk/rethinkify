@@ -209,7 +209,8 @@ typedef struct rt_index_state
 		jobs[RT_JOB_QUEUE_MAX]; // one per job started and not yet taken; a slot is free when its references are zero
 	rt_index_builder builder;
 	uint32_t generation; // the newest build requested; a result with another generation is dropped
-	bool building;       // a RT_JOB_INDEX job is out
+	uint32_t published;
+	bool building; // a RT_JOB_INDEX job is out
 } rt_index_state;
 
 // The overlay's bit: a file, name, scope or include-name id that an overlay block holds carries it; an id without it is the frozen
@@ -248,7 +249,7 @@ typedef struct rt_index_head
 	uint32_t pad;
 	dd_ref path_bytes;       // the paths, back to back
 	dd_span path_offsets;    // file_count + 1 offsets into path_bytes
-	dd_span path_order;      // file_count positions, the files in path byte order
+	dd_span path_order;      // file_count positions, the files in rt_path_compare order
 	dd_span file_ids;        // file_count ids: the position, or the overlay-tagged position in an overlay
 	dd_span files;           // file_count rt_index_file_entry
 	dd_span symbol_offsets;  // file_count + 1: file i owns the symbols [symbol_offsets[i], symbol_offsets[i + 1])
@@ -357,7 +358,8 @@ bool rt_index_find_file_in(const dd_block* index, dd_string path, uint32_t* file
 rt_language rt_index_language_in(const dd_block* index, uint32_t file);
 // Reads a source file's text (UTF-16 with a byte order mark is transcoded to UTF-8) into the worker's buffers: its text lives until
 // the worker's scratch is restored past it. DD_INVALID_ARGUMENT when the file is empty or larger than max_bytes, and DD_NOT_FOUND
-// or an I/O status when it cannot be read.
+// or an I/O status when it cannot be read. DD_CHANGED when its length keeps changing as it is read: a short or long read is never
+// given as the file.
 dd_status rt_index_read_source(dd_string path, uint64_t max_bytes, rt_index_worker* worker, dd_string* text);
 
 // The symbols of file, in line order.

@@ -50,9 +50,11 @@ typedef struct rt_mcp_wait
 	rt_mcp_review_action action; // review
 	uint32_t max_files;          // change_briefing
 	uint32_t quality_limit;      // code_quality
-	size_t limit;                // search_files: the matches shown
-	dd_string text;              // search_files query, or code_quality path
+	size_t limit;                // search_files and symbols: the matches shown
+	dd_string text;              // search_files or symbols query, or code_quality path
 	dd_string prefix;            // code_quality path_prefix
+	dd_string scope;             // symbols
+	dd_string sort;              // symbols
 } rt_mcp_wait;
 
 // The agent's state (rt_app.agent): what the session allows and has offered, and the arenas and waits its tools use. The

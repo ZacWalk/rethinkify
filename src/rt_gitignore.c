@@ -56,13 +56,31 @@ static size_t star_count(dd_string s)
 	return stars;
 }
 
+// The line without the spaces that end it, as git drops them: a space a backslash escapes is kept, and so is every byte
+// before it. Leading spaces and tabs are part of the pattern.
+static dd_string trim_trailing_spaces(dd_string line)
+{
+	size_t first_space = SIZE_MAX; // the first of the unescaped spaces that run to the end
+	for (size_t i = 0; i < line.len; ++i)
+	{
+		if (line.p[i] == ' ')
+		{
+			if (first_space == SIZE_MAX) first_space = i;
+			continue;
+		}
+		if (line.p[i] == '\\') ++i; // the byte it escapes is kept, space or not
+		first_space = SIZE_MAX;
+	}
+	return first_space == SIZE_MAX ? line : ld_string_make(line.p, first_space);
+}
+
 // One line of a .gitignore: comments, blank lines, '!' negation, a trailing '/' for folders only, and a '/' anywhere else
-// anchoring the pattern to its folder. A trailing space is not significant, as git does not keep it unless escaped.
+// anchoring the pattern to its folder. A '#' or '!' a backslash escapes is part of the pattern, and a leading space is too.
 static dd_status add_pattern(rt_ignore_rules* rules, dd_string line, dd_string base)
 {
-	while (line.len > 0 && (line.p[0] == ' ' || line.p[0] == '\t')) line = advance(line, 1);
-	while (line.len > 0 && line.p[line.len - 1] == ' ') line.len--;
 	if (line.len == 0 || line.p[0] == '#') return DD_OK;
+	line = trim_trailing_spaces(line);
+	if (line.len == 0) return DD_OK;
 
 	rt_ignore_rule rule;
 	memset(&rule, 0, sizeof rule);
@@ -217,8 +235,118 @@ static bool relative_to_base(dd_string path, dd_string base, dd_string* relative
 	return true;
 }
 
+// Whether the name is the one given, byte for byte.
+static bool name_is(const dd_string s, const char* name)
+{
+	const size_t n = strlen(name);
+	return s.len == n && memcmp(s.p, name, n) == 0;
+}
+
+// Whether the POSIX class called name holds c, as a bracket's [:name:] does. Letters match without case, as the rest of the
+// matcher folds it; a name that is not a class holds nothing.
+static bool posix_class_holds(const dd_string name, const uint8_t c)
+{
+	const bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+	const bool digit = c >= '0' && c <= '9';
+	const bool printable = c >= 32 && c < 127;
+	if (name_is(name, "alpha")) return alpha;
+	if (name_is(name, "digit")) return digit;
+	if (name_is(name, "alnum")) return alpha || digit;
+	if (name_is(name, "upper") || name_is(name, "lower")) return alpha;
+	if (name_is(name, "xdigit")) return digit || (fold(c) >= 'a' && fold(c) <= 'f');
+	if (name_is(name, "space")) return c == ' ' || (c >= '\t' && c <= '\r');
+	if (name_is(name, "blank")) return c == ' ' || c == '\t';
+	if (name_is(name, "cntrl")) return c < 32 || c == 127;
+	if (name_is(name, "print")) return printable;
+	if (name_is(name, "graph")) return printable && c != ' ';
+	if (name_is(name, "punct")) return printable && c != ' ' && !alpha && !digit;
+	return false;
+}
+
+// The byte a bracket expression reads at q: a backslash stands for the byte after it. Returns the position after what was read.
+static size_t class_byte(const dd_string pattern, const size_t q, uint8_t* out)
+{
+	if (pattern.p[q] == '\\' && q + 1 < pattern.len)
+	{
+		*out = pattern.p[q + 1];
+		return q + 2;
+	}
+	*out = pattern.p[q];
+	return q + 1;
+}
+
+// Whether the bracket expression at p of pattern (pattern.p[p] is '[') holds c, with its width in the pattern. An expression with
+// no closing ']' has width 0, and its '[' is an ordinary byte. A bracket never holds '/', as '?' does not.
+static bool bracket_holds(const dd_string pattern, const size_t p, const uint8_t c, size_t* width)
+{
+	size_t q = p + 1;
+	bool negate = false;
+	if (q < pattern.len && (pattern.p[q] == '!' || pattern.p[q] == '^'))
+	{
+		negate = true;
+		++q;
+	}
+	bool held = false;
+	bool first = true; // a ']' first in the expression is a byte of it
+	while (q < pattern.len && (pattern.p[q] != ']' || first))
+	{
+		first = false;
+		if (pattern.p[q] == '[' && q + 1 < pattern.len && pattern.p[q + 1] == ':')
+		{
+			size_t close = q + 2;
+			while (close + 1 < pattern.len && (pattern.p[close] != ':' || pattern.p[close + 1] != ']')) ++close;
+			if (close + 1 < pattern.len)
+			{
+				if (posix_class_holds(ld_string_make(pattern.p + q + 2, close - (q + 2)), c)) held = true;
+				q = close + 2;
+				continue;
+			}
+		}
+		uint8_t low = 0;
+		uint8_t high = 0;
+		q = class_byte(pattern, q, &low);
+		high = low;
+		if (q + 1 < pattern.len && pattern.p[q] == '-' && pattern.p[q + 1] != ']')
+			q = class_byte(pattern, q + 1, &high);
+		if (fold(low) <= fold(c) && fold(c) <= fold(high)) held = true;
+	}
+	if (q >= pattern.len)
+	{
+		*width = 0;
+		return false;
+	}
+	*width = q + 1 - p;
+	return held != negate && c != '/';
+}
+
+// Whether the atom of pattern at p matches the text byte c, and how many pattern bytes the atom spans. An atom is a literal byte,
+// a byte a backslash escapes, '?' or a bracket expression; a '*' is the search's own.
+static bool atom_matches(const dd_string pattern, const size_t p, const uint8_t c, size_t* width)
+{
+	const uint8_t x = pattern.p[p];
+	*width = 1;
+	if (x == '?') return c != '/';
+	if (x == '\\' && p + 1 < pattern.len)
+	{
+		*width = 2;
+		return fold(pattern.p[p + 1]) == fold(c);
+	}
+	if (x == '[')
+	{
+		size_t span = 0;
+		const bool holds = bracket_holds(pattern, p, c, &span);
+		if (span != 0)
+		{
+			*width = span;
+			return holds;
+		}
+	}
+	return fold(x) == fold(c);
+}
+
 // Matches text against pattern. '*' takes any run of characters that holds no '/', '**' any run at all, and "**/" also
-// none; '?' takes one character other than '/'. The search keeps one frame per star, so backtracking needs no recursion:
+// none; '?' and a bracket expression take one character other than '/', and a backslash makes the byte after it literal.
+// The search keeps one frame per star, so backtracking needs no recursion:
 // a frame is one star, which tries one more character each time the match after it fails.
 bool rt_ignore_glob(const dd_string pattern, const dd_string text)
 {
@@ -251,11 +379,15 @@ bool rt_ignore_glob(const dd_string pattern, const dd_string text)
 			p = rest;
 			continue;
 		}
-		else if (t < text.len && (pattern.p[p] == '?' ? text.p[t] != '/' : fold(pattern.p[p]) == fold(text.p[t])))
+		else if (t < text.len)
 		{
-			++p;
-			++t;
-			continue;
+			size_t width = 1;
+			if (atom_matches(pattern, p, text.p[t], &width))
+			{
+				p += width;
+				++t;
+				continue;
+			}
 		}
 
 		// A failure: the newest star takes one more character, unless it may not take the one it would
