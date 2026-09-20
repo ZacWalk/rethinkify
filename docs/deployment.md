@@ -77,10 +77,10 @@ The program asks GitHub's latest-release API for the newest stable release and n
 
 ## Crash reports
 
-`src/main.c` leaves `pf_config.crash_reports` clear, so libdesktop installs no crash reporter and no run of Rethinkify
-writes a report (`libdesktop/platform/app.h`). The rest of the path is in place:
+The desktop program enables libdesktop's crash reporter. It writes to the application data folder. Logs stay local
+and record delivery outcomes. The site's `diffractor` form field carries the release of Rethinkify that crashed.
 
-- **The run's text.** Early in `rt_start`, the program gives the platform the text a report would carry: the release,
+- **The run's text.** Early in `rt_start`, the program gives the platform the text a report carries: the release,
   whether the run's reports may be sent, the system with its word size and build configuration, and an id that is the
   CRC-32C of the user's name. The self-test, and an agent's session without the `network` tier, say theirs may not.
 - **Sending.** A desktop start that is not an agent's sends, on a job of its own (`RT_JOB_CRASH`), the reports earlier

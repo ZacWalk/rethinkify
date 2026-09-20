@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Owner: WP3. The command table of rd-app-cmds.md section 1 and its handlers: the seventy-six rows of make_commands, each with
+// The command table and its handlers: each row has
 // its id, menu text, keys, chord, check flag, icon and agent tier; the state byte rt_cmd_refresh works out for each row; the
 // reason a row is dimmed, which answers UI_Q_WHY; and the handler each row runs, which calls the module that owns the work.
 
@@ -17,7 +17,7 @@
 #include "rt_code.h"
 #include "rt_menu.h"
 #include "rt_path.h"
-#include "rt_projview.h"
+#include "rt_seams.h"
 #include "rt_queue.h"
 #include "rt_refs.h"
 #include "rt_searchview.h"
@@ -265,7 +265,7 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_REFRESH_FOLDER,
 				.name = DD_STR("view_refresh_folder"),
 				.text = DD_STR("&Refresh"),
-				.keys = {UI_MOD_CTRL | UI_MOD_SHIFT | 'R'},
+				.keys = {UI_KEY_F1 + 4, UI_MOD_CTRL | UI_MOD_SHIFT | 'R'},
 				.icon = RT_ICON_REFRESH,
 			},
 		[RT_CMD_VIEW_NEXT_RESULT] =
@@ -289,26 +289,17 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_TOGGLE_CHANGES,
 				.name = DD_STR("view_toggle_changes"),
 				.text = DD_STR("&Review"),
-				.keys = {UI_MOD_CTRL | UI_MOD_SHIFT | 'G'},
 				.flags = UI_COMMAND_CHECKABLE,
 				.icon = RT_ICON_FLAG,
 			},
-		[RT_CMD_VIEW_EXPLORE] =
+		[RT_CMD_VIEW_HISTORY] =
 			{
-				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_EXPLORE,
-				.name = DD_STR("view_explore"),
-				.text = DD_STR("&Explore"),
+				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_HISTORY,
+				.name = DD_STR("view_history"),
+				.text = DD_STR("&History"),
 				.keys = {UI_KEY_F1 + 3},
 				.flags = UI_COMMAND_CHECKABLE,
 				.icon = RT_ICON_HISTORY,
-			},
-		[RT_CMD_VIEW_SIDEBAR_OVERVIEW] =
-			{
-				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_SIDEBAR_OVERVIEW,
-				.name = DD_STR("view_sidebar_overview"),
-				.text = DD_STR("Sidebar &Overview"),
-				.flags = UI_COMMAND_CHECKABLE,
-				.icon = RT_ICON_REFORMAT,
 			},
 		[RT_CMD_VIEW_ZOOM_OUT] =
 			{
@@ -443,36 +434,12 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.flags = UI_COMMAND_CHECKABLE,
 				.icon = RT_ICON_DEPENDENCY,
 			},
-		[RT_CMD_PROJECT_RUN] =
-			{
-				.id = RT_CMD_ID_BASE + RT_CMD_PROJECT_RUN,
-				.tier = UI_AGENT_TIER_LAUNCH,
-				.name = DD_STR("project_run"),
-				.text = DD_STR("&Run Project"),
-				.icon = RT_ICON_RUN,
-			},
-		[RT_CMD_PROJECT_BUILD] =
-			{
-				.id = RT_CMD_ID_BASE + RT_CMD_PROJECT_BUILD,
-				.tier = UI_AGENT_TIER_LAUNCH,
-				.name = DD_STR("project_build"),
-				.text = DD_STR("&Build Project"),
-				.icon = RT_ICON_BUILD,
-			},
-		[RT_CMD_PROJECT_TEST] =
-			{
-				.id = RT_CMD_ID_BASE + RT_CMD_PROJECT_TEST,
-				.tier = UI_AGENT_TIER_LAUNCH,
-				.name = DD_STR("project_test"),
-				.text = DD_STR("&Test Project"),
-				.icon = RT_ICON_TEST,
-			},
 		[RT_CMD_PROJECT_CONSOLE] =
 			{
 				.id = RT_CMD_ID_BASE + RT_CMD_PROJECT_CONSOLE,
 				.tier = UI_AGENT_TIER_LAUNCH,
 				.name = DD_STR("project_console"),
-				.text = DD_STR("Open &Console"),
+				.text = DD_STR("Open &Console Here"),
 				.icon = RT_ICON_CONSOLE,
 			},
 		[RT_CMD_NAV_GO_TO_DEFINITION] =
@@ -571,23 +538,6 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.name = DD_STR("git_refresh"),
 				.text = DD_STR("Refresh &Git Status"),
 				.icon = RT_ICON_BRANCH,
-			},
-		[RT_CMD_FILE_RENAME] =
-			{
-				.id = UI_CMD_RENAME,
-				.tier = UI_AGENT_TIER_WRITE,
-				.name = DD_STR("file_rename"),
-				.text = DD_STR("Re&name..."),
-				.keys = {UI_KEY_F1 + 1},
-				.icon = RT_ICON_RENAME,
-			},
-		[RT_CMD_FILE_NEW_FOLDER] =
-			{
-				.id = RT_CMD_ID_BASE + RT_CMD_FILE_NEW_FOLDER,
-				.tier = UI_AGENT_TIER_WRITE,
-				.name = DD_STR("file_new_folder"),
-				.text = DD_STR("New F&older"),
-				.icon = RT_ICON_NEW_FOLDER,
 			},
 		[RT_CMD_FILE_REVEAL] =
 			{
@@ -779,24 +729,52 @@ static bool any_git_repo(void)
 	return false;
 }
 
-// The project the active document is in, or -1 (C++ document_project).
-static int32_t document_project(void)
+static dd_string console_folder(void)
 {
-	const dd_string path = active_path();
-	return path.len > 0 ? rt_projects_of_path(path) : -1;
+	dd_string path = {0};
+	bool folder = false;
+	if (!target_of(&path, &folder)) return rt_flow_root();
+	return folder ? path : rt_path_parent(path);
 }
 
-// C++ can_run_project: the document's project has a command for the action.
-static bool can_run_project(rt_project_action action)
+static void open_console(void)
 {
-	const int32_t index = document_project();
-	rt_project project = {0};
-	return index >= 0 && rt_projects_at((size_t)index, &project) && project.commands[action].len > 0;
+	const dd_string folder = console_folder();
+	if (folder.len == 0) return;
+	const rt_seams* seams = rt_seams_get();
+	dd_error error = {0};
+	const dd_status status = seams->open_terminal(seams->ctx, folder, (dd_string){0}, rt_path_leaf(folder), &error);
+	if (status != DD_OK)
+	{
+		char message[512];
+		(void)snprintf(message, sizeof message, "Could not open console: %s",
+		               error.text[0] != 0 ? error.text : "terminal unavailable");
+		rt_flow_message(dd_string_cstr(message));
+	}
 }
 
 // The enable predicate of each row (app_commands.cpp, the enabled argument of each command_def).
 static bool command_enabled(uint32_t index)
 {
+	if (rt_state()->timeline.shown)
+	{
+		switch (index)
+		{
+		case RT_CMD_VIEW_HISTORY:
+		case RT_CMD_VIEW_REFRESH_FOLDER:
+		case RT_CMD_VIEW_FULL_SCREEN:
+		case RT_CMD_FILE_OPEN_FOLDER:
+		case RT_CMD_FILE_OPEN:
+		case RT_CMD_FILE_OPEN_RECENT:
+		case RT_CMD_EDIT_SEARCH_FILES:
+		case RT_CMD_NAV_QUICK_OPEN:
+		case RT_CMD_NAV_COMMAND_PALETTE:
+		case RT_CMD_APP_EXIT:
+		case RT_CMD_APP_MENU:
+		case RT_CMD_APP_ABOUT: return true;
+		default: return false;
+		}
+	}
 	rt_doc* doc = active_doc();
 	const bool editing = rt_docview_editable();
 	const bool changes = rt_state()->changes.shown;
@@ -841,12 +819,11 @@ static bool command_enabled(uint32_t index)
 	case RT_CMD_REVIEW_MARK_REVIEWED: return rt_queue_has_target();
 	case RT_CMD_REVIEW_ADD_NOTE: return saved_path(active_path());
 	case RT_CMD_REVIEW_COPY_PROMPT: return rt_state()->notes.count > 0 || rt_review_has_findings();
-	case RT_CMD_PROJECT_RUN: return can_run_project(RT_PROJECT_RUN);
-	case RT_CMD_PROJECT_BUILD: return can_run_project(RT_PROJECT_BUILD);
-	case RT_CMD_PROJECT_TEST: return can_run_project(RT_PROJECT_TEST);
-	case RT_CMD_PROJECT_CONSOLE: return document_project() >= 0;
+	case RT_CMD_PROJECT_CONSOLE: return console_folder().len != 0;
 	case RT_CMD_NAV_GO_TO_DEFINITION:
 	case RT_CMD_NAV_FIND_REFERENCES:
+		return doc && rt_state()->flow.focus == RT_FOCUS_TEXT && edit_text_mode() &&
+		       rt_doc_encoding(doc) != RT_ENC_BINARY && rt_code_language_of(rt_doc_path(doc)) != RT_LANG_NONE;
 	case RT_CMD_NAV_SWITCH_HEADER_SOURCE: return can_navigate_cpp(doc);
 	case RT_CMD_NAV_GO_TO_TEST: return saved_path(active_path());
 	case RT_CMD_NAV_BACK: return rt_flow_can_back();
@@ -856,12 +833,6 @@ static bool command_enabled(uint32_t index)
 	case RT_CMD_GIT_PREVIOUS_CHANGE: return changes && rt_diff_change_count(rt_state()->diff.rows) > 0;
 	case RT_CMD_GIT_NEXT_CHANGED_FILE:
 	case RT_CMD_GIT_PREVIOUS_CHANGED_FILE: return rt_state()->review.entry_count > 0;
-	case RT_CMD_FILE_RENAME:
-	{
-		dd_string path = {0};
-		bool folder = false;
-		return target_of(&path, &folder) && rt_path_compare(path, rt_flow_root()) != 0;
-	}
 	case RT_CMD_FILE_REVEAL:
 	case RT_CMD_FILE_COPY_PATH:
 	case RT_CMD_FILE_COPY_RELATIVE_PATH:
@@ -888,8 +859,7 @@ static bool command_checked(uint32_t index)
 	case RT_CMD_VIEW_WORD_WRAP: return rt_state()->settings.word_wrap;
 	case RT_CMD_VIEW_NAVIGATE_MODE: return rt_state()->settings.navigate;
 	case RT_CMD_VIEW_TOGGLE_CHANGES: return rt_queue_shown() && !rt_state()->flow.mode.search;
-	case RT_CMD_VIEW_EXPLORE: return rt_explore_shown();
-	case RT_CMD_VIEW_SIDEBAR_OVERVIEW: return rt_state()->sidebar.overview;
+	case RT_CMD_VIEW_HISTORY: return rt_state()->timeline.shown;
 	case RT_CMD_VIEW_FULL_SCREEN: return rt_state()->flow.full_screen;
 	case RT_CMD_HELP_SEND_CRASH_REPORTS: return rt_state()->settings.send_crash_reports;
 	case RT_CMD_REVIEW_CHECK_DEPENDENCIES_ONLINE: return rt_state()->settings.check_dependencies_online;
@@ -901,6 +871,7 @@ static bool command_checked(uint32_t index)
 // Why a dimmed row is dimmed (app_commands.cpp disabled_reason). Most say what would make it run; the rest say what is missing.
 static dd_string disabled_reason_of(uint32_t index)
 {
+	if (rt_state()->timeline.shown) return dd_string_cstr("Switch to Navigate to work with local files");
 	rt_doc* doc = active_doc();
 	const rt_view_focus focus = rt_state()->flow.focus;
 	const bool read_only = doc && txt_buffer_is_read_only(rt_doc_buffer(doc));
@@ -960,7 +931,6 @@ static dd_string disabled_reason_of(uint32_t index)
 		                                                 : "Nothing has changed");
 	case RT_CMD_GIT_REFRESH:
 	case RT_CMD_REVIEW_CHECKPOINT: return dd_string_cstr("This folder holds no git repository");
-	case RT_CMD_FILE_RENAME:
 	case RT_CMD_FILE_REVEAL:
 	case RT_CMD_FILE_COPY_PATH:
 	case RT_CMD_FILE_COPY_RELATIVE_PATH: return dd_string_cstr("Only a saved file or a folder");
@@ -972,14 +942,9 @@ static dd_string disabled_reason_of(uint32_t index)
 	case RT_CMD_REVIEW_MARK_REVIEWED: return dd_string_cstr("Only for a changed file");
 	case RT_CMD_REVIEW_ADD_NOTE: return dd_string_cstr("Only in a saved file");
 	case RT_CMD_REVIEW_COPY_PROMPT: return dd_string_cstr("No notes or findings to copy");
-	case RT_CMD_PROJECT_RUN:
-	case RT_CMD_PROJECT_BUILD:
-	case RT_CMD_PROJECT_TEST:
-		return dd_string_cstr(document_project() < 0 ? "The document is in no project the folder holds"
-		                                             : "The project has no such command");
-	case RT_CMD_PROJECT_CONSOLE: return dd_string_cstr("The document is in no project the folder holds");
+	case RT_CMD_PROJECT_CONSOLE: return dd_string_cstr("Open a folder or file first");
 	case RT_CMD_NAV_GO_TO_DEFINITION:
-	case RT_CMD_NAV_FIND_REFERENCES:
+	case RT_CMD_NAV_FIND_REFERENCES: return dd_string_cstr("Focus a source file in the code window");
 	case RT_CMD_NAV_SWITCH_HEADER_SOURCE:
 		// With a C or C++ source on screen, what is missing is the keyboard in the editor
 		return dd_string_cstr(focus != RT_FOCUS_TEXT && doc && rt_code_language_of(rt_doc_path(doc)) == RT_LANG_CPP
@@ -1039,7 +1004,7 @@ static void add_note(void)
 		return;
 	}
 	const txt_location caret = txt_buffer_cursor(rt_doc_buffer(doc));
-	(void)rt_address_open_entry(RT_ENTRY_NOTE, rt_doc_path(doc), (dd_string){0}, caret.y, 0, (dd_string){0});
+	rt_address_open_note(rt_doc_path(doc), caret.y);
 }
 
 // Copy as Prompt (C++ copy_prompt): the notes and the review's findings go to the clipboard as the prompt for the agent.
@@ -1157,17 +1122,14 @@ static void switch_header_source(const rt_doc* doc)
 	dd_arena_free(&arena);
 }
 
-// Run, Build, Test and Open Console (C++ run_project): the document's project runs the action in a console window.
-static void run_project(rt_project_action action)
-{
-	const int32_t index = document_project();
-	if (index >= 0) (void)rt_projview_run((size_t)index, action);
-}
-
 // Runs the handler of the row at index. Each handler calls the module that owns the work; the rows that show a menu or
 // choose between two paths (the search panel, a finding, a find) choose by the state they read.
 static void run_command(uint32_t index)
 {
+	if (rt_state()->timeline.shown &&
+	    (index == RT_CMD_FILE_OPEN || index == RT_CMD_FILE_OPEN_RECENT || index == RT_CMD_EDIT_SEARCH_FILES ||
+	     index == RT_CMD_NAV_QUICK_OPEN || index == RT_CMD_NAV_COMMAND_PALETTE))
+		rt_history_show(false);
 	rt_doc* doc = active_doc();
 	const rt_view_focus focus = rt_state()->flow.focus;
 	const bool search = rt_state()->flow.mode.search;
@@ -1216,7 +1178,23 @@ static void run_command(uint32_t index)
 			rt_flow_invalidate(RT_INVALID_LISTS | RT_INVALID_DOCUMENT);
 		}
 		break;
-	case RT_CMD_EDIT_SEARCH_FILES: rt_flow_set_search(!search); break;
+	case RT_CMD_EDIT_SEARCH_FILES:
+	{
+		dd_string term = {0};
+		if (rt_state()->flow.focus == RT_FOCUS_TEXT && rt_docview_search_term(&term))
+		{
+			rt_searchview_show(term, RT_SEARCH_TEXT, true);
+		}
+		else if (search && rt_state()->flow.focus == RT_FOCUS_LIST)
+		{
+			rt_flow_set_search(false);
+		}
+		else
+		{
+			rt_searchview_show((dd_string){0}, rt_search_get_mode(), true);
+		}
+		break;
+	}
 	case RT_CMD_EDIT_FIND: rt_address_open_find(); break;
 	case RT_CMD_EDIT_SELECT_ALL:
 		rt_docview_select_all();
@@ -1242,8 +1220,7 @@ static void run_command(uint32_t index)
 		else (void)rt_find_next(true);
 		break;
 	case RT_CMD_VIEW_TOGGLE_CHANGES: rt_queue_toggle(); break;
-	case RT_CMD_VIEW_EXPLORE: rt_explore_toggle(); break;
-	case RT_CMD_VIEW_SIDEBAR_OVERVIEW: rt_sidebar_set_overview(!rt_state()->sidebar.overview); break;
+	case RT_CMD_VIEW_HISTORY: rt_history_show(!rt_state()->timeline.shown); break;
 	case RT_CMD_VIEW_ZOOM_OUT: rt_flow_zoom_step(RT_ZOOM_TEXT, -1); break;
 	case RT_CMD_VIEW_ZOOM_IN: rt_flow_zoom_step(RT_ZOOM_TEXT, 1); break;
 	case RT_CMD_VIEW_ZOOM_RESET: rt_flow_zoom_reset(RT_ZOOM_TEXT); break;
@@ -1269,15 +1246,13 @@ static void run_command(uint32_t index)
 	case RT_CMD_REVIEW_CHECK_DEPENDENCIES_ONLINE:
 		set_check_dependencies_online(!rt_state()->settings.check_dependencies_online);
 		break;
-	case RT_CMD_PROJECT_RUN: run_project(RT_PROJECT_RUN); break;
-	case RT_CMD_PROJECT_BUILD: run_project(RT_PROJECT_BUILD); break;
-	case RT_CMD_PROJECT_TEST: run_project(RT_PROJECT_TEST); break;
-	case RT_CMD_PROJECT_CONSOLE: run_project(RT_PROJECT_CONSOLE); break;
+	case RT_CMD_PROJECT_CONSOLE: open_console(); break;
 	case RT_CMD_NAV_GO_TO_DEFINITION: (void)rt_resolve_definition_at_caret(); break;
 	case RT_CMD_NAV_FIND_REFERENCES:
 	{
 		dd_string name = {0};
-		if (rt_docview_name_at_caret(&name)) (void)rt_refs_find(name);
+		if (rt_docview_name_at_caret(&name)) rt_searchview_show(name, RT_SEARCH_REFS, false);
+		else rt_chrome_set_message(dd_string_cstr("Put the caret on a symbol name to find references."));
 		break;
 	}
 	case RT_CMD_NAV_SWITCH_HEADER_SOURCE: switch_header_source(doc); break;
@@ -1290,8 +1265,6 @@ static void run_command(uint32_t index)
 	case RT_CMD_GIT_NEXT_CHANGED_FILE: (void)rt_queue_step_changed_file(true); break;
 	case RT_CMD_GIT_PREVIOUS_CHANGED_FILE: (void)rt_queue_step_changed_file(false); break;
 	case RT_CMD_GIT_REFRESH: (void)rt_workspace_status(); break;
-	case RT_CMD_FILE_RENAME: (void)rt_tree_rename_target(); break;
-	case RT_CMD_FILE_NEW_FOLDER: (void)rt_tree_new_folder(); break;
 	case RT_CMD_FILE_REVEAL: (void)rt_tree_reveal_target(); break;
 	case RT_CMD_FILE_COPY_PATH: (void)rt_tree_copy_target_path(false); break;
 	case RT_CMD_FILE_COPY_RELATIVE_PATH: (void)rt_tree_copy_target_path(true); break;
@@ -1425,7 +1398,7 @@ bool rt_cmd_disabled_reason(uint32_t index, dd_string* reason)
 
 bool rt_cmd_run(uint32_t index)
 {
-	if (index >= RT_CMD_COUNT)
+	if (index >= RT_CMD_COUNT || (rt_state()->timeline.shown && !command_enabled(index)))
 	{
 		return false;
 	}
@@ -1446,9 +1419,7 @@ dd_string rt_cmd_tier_reason(uint32_t index)
 	case RT_CMD_FILE_SAVE:
 	case RT_CMD_FILE_SAVE_AS:
 	case RT_CMD_FILE_SAVE_ALL:
-	case RT_CMD_EDIT_FORMAT_DOCUMENT:
-	case RT_CMD_FILE_RENAME:
-	case RT_CMD_FILE_NEW_FOLDER: return dd_string_cstr("changes files");
+	case RT_CMD_EDIT_FORMAT_DOCUMENT: return dd_string_cstr("changes files");
 	case RT_CMD_HELP_RUN_TESTS:
 		return dd_string_cstr("runs the tests, which write their files to a folder of their own");
 	case RT_CMD_EDIT_CUT:
@@ -1463,10 +1434,7 @@ dd_string rt_cmd_tier_reason(uint32_t index)
 	case RT_CMD_HELP_SEND_CRASH_REPORTS: return dd_string_cstr("decides whether crash reports go to diffractor.com");
 	case RT_CMD_HELP_NEW_VERSION: return dd_string_cstr("opens the update downloads in the system browser");
 	case RT_CMD_FILE_REVEAL: return dd_string_cstr("opens the system's file browser");
-	case RT_CMD_PROJECT_RUN:
-	case RT_CMD_PROJECT_BUILD:
-	case RT_CMD_PROJECT_TEST:
-	case RT_CMD_PROJECT_CONSOLE: return dd_string_cstr("opens a console window that runs the project's command");
+	case RT_CMD_PROJECT_CONSOLE: return dd_string_cstr("opens a console window in the selected folder");
 	case RT_CMD_APP_EXIT: return dd_string_cstr("ends the session");
 	default: return (dd_string){0};
 	}

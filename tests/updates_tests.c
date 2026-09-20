@@ -19,19 +19,69 @@
 #include "libdesktop/sys/path.h"
 #include "libdesktop/sys/thread.h"
 #include "libdesktop/sys/transfer.h"
+#include "libdesktop/web/client.h"
 
 #include <string.h>
 
 typedef struct post_count
 {
 	size_t posts;
+	bool version;
 } post_count;
 
 static int32_t counting_post(void* ctx, const web_request* request)
 {
-	(void)request;
-	((post_count*)ctx)->posts += 1;
-	return 200;
+	post_count* count = ctx;
+	++count->posts;
+	static const char field[] = "name=\"diffractor\"\r\nContent-Type: text/plain; charset=\"utf-8\"\r\n\r\n1.2.3\r\n";
+	for (size_t i = 0; i + sizeof field - 1 <= request->body.len; ++i)
+	{
+		if (memcmp(request->body.p + i, field, sizeof field - 1) == 0)
+		{
+			count->version = true;
+			break;
+		}
+	}
+	return count->posts == 1 ? 429 : 200;
+}
+
+static void should_retry_a_report_with_the_crashed_release(rt_test_run* run)
+{
+	dd_string folder = {0};
+	dd_string path = {0};
+	const dd_string stem = dd_string_cstr("rethinkify");
+	const dd_string text = dd_string_cstr("libdesktop crash report 1\napplication: rethinkify\nthread: 77\n"
+	                                      "-- text 27\nRelease: 1.2.3\nReports: yes\n-- end\n");
+	const bool made = rt_test_file(run, dd_string_cstr("retry"), &folder) &&
+	                  sys_dir_create_chain(folder, NULL) == DD_OK &&
+	                  rt_test_file(run, dd_string_cstr("retry/rethinkify-crash-1.txt"), &path) &&
+	                  rt_test_write_file(run, path, dd_string_bytes(text));
+	rt_test_expect_true(run, made, dd_string_cstr("private pending report"));
+	if (!made) return;
+	post_count counts = {0};
+	const web_crash_transport transport = {&counts, counting_post};
+	web_crash_policy policy = {true, true, true};
+	size_t sent = 0;
+	sys_file_info info;
+	rt_test_expect_true(run,
+	                    rt_crash_send_pending(folder, stem, policy, &transport, &sent, NULL) == DD_OK && sent == 0 &&
+	                        counts.posts == 1 && counts.version && sys_path_info(path, &info, NULL) == DD_OK,
+	                    dd_string_cstr("the site gets the crashed release and 429 leaves the report"));
+	rt_test_expect_true(run,
+	                    rt_crash_send_pending(folder, stem, policy, &transport, &sent, NULL) == DD_OK && sent == 1 &&
+	                        counts.posts == 2 && sys_path_info(path, &info, NULL) == DD_NOT_FOUND,
+	                    dd_string_cstr("the next start sends and removes the report"));
+	policy.user_allows = false;
+	rt_test_expect_true(run,
+	                    rt_test_write_file(run, path, dd_string_bytes(text)) &&
+	                        rt_crash_send_pending(folder, stem, policy, &transport, &sent, NULL) == DD_OK &&
+	                        sent == 0 && counts.posts == 2 && sys_path_info(path, &info, NULL) == DD_NOT_FOUND,
+	                    dd_string_cstr("opt-out removes the report without a post"));
+}
+
+static void should_retry_a_report_with_the_crashed_release_case(dd_test* t)
+{
+	rt_test_case(t, should_retry_a_report_with_the_crashed_release);
 }
 
 static void should_send_nothing_when_the_folder_holds_no_report(rt_test_run* run)
@@ -48,9 +98,10 @@ static void should_send_nothing_when_the_folder_holds_no_report(rt_test_run* run
 	const web_crash_policy policy = {true, true, true};
 	size_t sent = 99;
 	memset(&error, 0, sizeof error);
-	rt_test_expect_true(
-		run, rt_crash_send_pending(folder, dd_string_cstr("rethinkify"), policy, &transport, &sent, &error) == DD_OK,
-		dd_string_cstr("a folder with no report is not an error"));
+	rt_test_expect_true(run,
+	                    rt_crash_send_pending(folder, dd_string_cstr("rethinkify"), policy, &transport, &sent,
+	                                          &error) == DD_OK,
+	                    dd_string_cstr("a folder with no report is not an error"));
 	rt_test_expect_equal_size(run, 0, sent, dd_string_cstr("nothing is sent"));
 	rt_test_expect_equal_size(run, 0, counts.posts, dd_string_cstr("no request reaches the transport"));
 }
@@ -60,9 +111,11 @@ static void expect_release(rt_test_run* run, const int32_t status, const char* b
 {
 	dd_arena* arena = rt_test_arena(run);
 	rt_release_check check;
-	const dd_status st = rt_updates_latest_version(status, dd_string_cstr(body), dd_string_cstr(current), arena, &check);
+	const dd_status st = rt_updates_latest_version(status, dd_string_cstr(body), dd_string_cstr(current), arena,
+	                                               &check);
 	rt_test_expect_true(run, st == DD_OK, dd_string_cstr("the check answers"));
-	rt_test_expect_equal_size(run, (size_t)kind, (size_t)check.kind, dd_string_cstr("the outcome is of the right kind"));
+	rt_test_expect_equal_size(run, (size_t)kind, (size_t)check.kind,
+	                          dd_string_cstr("the outcome is of the right kind"));
 	if (kind == RT_RELEASE_AVAILABLE)
 	{
 		rt_test_expect_equal_string(run, dd_string_cstr(text), check.version, dd_string_cstr("the version offered"));
@@ -85,7 +138,8 @@ static void should_read_the_release_as_the_release_check_does(rt_test_run* run)
 	expect_release(run, 200, "{\"tag_name\":\"v1.2.0\"}", "1.1.0", RT_RELEASE_AVAILABLE, "1.2.0");
 	expect_release(run, 200, "{\"tag_name\":\"v1.1.0\"}", "1.1.0", RT_RELEASE_NONE, "");
 	expect_release(run, 200, "{\"tag_name\":\"1.10.0\"}", "1.9.0", RT_RELEASE_AVAILABLE, "1.10.0");
-	expect_release(run, 200, "{\"tag_name\":\"1.2\"}", "1.1.0", RT_RELEASE_FAILED, "Could not read the release version.");
+	expect_release(run, 200, "{\"tag_name\":\"1.2\"}", "1.1.0", RT_RELEASE_FAILED,
+	               "Could not read the release version.");
 }
 
 static void should_read_a_release_through_the_web_layer(rt_test_run* run)
@@ -101,11 +155,10 @@ static void should_read_a_release_through_the_web_layer(rt_test_run* run)
 	rt_test_expect_equal_string(run, dd_string_cstr("9.9.9"), check.version,
 	                            dd_string_cstr("its version, without the v"));
 
-	rt_test_expect_true(
-		run,
-		rt_updates_read_release(dd_string_cstr("ftp://example.invalid/latest"), dd_string_cstr("1.1.0"), arena, &check) ==
-			DD_OK,
-		dd_string_cstr("a failure is an outcome, not a status"));
+	rt_test_expect_true(run,
+	                    rt_updates_read_release(dd_string_cstr("ftp://example.invalid/latest"), dd_string_cstr("1.1.0"),
+	                                            arena, &check) == DD_OK,
+	                    dd_string_cstr("a failure is an outcome, not a status"));
 	rt_test_expect_equal_size(run, RT_RELEASE_FAILED, (size_t)check.kind, dd_string_cstr("the check failed"));
 }
 
@@ -124,7 +177,8 @@ static dd_status fetch_release(void* ctx, dd_string url, dd_arena* arena, int32_
 	(void)error;
 	update_fixture* f = ctx;
 	++f->requests;
-	f->latest_url = dd_string_eq(url, dd_string_cstr("https://api.github.com/repos/ZacWalk/rethinkify/releases/latest"));
+	f->latest_url = dd_string_eq(url,
+	                             dd_string_cstr("https://api.github.com/repos/ZacWalk/rethinkify/releases/latest"));
 	*status = f->status;
 	*body = dd_arena_string(arena, f->body);
 	return body->p != NULL ? DD_OK : DD_NO_MEMORY;
@@ -148,7 +202,8 @@ static bool finish_check(rt_test_run* run, update_fixture* f)
 static void should_offer_a_new_release_from_the_startup_job(rt_test_run* run)
 {
 	rt_app* app = rt_state();
-	update_fixture f = {.body = DD_STR("{\"tag_name\":\"v99.10.2\",\"draft\":false,\"prerelease\":false}"), .status = 200};
+	update_fixture f = {.body = DD_STR("{\"tag_name\":\"v99.10.2\",\"draft\":false,\"prerelease\":false}"),
+	                    .status = 200};
 	if (sys_event_init(&f.delivered, false, false, NULL) != DD_OK)
 	{
 		rt_test_expect_true(run, false, dd_string_cstr("the delivery event starts"));
@@ -190,7 +245,8 @@ static void should_offer_a_new_release_from_the_startup_job(rt_test_run* run)
 			{
 				rt_test_expect_equal_size(run, 2, f.requests, dd_string_cstr("no duplicate HTTP request"));
 				rt_test_expect_equal_string(run, dd_string_cstr("GitHub update check returned HTTP 503."),
-				                            rt_updates_message(), dd_string_cstr("the manual request hears the failure"));
+				                            rt_updates_message(),
+				                            dd_string_cstr("the manual request hears the failure"));
 				rt_test_expect_equal_string(run, dd_string_cstr("99.10.2"), rt_updates_available_version(),
 				                            dd_string_cstr("a failed check preserves the last known offer"));
 			}
@@ -299,6 +355,7 @@ static void should_send_the_crash_reports_on_a_job_case(dd_test* t)
 }
 
 static const dd_test_case cases[] = {
+	{"should_retry_a_report_with_the_crashed_release", should_retry_a_report_with_the_crashed_release_case},
 	{"should_read_the_release_as_the_release_check_does", should_read_the_release_as_the_release_check_does_case},
 	{"should_read_a_release_through_the_web_layer", should_read_a_release_through_the_web_layer_case},
 	{"should_send_nothing_when_the_folder_holds_no_report", should_send_nothing_when_the_folder_holds_no_report_case},

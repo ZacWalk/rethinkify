@@ -63,7 +63,7 @@ static bool ext_is(dd_string ext, const char* const* exts, size_t count)
 // ---- Classification ---------------------------------------------------------------------------------------------------
 
 static const char* const cpp_source_exts[] = {".cpp", ".cc", ".cxx", ".c", ".m", ".mm", ".ixx", ".cu"};
-static const char* const cpp_header_exts[] = {".h", ".hpp", ".hh", ".hxx", ".inl", ".tpp", ".ipp"};
+static const char* const cpp_header_exts[] = {".h", ".hpp", ".hh", ".hxx", ".inl", ".tpp", ".ipp", ".cuh"};
 static const char* const typescript_exts[] = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"};
 static const char* const build_exts[] = {".cmake",  ".ninja",  ".gn",    ".gni",     ".vcxproj", ".sln",
                                          ".csproj", ".fsproj", ".props", ".targets", ".mk",      ".just"};
@@ -116,10 +116,10 @@ rt_language rt_code_language_of(dd_string path)
 	const dd_string ext = extension_of(path);
 	if (ext.len == 0) return RT_LANG_NONE;
 
-	static const char* const cpp_exts[] = {".cpp", ".cc",  ".cxx", ".c", ".h",  ".hpp", ".hh",
-	                                       ".hxx", ".inl", ".ixx", ".m", ".mm", ".cu"};
 	static const char* const python_exts[] = {".py", ".pyw"};
-	if (ext_is(ext, cpp_exts, sizeof cpp_exts / sizeof cpp_exts[0])) return RT_LANG_CPP;
+	if (ext_is(ext, cpp_source_exts, sizeof cpp_source_exts / sizeof cpp_source_exts[0]) ||
+	    ext_is(ext, cpp_header_exts, sizeof cpp_header_exts / sizeof cpp_header_exts[0]))
+		return RT_LANG_CPP;
 	if (same_name(ext, dd_string_cstr(".rs"))) return RT_LANG_RUST;
 	if (same_name(ext, dd_string_cstr(".cs"))) return RT_LANG_CSHARP;
 	if (ext_is(ext, typescript_exts, sizeof typescript_exts / sizeof typescript_exts[0])) return RT_LANG_TYPESCRIPT;

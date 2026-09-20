@@ -28,22 +28,59 @@ def check_navigation(session, check, source, markdown):
         session.call("wait_until_idle", {"timeout_ms": 3000}, timeout=10, check=True)
         return session.call("document_read", {}, timeout=10, check=True)["structuredContent"]
 
+    def sidebar_selected():
+        nodes = session.call("snapshot", {"view": "sidebar"}, check=True)["structuredContent"]["nodes"]
+        return [n["name"] for n in nodes if n["role"] == "tree_item" and (n["state"] & 0x40)]
+
+    side = session.call("snapshot", {"view": "sidebar"}, check=True)["structuredContent"]["nodes"]
+    files_tab = next((n for n in side if n["role"] == "tab" and n["name"] == "Files"), None)
+    tabs = next((n for n in side if n["role"] == "tab_list"), None)
+    if files_tab and tabs and not (files_tab["state"] & 0x40):
+        session.call("act", {"action": "select", "view": "sidebar", "id": tabs["id"], "value": files_tab["value"]},
+                     check=True)
+
     definition = follow(2, 26)
     jumped = definition["path"].endswith("scale.c") and definition["cursor"]["line"] == 2
     check(jumped, f"Enter follows the C call across files ({definition['path']}, {definition['cursor']})")
     if jumped:
+        check(sidebar_selected() == ["scale.c"],
+              f"Following a call selects the opened file in Files ({sidebar_selected()})")
         session.call("run_command", {"command": "nav_back"}, check=True)
         back = session.call("document_read", {}, check=True)["structuredContent"]
         check(back["path"].endswith("navigate.c") and back["cursor"] == {"line": 2, "column": 26},
               f"Back returns to the call ({back['cursor']})")
+        check(sidebar_selected() == ["navigate.c"],
+              f"Back selects the returned file in Files ({sidebar_selected()})")
     include = follow(1, 14)
     check(include["path"].endswith("navigate.h"), "Enter opens the C include")
+    check(sidebar_selected() == ["navigate.h"],
+          f"Opening an include selects it in Files ({sidebar_selected()})")
     comment = follow(4, 2)
     check(comment["path"].endswith("navigate.c") and comment["cursor"] == {"line": 4, "column": 2},
           "An identifier inside a continued block comment is not a link")
     string = follow(6, 24)
     check(string["path"].endswith("navigate.c") and string["cursor"] == {"line": 6, "column": 24},
           "An identifier inside a string is not a link")
+
+    # Following a declaration (or Shift+F12) opens Search in Refs mode and shows references.
+    session.call("open", {"path": source, "line": 2, "column": 5, "wait_s": 2}, timeout=10, check=True)
+    session.call("keys", {"keys": ["enter"]}, timeout=10, check=True)
+    session.call("wait_until_idle", {"timeout_ms": 5000}, timeout=10, check=True)
+    side = session.call("snapshot", {"view": "sidebar"}, check=True)["structuredContent"]["nodes"]
+    refs_tab = next((n for n in side if n["role"] == "tab" and n["name"] == "Refs"), None)
+    query_box = next((n for n in side if n["role"] == "edit" and n["name"] == "Search in files"), None)
+    check(refs_tab is not None and bool(refs_tab["state"] & 0x40) and query_box is not None and query_box.get("text") == "run",
+          f"Enter on a declaration opens Search in Refs mode for 'run' ({query_box})")
+
+    # Ctrl+Shift+F from the editor seeds Search in Files from the word under the cursor.
+    session.call("open", {"path": source, "line": 2, "column": 26, "wait_s": 2}, timeout=10, check=True)
+    session.call("run_command", {"command": "edit_search_files"}, check=True)
+    session.call("wait_until_idle", {"timeout_ms": 5000}, timeout=10, check=True)
+    side = session.call("snapshot", {"view": "sidebar"}, check=True)["structuredContent"]["nodes"]
+    text_tab = next((n for n in side if n["role"] == "tab" and n["name"] == "Text"), None)
+    query_box = next((n for n in side if n["role"] == "edit" and n["name"] == "Search in files"), None)
+    check(text_tab is not None and bool(text_tab["state"] & 0x40) and query_box is not None and query_box.get("text") == "scale",
+          f"Find in Files seeds the query from the word under the cursor ({query_box})")
 
 
 def check_document_views(session, check, scope_file, csv_file, malformed_csv):
@@ -114,11 +151,11 @@ def check_sidebar_scroll(session, check, folder):
     session.call("act", {"action": "select", "view": "sidebar", "id": tabs["id"], "value": files["value"]},
                  check=True)
     nodes = sidebar()
-    # Projects are marked on their folder rows: the root project heads the Files tree, which the overview scrolls with
+    check({n["name"] for n in nodes if n["role"] == "tab"} == {"Files", "Search"}, "Two navigation tabs")
     collections = [n for n in nodes if (n["role"], n["name"]) == ("tree", "Files")]
     scrollable = [n for n in nodes if n["role"] in {"list", "tree", "scroll_pane"} and n["actions"] & 0x0100]
     one_panel = len(collections) == 1 and len(scrollable) == 1 and scrollable[0]["role"] == "scroll_pane"
-    check(one_panel, "The overview and the Files tree share one scrollable sidebar panel")
+    check(one_panel, "The Files tree has one scrollable sidebar panel")
     if one_panel:
         offscreen = 0x20000  # UI_STATE_OFFSCREEN
 
@@ -247,7 +284,7 @@ def main():
         with open(cpp_file, "w", encoding="utf-8") as f:
             f.write("struct Widget {\n\tint value = 0;\n};\n\nint compute_answer() {\n\treturn 42;\n}\n")
         with open(md_file, "w", encoding="utf-8") as f:
-            f.write("# Overview\n\nSome searchable marker: RETHINKIFY_MCP_MARKER\n\n## Details\n\nMore text.\n")
+            f.write("# Overview\n\n  RETHINKIFY_MCP_MARKER\n" + "x" * 500 + " RETHINKIFY_MCP_MARKER\n\n## Details\n\nMore text.\n")
         sources = os.path.join(root, "sources")
         os.mkdir(sources)
         c_file = os.path.join(sources, "navigate.c")
@@ -321,17 +358,31 @@ def main():
                 check(any(n["role"] == "image" and n["name"] == "Rethinkify" for n in title),
                       "The title bar exposes Rethinkify's icon")
                 title_tabs = {n["name"]: n for n in title if n["role"] == "tab"}
-                check(set(title_tabs) == {"Code", "Explore"} and title_tabs["Code"]["state"] & 0x40,
-                      "The title bar offers Code and Explore, with Code selected")
-                for name in ("Explore", "Code"):
+                check(set(title_tabs) == {"Navigate", "History"} and title_tabs["Navigate"]["state"] & 0x40,
+                      "The title bar starts in Navigate")
+                for name in ("History", "Navigate"):
                     session.call("act", {"action": "select", "view": "title", "name": "Show",
                                          "value": title_tabs[name]["value"]}, check=True)
-                    if name == "Explore":
+                    if name == "History":
                         session.call("wait_until_idle", {"timeout_ms": 20000}, check=True)
-                        session.call("explore_info", {"color": "health"}, check=True)
-                        session.call("explore_info", {"color": "language"}, check=True)
-                        nodes = session.call("snapshot", {"view": "explore"}, check=True)["structuredContent"]["nodes"]
-                        check(bool(nodes), "Explore survives its timeline refresh during workspace startup")
+                        def history_names(view):
+                            return [n["name"] for n in session.call("snapshot", {"view": view}, check=True)["structuredContent"]["nodes"]]
+                        if git:
+                            check("start" in history_names("commits"), "History lists the fixture commit")
+                            check("deleted.c" in history_names("changed-files"), "History lists the committed files")
+                            check("start" in history_names("patch"), "The diff identifies the selected commit")
+                            rows = session.call("snapshot", {"view": "changed-files"}, check=True)["structuredContent"]["nodes"]
+                            sample = next(n for n in rows if n["name"] == "sample.cpp")
+                            session.call("act", {"action": "select", "view": "changed-files",
+                                                 "id": sample["id"], "key": sample["key"]}, check=True)
+                            session.call("wait_until_idle", {"timeout_ms": 20000}, check=True)
+                            check(any(n.endswith("sample.cpp") for n in history_names("patch")),
+                                  "Selecting another changed file replaces the diff")
+                            session.call("keys", {"keys": ["f5"]}, check=True)
+                            session.call("wait_until_idle", {"timeout_ms": 20000}, check=True)
+                            check("deleted.c" in history_names("changed-files") and
+                                  any(n.endswith("sample.cpp") for n in history_names("patch")),
+                                  "F5 reloads History and preserves the selected file")
                 check_navigation(session, check, c_file, md_file)
                 check_document_views(session, check, scope_file, csv_file, malformed_csv)
                 check_format_document(session, check, format_file, bad_style)
@@ -368,14 +419,19 @@ def main():
 
                 # 4. Search across workspace files.
                 found = session.call("search_files", {"query": "RETHINKIFY_MCP_MARKER"}, check=True)["structuredContent"]
-                check(found.get("total", 0) >= 1 and any("notes.md" in m["file"] for m in found.get("matches", [])),
-                      f"search_files locates RETHINKIFY_MCP_MARKER in notes.md ({found.get('total')})")
+                check(found["settled"], "Search settles once the results arrive")
+                positions = [(m["line"], m["column"]) for m in found["matches"] if Path(m["file"]).name == "notes.md"]
+                check(positions == [(3, 3), (4, 502)], f"Trimmed and clipped previews keep source positions ({positions})")
 
                 # 5. git status, and the review of what changed since HEAD.
                 gs = session.call("git_status", {}, check=True)["structuredContent"]
                 check(isinstance(gs.get("repositories"), list), "git_status returns repositories list")
 
                 if git:
+                    repo = gs["repositories"][0]
+                    status_nodes = session.call("snapshot", {"view": "status"}, check=True)["structuredContent"]["nodes"]
+                    check(any(n["role"] == "text" and repo["name"] in n["name"] and repo["branch"] in n["name"]
+                              for n in status_nodes), "The current repository and branch are plain status text")
                     rv = session.call("review", {}, check=True)["structuredContent"]
                     files = {f["rel_path"]: f for f in rv.get("files", [])}
                     sample = files.get("sample.cpp", {})
@@ -429,9 +485,7 @@ def main():
                 refs = session.call("references", {"symbol": "compute_answer"}, check=True)["structuredContent"]
                 check(refs.get("total", 0) >= 1, f"references finds compute_answer ({refs.get('total')})")
 
-                session.call("act", {"action": "select", "view": "title", "name": "Show",
-                                     "value": title_tabs["Explore"]["value"]}, check=True)
-                exp_open = session.call("explore_info", {"lens": "map", "color": "language"},
+                exp_open = session.call("explore_info", {"open": True, "lens": "map", "color": "language"},
                                         check=True)["structuredContent"]
                 check(exp_open.get("explore_open") is True and exp_open.get("total_files", 0) >= 2,
                       f"explore_info opens Explore map ({exp_open.get('total_files')} files)")
@@ -475,18 +529,12 @@ def main():
                 st_tr = session.call("status", {}, check=True)["structuredContent"]
                 check(st_tr.get("explore_lens") == "trends", "switches Explore lens to trends")
 
-                session.call("act", {"action": "select", "view": "title", "name": "Show",
-                                     "value": title_tabs["Code"]["value"]}, check=True)
+                session.call("explore_info", {"open": False}, check=True)
                 session.call("explore_info", {"filter_category": "cpp_source"}, check=True)
                 st_flt = session.call("status", {}, check=True)["structuredContent"]
                 check(st_flt.get("view") != "explore" and "C/C++" in (st_flt.get("sidebar_filter") or ""),
                       f"closes Explore and filters sidebar ({st_flt.get('sidebar_filter')})")
                 session.call("explore_info", {"filter_category": "clear"}, check=True)
-
-                session.call("run_command", {"command": "view_sidebar_overview"}, check=True)
-                st_ov_off = session.call("status", {}, check=True)["structuredContent"]
-                check(st_ov_off.get("sidebar_overview") is False, "view_sidebar_overview hides sidebar charts")
-                session.call("run_command", {"command": "view_sidebar_overview"}, check=True)
 
                 if git:
                     session.call("run_command", {"command": "review_checkpoint"}, check=True)

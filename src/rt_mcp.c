@@ -322,6 +322,7 @@ static size_t rt_mcp_busy_reasons(ui_agent_list* list)
 	if (rt_mcp_job(RT_JOB_EXPLORE)) rt_mcp_busy_add(list, &count, dd_string_cstr("building Explore model"));
 	if (rt_mcp_job(RT_JOB_GIT)) rt_mcp_busy_add(list, &count, dd_string_cstr("reading git's status"));
 	if (rt_mcp_job(RT_JOB_HISTORY)) rt_mcp_busy_add(list, &count, dd_string_cstr("reading git commit history"));
+	if (rt_mcp_job(RT_JOB_TIMELINE)) rt_mcp_busy_add(list, &count, dd_string_cstr("loading commit details"));
 	if (rt_mcp_job(RT_JOB_REVIEW) || app->review.due_ms != 0)
 		rt_mcp_busy_add(list, &count, dd_string_cstr("reading the changes for the review"));
 	if (rt_mcp_job(RT_JOB_CHECKPOINT)) rt_mcp_busy_add(list, &count, dd_string_cstr("setting the checkpoint"));
@@ -332,8 +333,7 @@ static size_t rt_mcp_busy_reasons(ui_agent_list* list)
 		rt_mcp_busy_add(list, &count,
 		                dd_string_cstr(app->changes.against_disk ? "reading the file on disk to compare"
 		                                                         : "reading the file's changes against the baseline"));
-	if (app->disk.changed_ms != 0) rt_mcp_busy_add(list, &count, dd_string_cstr("following changes on disk"));
-	if (rt_mcp_job(RT_JOB_SEARCH) || app->search.due_ms != 0)
+	if (rt_mcp_job(RT_JOB_SEARCH) || app->search.pending)
 		rt_mcp_busy_add(list, &count, dd_string_cstr("searching the files"));
 	return count;
 }
@@ -355,7 +355,7 @@ static bool rt_mcp_ready_projects(void* ctx)
 static bool rt_mcp_ready_search(void* ctx)
 {
 	(void)ctx;
-	return !rt_mcp_job(RT_JOB_DISK) && !rt_mcp_job(RT_JOB_SEARCH) && rt_state()->search.due_ms == 0;
+	return !rt_mcp_job(RT_JOB_DISK) && !rt_mcp_job(RT_JOB_SEARCH) && !rt_state()->search.pending;
 }
 
 static bool rt_mcp_ready_review(void* ctx)
@@ -368,7 +368,7 @@ static bool rt_mcp_ready_review(void* ctx)
 // The builds the Explore view and the workspace's measures wait for: the model and the index.
 static bool rt_mcp_explore_busy(void)
 {
-	return rt_mcp_job(RT_JOB_EXPLORE) || rt_mcp_index_busy();
+	return rt_mcp_job(RT_JOB_EXPLORE) || rt_mcp_index_busy() || !rt_mcp_ready_review(NULL);
 }
 
 static bool rt_mcp_ready_explore(void* ctx)
@@ -523,12 +523,15 @@ static void rt_mcp_view_write(ui_agent_out* out)
 	const bool review_panel = app->sidebar.tab == RT_TAB_REVIEW;
 	const rt_view_content content = app->flow.mode.content;
 	dd_string view = dd_string_cstr("text");
-	if (rt_explore_shown()) view = dd_string_cstr("explore");
+	if (app->timeline.shown) view = dd_string_cstr("history");
+	else if (rt_explore_shown()) view = dd_string_cstr("explore");
 	else if (app->changes.shown) view = dd_string_cstr(app->changes.against_disk ? "compare with disk" : "changes");
 	else if (content == RT_VIEW_MARKDOWN) view = dd_string_cstr("markdown");
 	else if (content == RT_VIEW_CSV && rt_docview_csv_preview()) view = dd_string_cstr("csv");
 	else if (content == RT_VIEW_HEX) view = dd_string_cstr("hex");
-	const dd_string panel = dd_string_cstr(searching ? "search" : (review_panel ? "review" : "files"));
+	const dd_string panel = dd_string_cstr(app->timeline.shown ? "commits"
+	                                       : searching         ? "search"
+	                                                           : (review_panel ? "review" : "files"));
 	const dd_string keyboard = rt_mcp_keyboard(app);
 	size_t left = 0;
 	if (app->review.block != NULL)
@@ -567,7 +570,7 @@ static void rt_mcp_view_write(ui_agent_out* out)
 	txt_json_writer_member_integer(json, dd_string_cstr("notes"), (int64_t)app->notes.count);
 	txt_json_writer_member_integer(json, dd_string_cstr("zoom"), zoom);
 	txt_json_writer_member_boolean(json, dd_string_cstr("full_screen"), app->flow.full_screen);
-	txt_json_writer_member_boolean(json, dd_string_cstr("sidebar_overview"), app->sidebar.overview);
+	txt_json_writer_member_boolean(json, dd_string_cstr("sidebar_overview"), false);
 	const dd_string filter = rt_mcp_filter_text();
 	if (filter.len != 0) txt_json_writer_member_text(json, dd_string_cstr("sidebar_filter"), filter);
 	if (rt_explore_shown())
@@ -986,7 +989,7 @@ static void rt_mcp_write_explore(ui_agent_result* result)
 	txt_json_writer* json = ui_agent_result_json(result);
 	txt_json_writer_object(json);
 	txt_json_writer_member_boolean(json, dd_string_cstr("explore_open"), rt_explore_shown());
-	txt_json_writer_member_boolean(json, dd_string_cstr("sidebar_overview"), app->sidebar.overview);
+	txt_json_writer_member_boolean(json, dd_string_cstr("sidebar_overview"), false);
 	txt_json_writer_member_text(json, dd_string_cstr("sidebar_filter"), rt_mcp_filter_text());
 	txt_json_writer_member_integer(json, dd_string_cstr("total_files"), (int64_t)stats.total_files);
 	txt_json_writer_member_integer(json, dd_string_cstr("total_bytes"), (int64_t)stats.total_bytes);
@@ -1327,7 +1330,7 @@ static void rt_mcp_tool_search_files(void* ctx, ui_agent_call* call)
 		ui_agent_result_fail(result, dd_status_name(DD_NO_MEMORY));
 		return;
 	}
-	const dd_status status = rt_search_request(query);
+	const dd_status status = rt_search_run(query, RT_SEARCH_TEXT, true);
 	if (status != DD_OK)
 	{
 		rt_mcp_wait_release(wait);
@@ -1491,15 +1494,20 @@ static void rt_mcp_tool_symbols(void* ctx, ui_agent_call* call)
 
 	dd_arena* scratch = rt_mcp_scratch();
 	const dd_arena_mark mark = dd_arena_save(scratch);
-	const rt_symbol* all = NULL;
-	const dd_block* index_block = NULL;
 	size_t capacity = 0;
 	rt_symbol_view in_file = {NULL, 0};
+	rt_symbol_view* groups = &in_file;
+	size_t group_count = 1;
 	dd_string file_path = dd_string_cstr("");
 	if (workspace)
 	{
-		index_block = rt_mcp_index_block();
-		if (index_block != NULL) all = rt_index_symbols_in(index_block, &capacity);
+		const dd_status status = rt_index_workspace_symbols(scratch, &groups, &group_count, &capacity);
+		if (status != DD_OK)
+		{
+			ui_agent_result_fail(result, dd_status_name(status));
+			dd_arena_restore(scratch, mark);
+			return;
+		}
 	}
 	else
 	{
@@ -1532,39 +1540,25 @@ static void rt_mcp_tool_symbols(void* ctx, ui_agent_call* call)
 	}
 	size_t found = 0;
 	size_t total = 0;
-	if (workspace)
+	for (size_t g = 0; g < group_count; ++g)
 	{
-		for (size_t i = 0; i < capacity; ++i)
+		for (size_t i = 0; i < groups[g].len; ++i)
 		{
-			const rt_symbol* sym = &all[i];
-			const dd_string name = rt_index_name_in(index_block, sym->name);
-			const dd_string sym_scope = sym->scope != 0 ? rt_index_name_in(index_block, sym->scope)
-			                                            : dd_string_cstr("");
+			const rt_symbol* sym = &groups[g].p[i];
+			const dd_string name = rt_index_name(sym->name);
+			const dd_string sym_scope = rt_index_name(sym->scope);
 			if (query.len != 0 && !rt_mcp_icontains(name, query) && !rt_mcp_icontains(sym_scope, query)) continue;
-			if (by_complexity && sym->complexity == 0) continue;
+			if (workspace && by_complexity && sym->complexity == 0) continue;
 			++total;
-			const uint32_t rank = rt_mcp_rank(name, query);
+			const uint32_t rank = workspace ? rt_mcp_rank(name, query) : 0;
 			if (!by_default || rank == 0 || found < limit * 8)
 			{
 				rows[found] = (rt_mcp_symbol){.sym = sym,
-				                              .file = rt_index_file_in(index_block, sym->file),
+				                              .file = workspace ? rt_index_file_path(sym->file) : file_path,
 				                              .order = (uint32_t)found,
 				                              .rank = rank};
 				++found;
 			}
-		}
-	}
-	else
-	{
-		for (size_t i = 0; i < in_file.len; ++i)
-		{
-			const rt_symbol* sym = &in_file.p[i];
-			const dd_string name = rt_index_name(sym->name);
-			const dd_string sym_scope = sym->scope != 0 ? rt_index_name(sym->scope) : dd_string_cstr("");
-			if (query.len != 0 && !rt_mcp_icontains(name, query) && !rt_mcp_icontains(sym_scope, query)) continue;
-			++total;
-			rows[found] = (rt_mcp_symbol){.sym = sym, .file = file_path, .order = (uint32_t)found, .rank = 0};
-			++found;
 		}
 	}
 	if (found > 1 && (workspace || by_complexity || by_size))
@@ -1591,10 +1585,8 @@ static void rt_mcp_tool_symbols(void* ctx, ui_agent_call* call)
 	{
 		const rt_mcp_symbol* row = &rows[i];
 		const rt_symbol* sym = row->sym;
-		const dd_string name = workspace ? rt_index_name_in(index_block, sym->name) : rt_index_name(sym->name);
-		const dd_string sym_scope = sym->scope != 0 ? (workspace ? rt_index_name_in(index_block, sym->scope)
-		                                                         : rt_index_name(sym->scope))
-		                                            : dd_string_cstr("");
+		const dd_string name = rt_index_name(sym->name);
+		const dd_string sym_scope = rt_index_name(sym->scope);
 		const dd_string kind = rt_index_kind_name(sym->kind);
 		const uint32_t end_line = sym->end_line >= sym->line ? sym->end_line : sym->line;
 		const uint32_t span = end_line - sym->line + 1;
@@ -1998,6 +1990,7 @@ static void rt_mcp_tool_explore_info(void* ctx, ui_agent_call* call)
 static void rt_mcp_tool_change_briefing(void* ctx, ui_agent_call* call)
 {
 	(void)ctx;
+	if (rt_state()->review.generation == 0) rt_review_restart();
 	ui_agent_result* result = ui_agent_call_result(call);
 	const uint32_t max_files = (uint32_t)rt_mcp_clamp(rt_mcp_int(call, "max_files", 40), 1, 200);
 	bool toggled = false;
@@ -2047,6 +2040,7 @@ static void rt_mcp_tool_change_briefing(void* ctx, ui_agent_call* call)
 static void rt_mcp_tool_code_quality(void* ctx, ui_agent_call* call)
 {
 	(void)ctx;
+	if (rt_state()->review.generation == 0) rt_review_restart();
 	ui_agent_result* result = ui_agent_call_result(call);
 	const dd_string path = rt_mcp_text(call, "path", "");
 	const dd_string raw_prefix = rt_mcp_text(call, "path_prefix", "");
@@ -2128,7 +2122,7 @@ static const ui_agent_topic rt_mcp_topics[] = {
 			"prompt Copy as Prompt makes.\n"
 			"- projects lists the projects the folder holds and the commands that run, build and test each.\n"
 			"- git_status lists discovered repositories, branches and working-tree changes.\n"
-			"- run_command runs any navigation, review or edit command; a project's console needs the launch tier."),
+			"- run_command runs navigation, review or edit commands; opening a folder console needs the launch tier."),
 	},
 };
 
@@ -2287,8 +2281,8 @@ static const ui_agent_tool rt_mcp_tool_table[] = {
 		.title = DD_STR("List the projects the folder holds"),
 		.description = DD_STR(
 			"The projects found from the folder's manifests (dd, just, make, CMake, Cargo, .NET, Node, Python), "
-			"each with its folder and the console commands that run, build and test it. run_command project_run, "
-			"project_build, project_test and project_console open a console for the document's project (launch tier)."),
+			"each with its folder and detected run, build and test commands. project_console opens a blank "
+			"console in the selected folder (launch tier)."),
 		.input_schema = DD_STR("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"),
 		.tier = UI_AGENT_TIER_READ,
 		.flags = UI_AGENT_TOOL_READ_ONLY | UI_AGENT_TOOL_IDEMPOTENT | UI_AGENT_TOOL_NEEDS_WINDOW,
@@ -2296,14 +2290,14 @@ static const ui_agent_tool rt_mcp_tool_table[] = {
 	},
 	{
 		.name = DD_STR("explore_info"),
-		.title = DD_STR("Inspect or configure Code Explore and Sidebar Overview"),
+		.title = DD_STR("Inspect workspace analysis and configure Explore"),
 		.description = DD_STR(
 			"Returns codebase category breakdown, Explore model stats (files, symbols, commits, import edges, "
 			"Code Health three ways, Lakos NCCD, Tarjan cycles, DSM, hotspots, change blast radius) and optionally "
 			"switches Explore open/closed, lens, color mode, dependency scope, or sidebar category filter."),
 		.input_schema = DD_STR(
 			"{\"type\":\"object\",\"properties\":{\"open\":{\"type\":\"boolean\","
-			"\"description\":\"Open or close Explore mode (F4)\"},"
+			"\"description\":\"Open or close the agent analysis view\"},"
 			"\"lens\":{\"type\":\"string\",\"enum\":[\"map\",\"changes\",\"dependencies\",\"hotspots\",\"trends\"],"
 			"\"description\":\"Switch Explore lens\"},"
 			"\"color\":{\"type\":\"string\",\"enum\":[\"language\",\"heat\",\"health\",\"git\",\"findings\"],"

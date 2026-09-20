@@ -23,6 +23,7 @@ int main(void)
 	pf_config config;
 	memset(&config, 0, sizeof config);
 	config.name = dd_string_cstr("rethinkify");
+	config.crash_reports = true;
 	config.app_id = dd_string_cstr("rethinkify");
 	config.alloc = rt_alloc();
 	config.ui = rt_ui_app();

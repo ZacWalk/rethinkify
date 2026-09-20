@@ -65,8 +65,9 @@ static void should_keep_every_binding_unique(rt_test_run* run)
 		{RT_CMD_REVIEW_PREVIOUS_FINDING, UI_MOD_SHIFT | ((uint32_t)UI_KEY_F1 + 7u)},
 		{RT_CMD_REVIEW_ADD_NOTE, UI_MOD_CTRL | UI_MOD_SHIFT | 'N'},
 		{RT_CMD_VIEW_NEXT_RESULT, UI_KEY_F1 + 2},
-		{RT_CMD_VIEW_TOGGLE_CHANGES, UI_MOD_CTRL | UI_MOD_SHIFT | 'G'},
 		{RT_CMD_VIEW_REFRESH_FOLDER, UI_MOD_CTRL | UI_MOD_SHIFT | 'R'},
+		{RT_CMD_VIEW_REFRESH_FOLDER, UI_KEY_F1 + 4},
+		{RT_CMD_VIEW_HISTORY, UI_KEY_F1 + 3},
 		{RT_CMD_EDIT_FORMAT_DOCUMENT, UI_MOD_ALT | UI_MOD_SHIFT | 'F'},
 		{RT_CMD_NAV_QUICK_OPEN, UI_MOD_CTRL | 'P'},
 		{RT_CMD_NAV_COMMAND_PALETTE, UI_MOD_CTRL | UI_MOD_SHIFT | 'P'},
@@ -82,14 +83,13 @@ static void should_keep_every_binding_unique(rt_test_run* run)
 	}
 	rt_test_expect_true(run, bound, dd_string_cstr("the keys the tests name are bound to their commands"));
 
-	const uint32_t bare[] = {RT_CMD_HELP_RUN_TESTS, RT_CMD_PROJECT_RUN, RT_CMD_PROJECT_BUILD, RT_CMD_PROJECT_TEST,
-	                         RT_CMD_PROJECT_CONSOLE};
+	const uint32_t bare[] = {RT_CMD_HELP_RUN_TESTS, RT_CMD_PROJECT_CONSOLE};
 	bool keyless = true;
 	for (size_t i = 0; i < sizeof bare / sizeof bare[0]; ++i)
 	{
 		if (rows[bare[i]].keys[0] != 0) keyless = false;
 	}
-	rt_test_expect_true(run, keyless, dd_string_cstr("Run Tests and a project's commands have no key"));
+	rt_test_expect_true(run, keyless, dd_string_cstr("Run Tests and Open Console Here have no key"));
 }
 
 static void should_name_every_row_uniquely(rt_test_run* run)

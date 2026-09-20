@@ -155,16 +155,30 @@ static void should_build_and_query_reverse_index(rt_test_run* run)
 
 static void should_build_the_same_reverse_index_for_any_participants(rt_test_run* run)
 {
-	rt_source sources[2];
-	if (!write_source(run, dd_string_cstr("a.cpp"), rindex_file_a, &sources[0]))
+	// Three leading punctuation bytes share a bucket. Repeat its keys across files in reverse lexical order.
+	uint8_t text[3 * 26 * 26 * 6 + 128];
+	size_t n = rindex_file_a.len;
+	memcpy(text, rindex_file_a.p, n);
+	for (int a = '#'; a >= '!'; --a)
+		for (int b = 'z'; b >= 'a'; --b)
+			for (int c = 'z'; c >= 'a'; --c)
+			{
+				text[n++] = '/';
+				text[n++] = '/';
+				text[n++] = (uint8_t)a;
+				text[n++] = (uint8_t)b;
+				text[n++] = (uint8_t)c;
+				text[n++] = '\n';
+			}
+	rt_source sources[3];
+	const dd_string body = dd_string_make(text, n);
+	if (!write_source(run, dd_string_cstr("a.cpp"), body, &sources[0]) ||
+	    !write_source(run, dd_string_cstr("b.cpp"), body, &sources[1]) ||
+	    !write_source(run, dd_string_cstr("c.cpp"), body, &sources[2]))
 	{
 		return;
 	}
-	if (!write_source(run, dd_string_cstr("b.cpp"), rindex_file_b, &sources[1]))
-	{
-		return;
-	}
-	const rt_source_view view = {sources, 2};
+	const rt_source_view view = {sources, 3};
 	const dd_block* single = NULL;
 	dd_status status = rt_rindex_scan(view, NULL, &single);
 	if (!rt_test_expect_true(run, status == DD_OK && single != NULL,
@@ -187,6 +201,10 @@ static void should_build_the_same_reverse_index_for_any_participants(rt_test_run
 	                  single->size == several->size && memcmp(single, several, single->size) == 0;
 	rt_test_expect_true(run, started, dd_string_cstr("a four-participant pool starts"));
 	rt_test_expect_true(run, same, dd_string_cstr("one participant and four build the same bytes"));
+	rt_u32_view files = {0};
+	const bool found = rt_rindex_candidates_in(single, dd_string_cstr("!az"), rt_test_arena(run), &files);
+	rt_test_expect_true(run, found && files.len == 3 && files.p[0] == 0 && files.p[1] == 1 && files.p[2] == 2,
+	                    dd_string_cstr("equal trigrams keep ascending file IDs"));
 	rt_block_free(several);
 	rt_block_free(single);
 	rt_rindex_stop();

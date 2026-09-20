@@ -335,6 +335,8 @@ dd_string rt_index_file_in(const dd_block* index, uint32_t file);
 dd_string rt_index_name_in(const dd_block* index, uint32_t name);
 // Every symbol of the block, in file order; *count receives their number.
 const rt_symbol* rt_index_symbols_in(const dd_block* index, size_t* count);
+// Current declarations in file order, with open buffers replacing their disk versions even when empty.
+dd_status rt_index_workspace_symbols(dd_arena* scratch, rt_symbol_view** groups, size_t* count, size_t* total);
 // The word a kind is shown by (cpp::to_string): "function", "class", "alias" and so on; "unknown" for any other value.
 dd_string rt_index_kind_name(uint8_t kind);
 

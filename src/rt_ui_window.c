@@ -39,6 +39,9 @@ static const ui_slot main_slots[] = {
 	{.slot = RT_SLOT_SIDEBAR,
      .dock = UI_LEFT,
      .split = {.initial = RT_SIDEBAR_WIDTH, .min = RT_SIDEBAR_MIN, .max = RT_SIDEBAR_MAX}},
+	{.slot = RT_SLOT_COMMITS, .dock = UI_LEFT, .hidden = 1, .split = {.initial = 340, .min = 160, .max = 720}},
+	{.slot = RT_SLOT_FILES, .dock = UI_LEFT, .hidden = 1, .split = {.initial = 236, .min = 120, .max = 600}},
+	{.slot = RT_SLOT_PATCH, .dock = UI_FILL, .hidden = 1},
 	{.slot = RT_SLOT_DOCS, .dock = UI_FILL},
 };
 
@@ -58,17 +61,33 @@ static void init_theme(void)
 	app_theme.divider = s->hairline;
 	app_theme.hover = s->hover;
 	app_theme.selection = s->selected_focus;
-	app_theme.selection_inactive = s->selected;
+	app_theme.selection_inactive = rt_colour_lerp(s->panel, s->accent, 0.20f);
 	app_theme.current_line = s->current_line;
 	app_theme.edit = s->field;
 	app_theme.popup = s->menu;
 	app_theme.popup_border = s->hairline;
 	app_theme.scroll_thumb = s->thumb;
 	app_theme.link = s->accent;
+	app_theme.added = UINT32_C(0x2E92CF5A);
+	app_theme.removed = UINT32_C(0x2E807EFF);
 	app_theme.changed = rt_changed_line_colour();
+	app_theme.success = rt_rgb(90, 207, 146);
 	app_theme.error = rt_finding_colour(2);
 	app_theme.warning = rt_finding_colour(1);
 	app_theme.info = rt_finding_colour(0);
+	app_theme.gutter = s->canvas;
+	app_theme.gutter_text = s->text_dim;
+	app_theme.badge = s->selected;
+	app_theme.badge_text = s->text;
+	app_theme.code[TXT_STYLE_CODE_CONTROL] = 0xFFFFA9D9;
+	app_theme.code[TXT_STYLE_CODE_KEYWORD] = 0xFFFFB57F;
+	app_theme.code[TXT_STYLE_CODE_TYPE] = 0xFFD4D578;
+	app_theme.code[TXT_STYLE_CODE_FUNCTION] = 0xFF9DDCEF;
+	app_theme.code[TXT_STYLE_CODE_CONSTANT] = 0xFFFFC59F;
+	app_theme.code[TXT_STYLE_CODE_COMMENT] = 0xFFA2B58D;
+	app_theme.code[TXT_STYLE_CODE_STRING] = 0xFF93BAEE;
+	app_theme.code[TXT_STYLE_CODE_NUMBER] = 0xFFABD4AF;
+	app_theme.code[TXT_STYLE_CODE_ESCAPE] = 0xFF77C6FF;
 }
 
 const ui_app_def* rt_ui_app(void)
@@ -146,6 +165,7 @@ dd_status rt_ui_open(const bool offscreen, const pf_placement* placement)
 	status = ui_window_set_view(w, RT_SLOT_TITLE, rt_ui_title_view(), rt_chrome_title_fn, NULL);
 	if (status == DD_OK) status = ui_window_set_view(w, RT_SLOT_STATUS, rt_ui_status_view(), rt_chrome_status_fn, NULL);
 	if (status == DD_OK) status = ui_window_set_view(w, RT_SLOT_SIDEBAR, rt_ui_sidebar_view(), rt_sidebar_fn, NULL);
+	if (status == DD_OK) status = rt_history_init(w);
 	if (status == DD_OK)
 	{
 		const bool explore = rt_explore_shown();
@@ -194,6 +214,7 @@ void rt_ui_sync(void)
 
 	const uint32_t bits = app->flow.invalid;
 	app->flow.invalid = 0;
+	rt_history_sync(w);
 
 	const bool explore = rt_explore_shown();
 	ui_view* docs = rt_ui_docs_view();
@@ -270,7 +291,6 @@ static uint32_t handle_posted(const ui_posted* posted)
 		}
 		return UI_DONE;
 	}
-	case RT_POST_DISK_CHANGED: rt_disk_changed(); return UI_DONE;
 	case RT_POST_OPEN_FILE:
 	case RT_POST_OPEN_FOLDER:
 	case RT_POST_SAVE_AS:
@@ -356,12 +376,6 @@ void rt_ui_set_sidebar_ratio(const double ratio)
 	const double width_dips = (double)info.size.width / info.scale;
 	if (width_dips <= 0.0) return;
 	ui_window_set_slot_size(w, RT_SLOT_SIDEBAR, (float)(ratio * width_dips));
-}
-
-void rt_ui_show_sidebar(const bool shown)
-{
-	ui_window* w = rt_ui_window();
-	if (w != NULL) ui_window_show_slot(w, RT_SLOT_SIDEBAR, shown);
 }
 
 void rt_ui_set_modal(const bool open)

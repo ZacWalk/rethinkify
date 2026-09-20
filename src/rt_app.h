@@ -36,6 +36,7 @@
 #include "rt_tree.h"
 #include "rt_workspace.h"
 #include "rt_git.h"
+#include "rt_history.h"
 #include "rt_disk.h"
 #include "rt_search.h"
 #include "rt_updates.h"
@@ -72,6 +73,7 @@ enum rt_action
 	RT_ACT_LIST = 35000,    // the file tree, the search panel, the sidebar's tabs (rt_tree.h, rt_searchview.h)
 	RT_ACT_REVIEW = 40000,  // the Review queue, notes and the checkpoint (rt_queue.h, rt_review.h)
 	RT_ACT_EXPLORE = 45000, // Explore and its lenses (rt_explore_view.h)
+	RT_ACT_HISTORY = 47000,
 	RT_ACT_DIALOG = 50000,  // answers of questions and file dialogs (rt_dialog.h)
 	RT_ACT_ADDRESS = 55000, // the address box and quick open (rt_address.h, rt_quick.h)
 	RT_ACT_CHROME = 60000,  // the title bar, status bar, breadcrumbs and caption (rt_chrome.h)
@@ -79,15 +81,12 @@ enum rt_action
 	RT_ACT_LIMIT = 70000,
 };
 
-// The shell's own actions. Timers post the first three when they fire; a job's worker posts JOB_DONE with its kind as
-// the value; the folder watch posts DISK_CHANGED.
+// The shell's timers and job deliveries.
 enum rt_shell_action
 {
 	RT_ACT_SHELL_TIMER_SEARCH = RT_ACT_SHELL + 1,
-	RT_ACT_SHELL_TIMER_DISK = RT_ACT_SHELL + 2,
 	RT_ACT_SHELL_TIMER_REVIEW = RT_ACT_SHELL + 3,
 	RT_ACT_SHELL_JOB_DONE = RT_ACT_SHELL + 4,
-	RT_ACT_SHELL_DISK_CHANGED = RT_ACT_SHELL + 5,
 };
 
 // The documents open now, by slot. A slot is taken by rt_docs_add and given up by rt_docs_remove or by the eviction
@@ -138,6 +137,7 @@ typedef struct rt_app
 	rt_tree_state tree;
 	rt_workspace_state workspace;
 	rt_git_state history;
+	rt_history_state timeline;
 	rt_disk_state disk;
 	rt_search_state search;
 	rt_updates_state updates;

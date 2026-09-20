@@ -6,7 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Owner: WP4. The Files tab's folder tree (view_list_files.h) as the sidebar's stock UI_TREE (RT_SIDE_FILES): its rows,
-// its category and day filters, the drag that moves rows, and the file operations (rename, new folder, delete) the tree
+// its category and day filters, and the file operations the tree
 // offers. The rows are rebuilt by rt_tree_populate from the workspace's listing; the tree keeps the key of the row chosen,
 // a hash of its path, which a rebuild keeps.
 
@@ -43,7 +43,7 @@ enum
 };
 
 // The tree's state (rt_app.tree): the rows of the last populate and the records bound from them, the cursor, the folders
-// shown open, the rename that waits for its row, and the delete question in progress.
+// shown open, and the delete question in progress.
 typedef struct rt_tree_state
 {
 	rt_tree_row* rows; // in the build arena; rebuilt by rt_tree_populate
@@ -63,9 +63,8 @@ typedef struct rt_tree_state
 	dd_arena_mark build_mark;
 	dd_arena call; // what a call returns (rt_tree_target, the copy path), valid until the next call
 	dd_arena_mark call_mark;
-	bool ready;          // the arenas are set up
-	uint64_t rename_key; // a rename asked for a row the listing has not yet bound (a new folder); zero for none
-	bool asking;         // the delete question is shown
+	bool ready;  // the arenas are set up
+	bool asking; // the delete question is shown
 	bool ask_folder;
 	dd_string ask_rel; // its path, in text
 } rt_tree_state;
@@ -92,14 +91,12 @@ bool rt_tree_row_at(size_t index, rt_tree_row_view* out);
 bool rt_tree_project_of(uint64_t key, size_t* index);
 
 // Populates the rows and binds them to the sidebar's tree, each a record with its name, git's marks as its badge, its
-// depth and whether it is a folder; the cursor's record is focused and selected, and an open folder expanded. A rename
-// that waited for its row begins once the row is bound. Called by rt_sidebar_sync.
+// depth and whether it is a folder; the cursor's record is focused and selected, and an open folder expanded.
 void rt_tree_bind(void);
 
 // The tree control's events, from rt_sidebar_fn: a selection opens the file it reaches; Enter or a double click opens the
 // row (a folder opens or shuts, a file opens with the keyboard); a folder's chevron opens or shuts it, reading a lazy one;
-// a rename in place renames on disk; a drop moves the tree's own rows, or copies files from outside, into the folder under
-// it; a drag carries the selected rows' paths; Copy copies them; the right button opens the Files menu. view may be null,
+// Copy copies the selected paths; the right button opens the Files menu. view may be null,
 // as a test sends one. UI_DEFAULT for an event that is not the tree's.
 uint32_t rt_tree_event(ui_view* view, const ui_event* e, ui_reply* reply);
 
@@ -112,27 +109,14 @@ dd_string rt_tree_path_of(uint64_t key);
 // The row the tree's commands act on: the selected row, or the active file when none is selected. False when neither exists.
 bool rt_tree_target(dd_string* path, bool* is_folder);
 
-// The file operations on that row. Each answers DD_OK when it began. Rename puts the row's name in an edit in place; delete
+// The file operations on that row. Each answers DD_OK when it began. Delete
 // asks first (rt_main_ask) and moves the row to the wastebasket on Yes.
-dd_status rt_tree_rename_target(void);
-dd_status rt_tree_new_folder(void);
 dd_status rt_tree_delete_target(void);
 dd_status rt_tree_reveal_target(void);
 dd_status rt_tree_copy_target_path(bool relative);
 
-// Renames the row with key to name in its folder (C++ rename_item): what a rename in place commits.
-void rt_tree_rename(uint64_t key, dd_string name);
-
 // Show in Files: selects the row of path and reveals it, as C++'s show_folder_in_files does.
 void rt_tree_select_path(dd_string path);
-
-// A name a file or folder may take (C++ is_valid_item_name): not empty, at most 255 bytes, not "." or "..", not ending in a
-// dot or a space, without control characters or the characters Windows forbids, and not a device name.
-bool rt_tree_is_valid_name(dd_string name);
-
-// Whether the items named by item_rel (a file, or a folder with item_folder) may move into folder_rel: not into itself or
-// below itself, and not to the folder they are in already. Paths are relative to the root, with '/' between parts.
-bool rt_tree_may_drop(dd_string item_rel, bool item_folder, dd_string folder_rel);
 
 // Frees the tree's arenas at exit; the state is left as it was before the window started, and the next use makes them
 // again.

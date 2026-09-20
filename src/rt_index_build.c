@@ -418,11 +418,19 @@ static dd_status index_pack(dd_arena* arena, const rt_source_view files, const r
 	sort_ids(order, tmp, g, compare_names, &global);
 	for (size_t k = 0; k < g; ++k) final_of[order[k]] = (uint32_t)k;
 
-	rt_names sorted;
-	if (rt_names_init(&sorted, arena) != DD_OK) return DD_NO_MEMORY;
+	// The global names are already unique. The resolver and the packed index only read the sorted
+	// bytes and offsets; interning them a second time would rebuild a hash table that nobody queries.
+	rt_names sorted = {0};
+	sorted.count = g;
+	sorted.offsets = dd_arena_array(arena, g + 1, sizeof *sorted.offsets, _Alignof(uint32_t));
+	sorted.blob = dd_arena_alloc_uninit(arena, global.blob_len != 0 ? global.blob_len : 1, 1);
+	if (sorted.offsets == NULL || sorted.blob == NULL) return DD_NO_MEMORY;
 	for (size_t k = 0; k < g; ++k)
 	{
-		if (rt_names_id(&sorted, rt_names_text(&global, order[k])) != (uint32_t)k || sorted.failed) return DD_NO_MEMORY;
+		const dd_string text = rt_names_text(&global, order[k]);
+		if (text.len != 0) memcpy(sorted.blob + sorted.blob_len, text.p, text.len);
+		sorted.blob_len += text.len;
+		sorted.offsets[k + 1] = (uint32_t)sorted.blob_len;
 	}
 	for (size_t p = 0; p < part_count; ++p)
 	{

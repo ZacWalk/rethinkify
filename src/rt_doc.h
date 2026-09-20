@@ -94,6 +94,9 @@ dd_status rt_doc_fill(rt_doc* doc, const dd_block* read);
 // bytes. The block stays the caller's: it is freed by the caller, as rt_doc_fill leaves it.
 dd_string rt_doc_read_text(const dd_block* read);
 
+// After the saved text matches, accept a timestamp-only change without resetting the buffer or its undo history.
+bool rt_doc_confirm_unchanged(rt_doc* doc, const dd_block* read);
+
 // The text of path, read as rt_doc_read reads it, with the same limits and LF line breaks, in scratch, which the caller
 // restores. No block is made. DD_UNSUPPORTED for a binary file.
 dd_status rt_doc_read_text_scratch(dd_string path, dd_arena* scratch, dd_string* text, dd_error* error);

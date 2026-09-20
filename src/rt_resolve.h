@@ -164,6 +164,7 @@ typedef struct rt_resolve_link_cache
 	uint32_t symbols_generation;
 	txt_selection range;
 	bool found;
+	bool passive;
 	uint8_t description[512];
 	size_t description_len;
 } rt_resolve_link_cache;
@@ -205,11 +206,17 @@ bool rt_resolve_name(const rt_resolve_env* env, uint32_t file, uint32_t line, ui
 // Every answer the name at line and column of file gives. DD_NO_MEMORY when the scratch arena refuses.
 dd_status rt_resolve_at(const rt_resolve_env* env, uint32_t file, uint32_t line, uint32_t column, rt_resolution* out);
 
+// For languages without the C++ resolver, link a name only to a unique same-language function or type definition.
+// Returns false at the definition itself or without a unique target. The candidate lives in env's scratch.
+bool rt_resolve_indexed_link(const rt_resolve_env* env, dd_string path, uint32_t line, uint32_t column, dd_string word,
+                             rt_resolution* out);
+
 // Opens the declaration of the name under the caret (C++'s go_to_definition) and selects it; a repeat goes to the next of what it
 // found. DD_NOT_FOUND where none.
 dd_status rt_resolve_definition_at_caret(void);
-/* Whether the active document has a resolvable link at this byte. Does not move the caret or start index work. */
-bool rt_resolve_link_at(const txt_buffer* buffer, txt_location at, txt_selection* range);
+/* Whether the active document has a link or searchable identifier at this byte. passive is true for an unresolved
+   identifier (no hover underline, single-click searches workspace files). Does not move the caret or start index work. */
+bool rt_resolve_link_at(const txt_buffer* buffer, txt_location at, txt_selection* range, bool* passive);
 // Follows the resolved link that UI_CODE put the caret on, without F12's candidate cycling or workspace fallback.
 dd_status rt_resolve_follow_link(void);
 /* The description of the last resolved link, if the active buffer and its indexes still match. */

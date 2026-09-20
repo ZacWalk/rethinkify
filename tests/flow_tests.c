@@ -21,11 +21,14 @@
 #include "rt_seams.h"
 #include "rt_settings.h"
 #include "rt_test_support.h"
+#include "rt_tree.h"
 #include "rt_ui.h"
 #include "rt_util.h"
 #include "rt_workspace.h"
 
 #include "libdesktop/platform.h"
+#include "libdesktop/sys/file.h"
+#include "libdesktop/sys/path.h"
 #include "libdesktop/sys/sync.h"
 #include "libdesktop/sys/transfer.h"
 #include "libdesktop/text/buffer.h"
@@ -76,6 +79,7 @@ static void reset_flow(void)
 	dd_arena_free(&f->root_text);
 	dd_arena_free(&f->scratch);
 	memset(f, 0, sizeof *f);
+	rt_tree_free();
 
 	rt_session_free(&app->session);
 	(void)rt_session_init(&app->session);
@@ -339,8 +343,7 @@ static void should_keep_only_the_newest_back_places(rt_test_run* run)
 	}
 	size_t walked = 0;
 	while (walked < 100 && rt_flow_back()) ++walked;
-	rt_test_expect_equal_size(run, RT_HISTORY_ENTRIES, walked,
-	                          dd_string_cstr("the newest sixty-four places are kept"));
+	rt_test_expect_equal_size(run, RT_HISTORY_ENTRIES, walked, dd_string_cstr("the newest sixty-four places are kept"));
 	reset_flow();
 }
 
@@ -448,8 +451,7 @@ static void should_read_a_file_through_a_load_job(rt_test_run* run)
 	                    dd_string_cstr("its text is read from its file"));
 	if (doc != NULL)
 	{
-		rt_test_expect_equal_string(run, dd_string_cstr("loaded text"),
-		                            txt_buffer_line(rt_doc_buffer(doc), 0),
+		rt_test_expect_equal_string(run, dd_string_cstr("loaded text"), txt_buffer_line(rt_doc_buffer(doc), 0),
 		                            dd_string_cstr("the first line"));
 	}
 	jobs_stop(&fj);
@@ -536,8 +538,7 @@ static void should_keep_the_newest_read_of_a_document(rt_test_run* run)
 	rt_test_expect_true(run, doc != NULL && rt_doc_disk_time(doc) > 1, dd_string_cstr("the document is read"));
 	if (doc != NULL)
 	{
-		rt_test_expect_equal_string(run, dd_string_cstr("newest text"),
-		                            txt_buffer_line(rt_doc_buffer(doc), 0),
+		rt_test_expect_equal_string(run, dd_string_cstr("newest text"), txt_buffer_line(rt_doc_buffer(doc), 0),
 		                            dd_string_cstr("its text is the file's"));
 	}
 	jobs_stop(&fj);
@@ -550,8 +551,8 @@ static void should_keep_recent_files_most_recent_first(rt_test_run* run)
 {
 	reset_flow();
 	dd_string a_path, b_path, c_path;
-	if (!rt_test_file(run, dd_string_cstr("a.txt"), &a_path) ||
-	    !rt_test_file(run, dd_string_cstr("b.txt"), &b_path) || !rt_test_file(run, dd_string_cstr("c.txt"), &c_path))
+	if (!rt_test_file(run, dd_string_cstr("a.txt"), &a_path) || !rt_test_file(run, dd_string_cstr("b.txt"), &b_path) ||
+	    !rt_test_file(run, dd_string_cstr("c.txt"), &c_path))
 	{
 		reset_flow();
 		return;
@@ -599,7 +600,6 @@ static void should_remember_recent_root_folders_most_recent_first(rt_test_run* r
 
 	if (open_doc(a_path, none()) == NULL)
 	{
-		rt_disk_stop();
 		rt_workspace_reset();
 		reset_flow();
 		return;
@@ -616,7 +616,6 @@ static void should_remember_recent_root_folders_most_recent_first(rt_test_run* r
 		(void)snprintf(name, sizeof name, "f%d", i);
 		if (!rt_test_file(run, dd_string_cstr(name), &names[i]))
 		{
-			rt_disk_stop();
 			rt_workspace_reset();
 			reset_flow();
 			return;
@@ -625,7 +624,6 @@ static void should_remember_recent_root_folders_most_recent_first(rt_test_run* r
 	}
 	rt_test_expect_equal_size(run, RT_RECENT_FOLDERS, folders->count, dd_string_cstr("capped at eight"));
 	rt_test_expect_equal_string(run, names[9], rt_text_list_get(folders, 0), dd_string_cstr("the newest kept first"));
-	rt_disk_stop();
 	rt_workspace_reset();
 	reset_flow();
 }
@@ -656,7 +654,6 @@ static void should_restore_a_session_document_without_moving_the_root(rt_test_ru
 	const rt_doc* shown = rt_docs_active(&app->docs);
 	rt_test_expect_true(run, shown != NULL && rt_path_compare(rt_doc_path(shown), file) == 0,
 	                    dd_string_cstr("and the document reopens"));
-	rt_disk_stop();
 	rt_workspace_reset();
 	jobs_stop(&fj);
 	reset_flow();
@@ -927,32 +924,98 @@ static void should_switch_markdown_between_the_source_and_rendered_views(rt_test
 	reset_flow();
 }
 
-static void should_track_back_and_forward_case(dd_test* t) { rt_test_case(t, should_track_back_and_forward); }
-static void should_drop_forward_places_on_a_new_place_case(dd_test* t) { rt_test_case(t, should_drop_forward_places_on_a_new_place); }
-static void should_not_repeat_the_same_place_case(dd_test* t) { rt_test_case(t, should_not_repeat_the_same_place); }
-static void should_keep_only_the_newest_back_places_case(dd_test* t) { rt_test_case(t, should_keep_only_the_newest_back_places); }
-static void should_keep_places_valid_as_the_text_is_compacted_case(dd_test* t) { rt_test_case(t, should_keep_places_valid_as_the_text_is_compacted); }
-static void should_select_the_range_of_an_open_document_case(dd_test* t) { rt_test_case(t, should_select_the_range_of_an_open_document); }
-static void should_say_a_missing_file_was_not_found_case(dd_test* t) { rt_test_case(t, should_say_a_missing_file_was_not_found); }
-static void should_read_a_file_through_a_load_job_case(dd_test* t) { rt_test_case(t, should_read_a_file_through_a_load_job); }
-static void should_read_each_of_two_overlapping_documents_case(dd_test* t) { rt_test_case(t, should_read_each_of_two_overlapping_documents); }
-static void should_keep_gutter_ranges_from_a_disk_reload_case(dd_test* t) { rt_test_case(t, should_keep_gutter_ranges_from_a_disk_reload); }
-static void should_keep_the_newest_read_of_a_document_case(dd_test* t) { rt_test_case(t, should_keep_the_newest_read_of_a_document); }
-static void should_keep_recent_files_most_recent_first_case(dd_test* t) { rt_test_case(t, should_keep_recent_files_most_recent_first); }
-static void should_remember_recent_root_folders_most_recent_first_case(dd_test* t) { rt_test_case(t, should_remember_recent_root_folders_most_recent_first); }
-static void should_restore_a_session_document_without_moving_the_root_case(dd_test* t) { rt_test_case(t, should_restore_a_session_document_without_moving_the_root); }
-static void should_write_a_generated_document_read_only_case(dd_test* t) { rt_test_case(t, should_write_a_generated_document_read_only); }
-static void should_save_an_untitled_document_to_a_path_case(dd_test* t) { rt_test_case(t, should_save_an_untitled_document_to_a_path); }
-static void should_keep_edits_when_the_question_cannot_be_shown_case(dd_test* t) { rt_test_case(t, should_keep_edits_when_the_question_cannot_be_shown); }
-static void should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown_case(dd_test* t) { rt_test_case(t, should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown); }
+static void should_track_back_and_forward_case(dd_test* t)
+{
+	rt_test_case(t, should_track_back_and_forward);
+}
+static void should_drop_forward_places_on_a_new_place_case(dd_test* t)
+{
+	rt_test_case(t, should_drop_forward_places_on_a_new_place);
+}
+static void should_not_repeat_the_same_place_case(dd_test* t)
+{
+	rt_test_case(t, should_not_repeat_the_same_place);
+}
+static void should_keep_only_the_newest_back_places_case(dd_test* t)
+{
+	rt_test_case(t, should_keep_only_the_newest_back_places);
+}
+static void should_keep_places_valid_as_the_text_is_compacted_case(dd_test* t)
+{
+	rt_test_case(t, should_keep_places_valid_as_the_text_is_compacted);
+}
+static void should_select_the_range_of_an_open_document_case(dd_test* t)
+{
+	rt_test_case(t, should_select_the_range_of_an_open_document);
+}
+static void should_say_a_missing_file_was_not_found_case(dd_test* t)
+{
+	rt_test_case(t, should_say_a_missing_file_was_not_found);
+}
+static void should_read_a_file_through_a_load_job_case(dd_test* t)
+{
+	rt_test_case(t, should_read_a_file_through_a_load_job);
+}
+static void should_read_each_of_two_overlapping_documents_case(dd_test* t)
+{
+	rt_test_case(t, should_read_each_of_two_overlapping_documents);
+}
+static void should_keep_gutter_ranges_from_a_disk_reload_case(dd_test* t)
+{
+	rt_test_case(t, should_keep_gutter_ranges_from_a_disk_reload);
+}
+static void should_keep_the_newest_read_of_a_document_case(dd_test* t)
+{
+	rt_test_case(t, should_keep_the_newest_read_of_a_document);
+}
+static void should_keep_recent_files_most_recent_first_case(dd_test* t)
+{
+	rt_test_case(t, should_keep_recent_files_most_recent_first);
+}
+static void should_remember_recent_root_folders_most_recent_first_case(dd_test* t)
+{
+	rt_test_case(t, should_remember_recent_root_folders_most_recent_first);
+}
+static void should_restore_a_session_document_without_moving_the_root_case(dd_test* t)
+{
+	rt_test_case(t, should_restore_a_session_document_without_moving_the_root);
+}
+static void should_write_a_generated_document_read_only_case(dd_test* t)
+{
+	rt_test_case(t, should_write_a_generated_document_read_only);
+}
+static void should_save_an_untitled_document_to_a_path_case(dd_test* t)
+{
+	rt_test_case(t, should_save_an_untitled_document_to_a_path);
+}
+static void should_keep_edits_when_the_question_cannot_be_shown_case(dd_test* t)
+{
+	rt_test_case(t, should_keep_edits_when_the_question_cannot_be_shown);
+}
+static void should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown_case(dd_test* t)
+{
+	rt_test_case(t, should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown);
+}
 static void should_stop_save_all_and_close_on_external_edits_case(dd_test* t)
 {
 	rt_test_case(t, should_stop_save_all_and_close_on_external_edits);
 }
-static void should_not_close_an_edited_document_case(dd_test* t) { rt_test_case(t, should_not_close_an_edited_document); }
-static void should_save_every_edited_document_when_yes_is_answered_case(dd_test* t) { rt_test_case(t, should_save_every_edited_document_when_yes_is_answered); }
-static void should_keep_the_edits_when_the_save_question_is_cancelled_case(dd_test* t) { rt_test_case(t, should_keep_the_edits_when_the_save_question_is_cancelled); }
-static void should_zoom_within_the_font_limits_case(dd_test* t) { rt_test_case(t, should_zoom_within_the_font_limits); }
+static void should_not_close_an_edited_document_case(dd_test* t)
+{
+	rt_test_case(t, should_not_close_an_edited_document);
+}
+static void should_save_every_edited_document_when_yes_is_answered_case(dd_test* t)
+{
+	rt_test_case(t, should_save_every_edited_document_when_yes_is_answered);
+}
+static void should_keep_the_edits_when_the_save_question_is_cancelled_case(dd_test* t)
+{
+	rt_test_case(t, should_keep_the_edits_when_the_save_question_is_cancelled);
+}
+static void should_zoom_within_the_font_limits_case(dd_test* t)
+{
+	rt_test_case(t, should_zoom_within_the_font_limits);
+}
 static void delete_file(rt_test_run* run, const dd_string path)
 {
 	sys_transfer_result result;
@@ -988,9 +1051,10 @@ static void should_say_when_a_reload_cannot_read_the_file(rt_test_run* run)
 		if (rt_test_expect_true(run, doc != NULL && rt_flow_reload_active() == DD_OK && drain_loads(&fj, 1),
 		                        dd_string_cstr("the reload is handled")))
 		{
-			rt_test_expect_equal_string(
-				run, dd_string_cstr("Could not read vanished.txt from disk; the document was not changed."),
-				rt_chrome_message(), dd_string_cstr("the failure is said"));
+			rt_test_expect_equal_string(run,
+			                            dd_string_cstr(
+											"Could not read vanished.txt from disk; the document was not changed."),
+			                            rt_chrome_message(), dd_string_cstr("the failure is said"));
 			rt_test_expect_equal_string(run, dd_string_cstr("kept text"), txt_buffer_line(rt_doc_buffer(doc), 0),
 			                            dd_string_cstr("the text is kept"));
 		}
@@ -1030,6 +1094,91 @@ static void type_over(rt_doc* doc, const dd_string text)
 	if (txt_group_begin(buffer, &group) != DD_OK) return;
 	(void)txt_buffer_replace_text(&group, txt_buffer_all(buffer), text, &result);
 	txt_group_end(&group);
+}
+
+static void should_refresh_equal_time_edits_without_losing_local_work(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	flow_jobs fj;
+	if (!file_with(run, "refresh.txt", "before\n", &path) || !jobs_start(&fj, run)) return;
+	dd_test* t = rt_test_of(run);
+	if (DD_EXPECT_OK(t, rt_flow_open_path(path, -1, -1)) && DD_EXPECT(t, drain_loads(&fj, 1)))
+	{
+		rt_doc* doc = rt_docs_active(&rt_state()->docs);
+		txt_buffer* buffer = rt_doc_buffer(doc);
+		const uint64_t revision = txt_buffer_revision(buffer);
+		const uint64_t original_time = rt_doc_disk_time(doc);
+		rt_doc_set_disk_time(doc, original_time + 1);
+		rt_flow_refresh_focused();
+		DD_EXPECT(t, drain_loads(&fj, 1));
+		DD_EXPECT_EQ_U64(t, revision, txt_buffer_revision(buffer));
+		DD_EXPECT_EQ_U64(t, original_time, rt_doc_disk_time(doc));
+
+		sys_file_info info = {0};
+		dd_error error = {0};
+		if (file_with(run, "refresh.txt", "before\r\n", &path) && DD_EXPECT_OK(t, sys_path_info(path, &info, &error)))
+		{
+			rt_doc_set_disk_time(doc, (uint64_t)info.modified);
+			rt_flow_refresh_focused();
+			DD_EXPECT(t, drain_loads(&fj, 1));
+			DD_EXPECT(t, rt_doc_line_ending(doc) == RT_EOL_DOS);
+		}
+		if (file_with(run, "refresh.txt", "second\n", &path) && DD_EXPECT_OK(t, sys_path_info(path, &info, &error)))
+		{
+			rt_doc_set_disk_time(doc, (uint64_t)info.modified);
+			rt_flow_refresh_focused();
+			DD_EXPECT(t, drain_loads(&fj, 1));
+			DD_EXPECT(t, dd_string_eq(txt_buffer_line(buffer, 0), dd_string_cstr("second")));
+		}
+		if (file_with(run, "refresh.txt", "latest\n", &path) && DD_EXPECT_OK(t, sys_path_info(path, &info, &error)))
+		{
+			rt_doc_set_disk_time(doc, (uint64_t)info.modified);
+			rt_flow_refresh_focused();
+			type_over(doc, dd_string_cstr("mine"));
+			DD_EXPECT(t, drain_loads(&fj, 1));
+			DD_EXPECT(t, txt_buffer_is_modified(buffer) &&
+			                 dd_string_eq(txt_buffer_line(buffer, 0), dd_string_cstr("mine")));
+			DD_EXPECT(t, rt_flow_save_all() == DD_ACCESS_DENIED);
+			DD_EXPECT(t, file_holds(run, path, dd_string_cstr("latest\n")));
+		}
+		delete_file(run, path);
+		rt_flow_refresh_focused();
+		DD_EXPECT(t, rt_docs_active(&rt_state()->docs) == doc && txt_buffer_is_modified(buffer));
+		DD_EXPECT(t, rt_chrome_message().len != 0);
+	}
+	jobs_stop(&fj);
+	reset_flow();
+}
+
+static void should_drop_a_refresh_read_after_a_save(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	flow_jobs fj;
+	if (!file_with(run, "refresh-save.txt", "before\n", &path) || !jobs_start(&fj, run)) return;
+	dd_test* t = rt_test_of(run);
+	if (DD_EXPECT_OK(t, rt_flow_open_path(path, -1, -1)) && DD_EXPECT(t, drain_loads(&fj, 1)))
+	{
+		rt_doc* doc = rt_docs_active(&rt_state()->docs);
+		rt_flow_refresh_focused();
+		rt_ticket ticket;
+		const dd_block* result = NULL;
+		while (!rt_job_take(&rt_state()->jobs, RT_JOB_LOAD, &ticket, &result))
+		{
+			if (!DD_EXPECT_OK(t, sys_event_wait(&fj.announced, RT_FLOW_TEST_WAIT_MS))) break;
+		}
+		if (DD_EXPECT(t, result != NULL))
+		{
+			type_over(doc, dd_string_cstr("saved"));
+			DD_EXPECT_OK(t, rt_flow_save_all());
+			rt_flow_job_done(ticket, result);
+			DD_EXPECT(t, dd_string_eq(txt_buffer_line(rt_doc_buffer(doc), 0), dd_string_cstr("saved")));
+			DD_EXPECT(t, !txt_buffer_is_modified(rt_doc_buffer(doc)));
+		}
+	}
+	jobs_stop(&fj);
+	reset_flow();
 }
 
 // The load strand's job that holds the strand until gate is set: the reads queued behind it wait with it.
@@ -1086,7 +1235,9 @@ static void should_not_discard_edits_made_while_a_discard_reload_reads(rt_test_r
 		                            dd_string_cstr("the newer edits are kept"));
 		rt_test_expect_true(run, txt_buffer_is_modified(rt_doc_buffer(doc)), dd_string_cstr("and still edited"));
 		rt_test_expect_equal_string(
-			run, dd_string_cstr("Reload dropped: held-edited.txt was edited while it was read again, so its edits are kept."),
+			run,
+			dd_string_cstr(
+				"Reload dropped: held-edited.txt was edited while it was read again, so its edits are kept."),
 			rt_chrome_message(), dd_string_cstr("the dropped read is said"));
 	}
 	reset_flow();
@@ -1110,7 +1261,8 @@ static void should_clear_the_sidebar_filter_when_the_workspace_changes(rt_test_r
 {
 	reset_flow();
 	dd_string one, two;
-	if (!rt_test_file(run, dd_string_cstr("filter-one"), &one) || !rt_test_file(run, dd_string_cstr("filter-two"), &two))
+	if (!rt_test_file(run, dd_string_cstr("filter-one"), &one) ||
+	    !rt_test_file(run, dd_string_cstr("filter-two"), &two))
 	{
 		reset_flow();
 		return;
@@ -1122,7 +1274,53 @@ static void should_clear_the_sidebar_filter_when_the_workspace_changes(rt_test_r
 	(void)rt_flow_set_root(two);
 	rt_test_expect_true(run, sidebar->filter_category == RT_CODE_COUNT && sidebar->filter_day == 0,
 	                    dd_string_cstr("a filter of the old workspace does not hide the new one"));
-	rt_disk_stop();
+	rt_workspace_reset();
+	reset_flow();
+}
+
+static void should_select_opened_file_in_the_files_tree(rt_test_run* run)
+{
+	reset_flow();
+	dd_string header;
+	if (!rt_test_file(run, dd_string_cstr("inc/hdr.h"), &header))
+	{
+		reset_flow();
+		return;
+	}
+	const dd_string sub = rt_path_parent(header);
+	const dd_string root = rt_path_parent(sub);
+	if (sys_dir_create_chain(sub, NULL) != DD_OK ||
+	    !rt_test_write_file(run, header, dd_string_bytes(dd_string_cstr("int hdr(void);\n"))))
+	{
+		reset_flow();
+		return;
+	}
+	const rt_workspace_entry entries[] = {
+		{.path = DD_STR("inc"),
+	     .name = DD_STR("inc"),
+	     .repo = RT_WORKSPACE_NO_REPO,
+	     .flags = RT_WORKSPACE_ENTRY_FOLDER,
+	     .below = 1},
+		{.path = DD_STR("inc/hdr.h"), .name = DD_STR("hdr.h"), .repo = RT_WORKSPACE_NO_REPO},
+	};
+	const dd_block* listing = NULL;
+	(void)rt_flow_set_root(root);
+	if (rt_test_expect_true(run, rt_workspace_pack_listing(entries, 2, &listing) == DD_OK && listing != NULL,
+	                        dd_string_cstr("the test listing packs")))
+	{
+		rt_workspace_set_files(listing);
+		rt_doc* doc = open_doc(header, dd_string_cstr("int hdr(void);\n"));
+		if (rt_test_expect_true(run, doc != NULL, dd_string_cstr("the header activates")))
+		{
+			rt_test_expect_true(run, rt_tree_populate() == DD_OK && rt_tree_row_count() == 2,
+			                    dd_string_cstr("activating a nested file expands its parent folder in Files"));
+			rt_tree_row_view row;
+			rt_test_expect_true(run,
+			                    rt_tree_row_at(1, &row) && row.key == rt_state()->tree.cursor &&
+			                        rt_path_compare(row.path, dd_string_cstr("inc/hdr.h")) == 0,
+			                    dd_string_cstr("and moves the Files tree selection to the opened file"));
+		}
+	}
 	rt_workspace_reset();
 	reset_flow();
 }
@@ -1143,6 +1341,10 @@ static void should_clear_the_sidebar_filter_when_the_workspace_changes_case(dd_t
 {
 	rt_test_case(t, should_clear_the_sidebar_filter_when_the_workspace_changes);
 }
+static void should_select_opened_file_in_the_files_tree_case(dd_test* t)
+{
+	rt_test_case(t, should_select_opened_file_in_the_files_tree);
+}
 static void should_not_discard_edits_made_while_a_discard_reload_reads_case(dd_test* t)
 {
 	rt_test_case(t, should_not_discard_edits_made_while_a_discard_reload_reads);
@@ -1150,6 +1352,14 @@ static void should_not_discard_edits_made_while_a_discard_reload_reads_case(dd_t
 static void should_discard_edits_when_a_discard_reload_is_confirmed_case(dd_test* t)
 {
 	rt_test_case(t, should_discard_edits_when_a_discard_reload_is_confirmed);
+}
+static void should_refresh_equal_time_edits_without_losing_local_work_case(dd_test* t)
+{
+	rt_test_case(t, should_refresh_equal_time_edits_without_losing_local_work);
+}
+static void should_drop_a_refresh_read_after_a_save_case(dd_test* t)
+{
+	rt_test_case(t, should_drop_a_refresh_read_after_a_save);
 }
 
 static const dd_test_case cases[] = {
@@ -1164,33 +1374,37 @@ static const dd_test_case cases[] = {
 	{"should_read_each_of_two_overlapping_documents", should_read_each_of_two_overlapping_documents_case},
 	{"should_keep_gutter_ranges_from_a_disk_reload", should_keep_gutter_ranges_from_a_disk_reload_case},
 	{"should_keep_the_newest_read_of_a_document", should_keep_the_newest_read_of_a_document_case},
+	{"should_refresh_equal_time_edits_without_losing_local_work",
+     should_refresh_equal_time_edits_without_losing_local_work_case},
+	{"should_drop_a_refresh_read_after_a_save", should_drop_a_refresh_read_after_a_save_case},
 	{"should_keep_recent_files_most_recent_first", should_keep_recent_files_most_recent_first_case},
 	{"should_remember_recent_root_folders_most_recent_first",
-	 should_remember_recent_root_folders_most_recent_first_case},
+     should_remember_recent_root_folders_most_recent_first_case},
 	{"should_restore_a_session_document_without_moving_the_root",
-	 should_restore_a_session_document_without_moving_the_root_case},
+     should_restore_a_session_document_without_moving_the_root_case},
 	{"should_write_a_generated_document_read_only", should_write_a_generated_document_read_only_case},
 	{"should_save_an_untitled_document_to_a_path", should_save_an_untitled_document_to_a_path_case},
 	{"should_keep_edits_when_the_question_cannot_be_shown", should_keep_edits_when_the_question_cannot_be_shown_case},
 	{"should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown",
-	 should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown_case},
+     should_not_overwrite_a_changed_file_when_the_question_cannot_be_shown_case},
 	{"should_stop_save_all_and_close_on_external_edits", should_stop_save_all_and_close_on_external_edits_case},
 	{"should_not_close_an_edited_document", should_not_close_an_edited_document_case},
 	{"should_save_every_edited_document_when_yes_is_answered",
-	 should_save_every_edited_document_when_yes_is_answered_case},
+     should_save_every_edited_document_when_yes_is_answered_case},
 	{"should_keep_the_edits_when_the_save_question_is_cancelled",
-	 should_keep_the_edits_when_the_save_question_is_cancelled_case},
+     should_keep_the_edits_when_the_save_question_is_cancelled_case},
 	{"should_zoom_within_the_font_limits", should_zoom_within_the_font_limits_case},
 	{"should_switch_markdown_between_the_source_and_rendered_views",
-	 should_switch_markdown_between_the_source_and_rendered_views_case},
+     should_switch_markdown_between_the_source_and_rendered_views_case},
 	{"should_say_when_a_reload_cannot_read_the_file", should_say_when_a_reload_cannot_read_the_file_case},
 	{"should_not_reload_a_document_that_was_never_saved", should_not_reload_a_document_that_was_never_saved_case},
 	{"should_not_discard_edits_made_while_a_discard_reload_reads",
-	 should_not_discard_edits_made_while_a_discard_reload_reads_case},
+     should_not_discard_edits_made_while_a_discard_reload_reads_case},
 	{"should_discard_edits_when_a_discard_reload_is_confirmed",
-	 should_discard_edits_when_a_discard_reload_is_confirmed_case},
+     should_discard_edits_when_a_discard_reload_is_confirmed_case},
 	{"should_clear_the_sidebar_filter_when_the_workspace_changes",
-	 should_clear_the_sidebar_filter_when_the_workspace_changes_case},
+     should_clear_the_sidebar_filter_when_the_workspace_changes_case},
+	{"should_select_opened_file_in_the_files_tree", should_select_opened_file_in_the_files_tree_case},
 };
 
 const dd_test_suite rt_flow_suite = {"flow", cases, sizeof cases / sizeof cases[0]};

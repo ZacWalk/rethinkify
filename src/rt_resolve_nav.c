@@ -25,6 +25,7 @@
 #include "rt_lex.h"
 #include "rt_path.h"
 #include "rt_refs.h"
+#include "rt_searchview.h"
 #include "rt_workspace.h"
 
 #include "libdesktop/sys/listing.h"
@@ -600,11 +601,39 @@ static bool caret_name(nav_ctx* n, nav_name* out)
 
 // ---- Where a name leads: the resolver, then the folder ------------------------------------------------------------------------
 
-// The resolver's answer for the name at line and column of the document (cpp's resolve_at). False when the document is not C or C++,
-// the index holds no build, or the file is not in the index.
-static bool resolve_at(nav_ctx* n, const uint32_t line, const uint32_t column, rt_resolution* res)
+bool rt_resolve_indexed_link(const rt_resolve_env* env, dd_string path, uint32_t line, uint32_t column, dd_string word,
+                             rt_resolution* out)
 {
-	if (rt_code_language_of(n->path) != RT_LANG_CPP || newest_index(n->app) == NULL) return false;
+	const rt_language lang = rt_code_language_of(path);
+	const rt_resolve_index* index = &env->index;
+	rt_symbol_view symbols = {0};
+	if (lang == RT_LANG_NONE || lang == RT_LANG_CPP || index->find(index->ctx, word, env->scratch, &symbols) != DD_OK)
+		return false;
+	const rt_symbol* target = NULL;
+	for (size_t i = 0; i < symbols.len; ++i)
+	{
+		const rt_symbol* s = &symbols.p[i];
+		if ((s->flags & RT_SYMBOL_DEFINITION) == 0 || index->language(index->ctx, s->file) != lang) continue;
+		if (target != NULL) return false;
+		if (s->line == line && s->column == column && rt_path_compare(path, index->file_path(index->ctx, s->file)) == 0)
+			return false;
+		target = s;
+	}
+	if (target == NULL) return false;
+	const rt_symbol_kind kind = (rt_symbol_kind)target->kind;
+	if (kind != RT_SYM_FUNCTION && kind != RT_SYM_CLASS && kind != RT_SYM_STRUCT && kind != RT_SYM_UNION &&
+	    kind != RT_SYM_ENUM && kind != RT_SYM_TRAIT && kind != RT_SYM_INTERFACE && kind != RT_SYM_TYPE_ALIAS &&
+	    kind != RT_SYM_DELEGATE)
+		return false;
+	*out = (rt_resolution){.found = RT_RESOLVE_VISIBLE, .candidates = {target, 1}};
+	return true;
+}
+
+static bool resolve_at(nav_ctx* n, const uint32_t line, const uint32_t column, dd_string word, rt_resolution* res)
+{
+	if (newest_index(n->app) == NULL) return false;
+	if (rt_code_language_of(n->path) != RT_LANG_CPP)
+		return rt_resolve_indexed_link(&n->env, n->path, line, column, word, res);
 	uint32_t file = 0;
 	if (!ix_find_file(n, n->path, &file)) return false;
 	return rt_resolve_at(&n->env, file, line, column, res) == DD_OK;
@@ -714,8 +743,11 @@ static dd_status collect(nav_ctx* n, const nav_name* name, rt_symbol** out, size
 	if (status != DD_OK) return status;
 	rt_symbol* syms = dd_arena_array(n->scratch, all.len == 0 ? 1 : all.len, sizeof(rt_symbol), _Alignof(rt_symbol));
 	if (syms == NULL) return DD_NO_MEMORY;
-	if (all.len != 0) memcpy(syms, all.p, all.len * sizeof *syms);
-	const size_t kept = filter_symbols(n, syms, all.len, name);
+	const rt_language lang = rt_code_language_of(n->path);
+	size_t matching = 0;
+	for (size_t i = 0; i < all.len; ++i)
+		if (lang == RT_LANG_CPP || ix_language(n, all.p[i].file) == lang) syms[matching++] = all.p[i];
+	const size_t kept = filter_symbols(n, syms, matching, name);
 	rank_symbols(n, syms, kept, n->scratch);
 	*out = syms;
 	*count = kept;
@@ -830,16 +862,19 @@ static dd_status by_resolution(nav_ctx* n, const dd_string word, const rt_resolu
 	{
 		if (res->at_declaration)
 		{
-			(void)rt_refs_find(word);
-			return DD_NOT_FOUND;
+			rt_searchview_show(word, RT_SEARCH_REFS, false);
+			rt_chrome_set_message(
+				nav_cat(n->scratch, 3, dd_string_cstr("Finding references to '"), word, dd_string_cstr("'...")));
+			return DD_OK;
 		}
+		rt_searchview_show(word, RT_SEARCH_WORD, false);
 		if (nav_is_std(qualifier))
 			rt_chrome_set_message(nav_cat(n->scratch, 4, qualifier, dd_string_cstr("::"), word,
-			                              dd_string_cstr(" is in the C++ standard library, outside this folder.")));
+			                              dd_string_cstr(" is in the C++ standard library — searching files.")));
 		else
-			rt_chrome_set_message(nav_cat(n->scratch, 3, dd_string_cstr("Nothing this file can see declares '"), word,
-			                              dd_string_cstr("'.")));
-		return DD_NOT_FOUND;
+			rt_chrome_set_message(nav_cat(n->scratch, 3, dd_string_cstr("No declaration of '"), word,
+			                              dd_string_cstr("' — searching files.")));
+		return DD_OK;
 	}
 	cycle_store(n, word, res->candidates.p, res->candidates.len, res->found);
 	return go_to_candidate(n, 0, res->found == RT_RESOLVE_GUESSED);
@@ -855,42 +890,47 @@ static dd_status fallback(nav_ctx* n, const nav_name* name)
 	rt_symbol* found = NULL;
 	size_t count = 0;
 	dd_status status = collect(n, name, &found, &count);
-	if (status == DD_OK && count == 0 && index_external_headers(n, n->path, document_text(n)))
+	if (status == DD_OK && count == 0 && rt_code_language_of(n->path) == RT_LANG_CPP &&
+	    index_external_headers(n, n->path, document_text(n)))
 		status = collect(n, name, &found, &count);
 	if (status != DD_OK) return status;
 	if (count == 0)
 	{
+		rt_searchview_show(name->word, RT_SEARCH_WORD, false);
 		if (nav_is_std(name->qualifier))
-			rt_chrome_set_message(nav_cat(n->scratch, 2, spelled,
-			                              dd_string_cstr(" is in the C++ standard library, outside this folder.")));
+			rt_chrome_set_message(
+				nav_cat(n->scratch, 2, spelled, dd_string_cstr(" is in the C++ standard library — searching files.")));
 		else
 			rt_chrome_set_message(nav_cat(n->scratch, 3, dd_string_cstr("No declaration of '"), spelled,
-			                              dd_string_cstr("' in this folder.")));
-		return DD_NOT_FOUND;
+			                              dd_string_cstr("' — searching files.")));
+		return DD_OK;
 	}
 	cycle_store(n, name->word, found, count, RT_RESOLVE_VISIBLE);
 	return go_to_candidate(n, 0, false);
 }
 
 // cpp's go_to_definition from the caret: an #include opens, a name is resolved where it is written, and a name the resolver does not
-// know is looked for in the folder. A repeat press where the last go-to landed takes the next of its candidates.
+// know is looked for in the folder or searched in files. A repeat press where the last go-to landed takes the next of its candidates.
 static dd_status go_to(nav_ctx* n, bool link_only)
 {
 	rt_resolve_state* st = n->st;
-	const nav_include include = open_include_at_caret(n);
+	const nav_include include = rt_code_language_of(n->path) == RT_LANG_CPP ? open_include_at_caret(n)
+	                                                                        : NAV_INCLUDE_NONE;
 	if (include == NAV_INCLUDE_OPENED) return DD_OK;
 	if (include == NAV_INCLUDE_MISSING) return DD_NOT_FOUND;
-	if (newest_index(n->app) == NULL)
-	{
-		rt_chrome_set_message(dd_string_cstr("No code index for this folder yet."));
-		return DD_NOT_FOUND;
-	}
 	nav_name name;
 	memset(&name, 0, sizeof name);
 	if (!caret_name(n, &name))
 	{
 		rt_chrome_set_message(dd_string_cstr("Put the caret on a name first."));
 		return DD_NOT_FOUND;
+	}
+	if (newest_index(n->app) == NULL)
+	{
+		rt_searchview_show(name.word, RT_SEARCH_WORD, false);
+		rt_chrome_set_message(
+			nav_cat(n->scratch, 3, dd_string_cstr("Searching files for '"), name.word, dd_string_cstr("'...")));
+		return DD_OK;
 	}
 	ext_reset(st, rt_flow_root());
 	(void)rt_cparse_request();
@@ -905,18 +945,25 @@ static dd_status go_to(nav_ctx* n, bool link_only)
 	const txt_selection sel = txt_buffer_word_selection(buf, pos, false);
 	rt_resolution res;
 	memset(&res, 0, sizeof res);
-	if (resolve_at(n, (uint32_t)pos.y, (uint32_t)sel.start.x, &res))
+	if (resolve_at(n, (uint32_t)pos.y, (uint32_t)sel.start.x, name.word, &res))
 	{
 		// Not in the folder, perhaps in a header compile_commands.json reaches: indexed as it is asked for, and resolved again
 		if (!link_only && res.found != RT_RESOLVE_LOCAL && res.candidates.len == 0 && !res.at_declaration &&
 		    index_external_headers(n, n->path, document_text(n)))
 		{
 			memset(&res, 0, sizeof res);
-			if (!resolve_at(n, (uint32_t)pos.y, (uint32_t)sel.start.x, &res)) return DD_NOT_FOUND;
+			if (!resolve_at(n, (uint32_t)pos.y, (uint32_t)sel.start.x, name.word, &res)) return DD_NOT_FOUND;
 		}
 		return by_resolution(n, name.word, &res, name.qualifier);
 	}
-	return link_only ? DD_NOT_FOUND : fallback(n, &name);
+	if (link_only)
+	{
+		rt_searchview_show(name.word, RT_SEARCH_WORD, false);
+		rt_chrome_set_message(
+			nav_cat(n->scratch, 3, dd_string_cstr("Searching files for '"), name.word, dd_string_cstr("'...")));
+		return DD_OK;
+	}
+	return fallback(n, &name);
 }
 
 // The F12 flow's state: the arenas are made on the first go-to and kept for the program's life.
@@ -962,11 +1009,13 @@ static dd_string link_description(nav_ctx* n, const rt_resolution* r, dd_string 
 }
 
 static bool link_in_line(nav_ctx* n, const txt_buffer* buffer, dd_string line, txt_location at, txt_selection* range,
-                         dd_string* description)
+                         bool* passive, dd_string* description)
 {
+	*passive = false;
 	dd_string include;
 	bool angled;
-	if (rt_cmake_include_directive(line, &include, &angled))
+	const bool cpp = rt_code_language_of(n->path) == RT_LANG_CPP;
+	if (cpp && rt_cmake_include_directive(line, &include, &angled))
 	{
 		const size_t start = (size_t)(include.p - line.p);
 		const size_t end = start + include.len;
@@ -996,7 +1045,7 @@ static bool link_in_line(nav_ctx* n, const txt_buffer* buffer, dd_string line, t
 	{
 		return false;
 	}
-	if (rt_code_language_of(n->path) == RT_LANG_CPP)
+	if (cpp)
 	{
 		rt_lexer lexer;
 		rt_lex_init(&lexer, line);
@@ -1008,21 +1057,30 @@ static bool link_in_line(nav_ctx* n, const txt_buffer* buffer, dd_string line, t
 				return false;
 			}
 		}
-		const dd_block* index = newest_index(n->app);
+	}
+	const dd_block* index = newest_index(n->app);
+	if (index != NULL)
+	{
 		env_build(n, tables_of(n->st, index), home_of(n));
 		rt_resolution resolved = {0};
-		const bool found = resolve_at(n, (uint32_t)at.y, (uint32_t)word.start.x, &resolved) && !resolved.ambiguous &&
-		                   resolved.found != RT_RESOLVE_NONE &&
+		const bool has = resolve_at(n, (uint32_t)at.y, (uint32_t)word.start.x, name, &resolved);
+		if (has && resolved.found == RT_RESOLVE_LOCAL && resolved.at_declaration)
+		{
+			return false;
+		}
+		const bool found = has && !resolved.ambiguous && resolved.found != RT_RESOLVE_NONE &&
 		                   (resolved.found == RT_RESOLVE_LOCAL
 		                        ? !resolved.at_declaration
 		                        : resolved.at_declaration || resolved.candidates.len != 0);
-		if (found) *description = link_description(n, &resolved, name);
-		return found;
+		if (found)
+		{
+			*description = link_description(n, &resolved, name);
+			return true;
+		}
 	}
-	rt_symbol_view symbols = {0};
-	const bool found = rt_index_find(name, n->scratch, &symbols) == DD_OK && symbols.len != 0;
-	if (found) *description = nav_cat(n->scratch, 2, dd_string_cstr("Go to "), name);
-	return found;
+	*passive = true;
+	*description = nav_cat(n->scratch, 3, dd_string_cstr("Search files for '"), name, dd_string_cstr("'"));
+	return true;
 }
 
 static bool link_cache_current(const rt_app* app, const rt_resolve_link_cache* cache, const txt_buffer* buffer)
@@ -1032,13 +1090,14 @@ static bool link_cache_current(const rt_app* app, const rt_resolve_link_cache* c
 	       cache->index_generation == app->index.generation && cache->symbols_generation == app->symbols.generation;
 }
 
-bool rt_resolve_link_at(const txt_buffer* buffer, txt_location at, txt_selection* range)
+bool rt_resolve_link_at(const txt_buffer* buffer, txt_location at, txt_selection* range, bool* passive)
 {
+	if (passive != NULL) *passive = false;
 	rt_app* app = rt_state();
 	rt_doc* doc = rt_docs_active(&app->docs);
 	const dd_block* index = newest_index(app);
-	if (doc == NULL || buffer != rt_doc_buffer(doc) || index == NULL || at.y < 0 ||
-	    (size_t)at.y >= txt_buffer_line_count(buffer) || at.x < 0)
+	if (doc == NULL || buffer != rt_doc_buffer(doc) || at.y < 0 || (size_t)at.y >= txt_buffer_line_count(buffer) ||
+	    at.x < 0)
 	{
 		return false;
 	}
@@ -1056,6 +1115,7 @@ bool rt_resolve_link_at(const txt_buffer* buffer, txt_location at, txt_selection
 	    at.x >= cache->range.start.x && at.x < cache->range.end.x)
 	{
 		*range = cache->range;
+		if (passive != NULL) *passive = cache->passive;
 		return cache->found;
 	}
 
@@ -1063,8 +1123,9 @@ bool rt_resolve_link_at(const txt_buffer* buffer, txt_location at, txt_selection
 	const dd_arena_mark mark = dd_arena_save(&st->scratch);
 	nav_ctx n = {.app = app, .st = st, .scratch = &st->scratch, .doc = doc, .path = path};
 	txt_selection tested = {at, {at.x + 1, at.y}};
+	bool is_passive = false;
 	dd_string description = {0};
-	const bool found = link_in_line(&n, buffer, line, at, &tested, &description);
+	const bool found = link_in_line(&n, buffer, line, at, &tested, &is_passive, &description);
 	*cache = (rt_resolve_link_cache){.buffer = buffer,
 	                                 .path_key = key,
 	                                 .document_clock = app->docs.clock,
@@ -1074,7 +1135,8 @@ bool rt_resolve_link_at(const txt_buffer* buffer, txt_location at, txt_selection
 	                                 .index_generation = app->index.generation,
 	                                 .symbols_generation = app->symbols.generation,
 	                                 .range = tested,
-	                                 .found = found};
+	                                 .found = found,
+	                                 .passive = is_passive};
 	const size_t max = description.len < sizeof cache->description ? description.len : sizeof cache->description;
 	size_t len = max;
 	while (len != 0 && len < description.len && txt_utf8_is_continuation(description.p[len])) --len;
@@ -1085,6 +1147,7 @@ bool rt_resolve_link_at(const txt_buffer* buffer, txt_location at, txt_selection
 	}
 	dd_arena_restore(&st->scratch, mark);
 	*range = tested;
+	if (passive != NULL) *passive = is_passive;
 	return found;
 }
 

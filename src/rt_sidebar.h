@@ -5,11 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Owner: WP4. The sidebar (sidebar_nav.h) as one view in the window's sidebar slot: its tabs - Review, Files and Search -
-// over a switch of three pages. Files holds the workspace tree (rt_tree.c), Search the query box, the count line and
-// the results (rt_searchview.c), Review the summary line and the queue (rt_queue.c). Each collection is a stock UI_TREE
-// over records of one shape, rebound by the sync. The state keeps the tab shown,
-// whether the Sidebar Overview is, and the category and day filters.
+// Files and Search share a sidebar. The agent can also show its review queue in this slot.
 
 #ifndef RT_SIDEBAR_H
 #define RT_SIDEBAR_H
@@ -36,16 +32,18 @@ typedef enum rt_side_id
 {
 	RT_SIDE_COLUMN = 1,
 	RT_SIDE_TABS,
-	RT_SIDE_TAB_REVIEW,
 	RT_SIDE_TAB_FILES,
 	RT_SIDE_TAB_SEARCH,
 	RT_SIDE_PAGES,
-	RT_SIDE_OVERVIEW,
 	RT_SIDE_FILTER,
 	RT_SIDE_FILTER_LABEL,
 	RT_SIDE_FILTER_CLEAR,
 	RT_SIDE_FILES = RT_SIDE_FILTER_CLEAR + 2,
 	RT_SIDE_QUERY,
+	RT_SIDE_SEARCH_MODE,
+	RT_SIDE_MODE_TEXT,
+	RT_SIDE_MODE_WORD,
+	RT_SIDE_MODE_REFS,
 	RT_SIDE_SEARCH_COUNT,
 	RT_SIDE_RESULTS,
 	RT_SIDE_REVIEW_SUMMARY,
@@ -57,7 +55,6 @@ typedef enum rt_side_id
 
 enum
 {
-	RT_SIDE_RENAME = 256, // the rename's text in the tree, as C++'s edit takes it
 	RT_SIDE_QUERY_TEXT = 512,
 	RT_SIDE_LINE = 160,
 };
@@ -75,13 +72,6 @@ typedef struct rt_side_record
 	uint8_t reserved[6];
 } rt_side_record;
 
-// The field tables over rt_side_record.
-typedef enum rt_side_fields
-{
-	RT_SIDE_FIELDS_TREE,   // key, title, badge, icon, state, depth and has_children
-	RT_SIDE_FIELDS_RENAME, // and the title renamed in place
-} rt_side_fields;
-
 // The sidebar view's block: ui_view first, then each control's state and buffers.
 typedef struct rt_sidebar_view
 {
@@ -90,16 +80,15 @@ typedef struct rt_sidebar_view
 	ui_tabs_state tabs;
 	ui_switch_state pages;
 	ui_scroll_state files_scroll;
-	ui_canvas_state overview;
 	ui_box_state filter_row;
 	ui_label_state filter_label;
 	char filter_text[RT_SIDE_LINE];
 	ui_button_state filter_clear;
 	ui_tree_state files;
-	char rename_text[RT_SIDE_RENAME];
 	ui_edit_state query;
 	char query_text[RT_SIDE_QUERY_TEXT];
 	char query_undo[RT_SIDE_QUERY_TEXT];
+	ui_tabs_state search_mode;
 	ui_label_state search_count;
 	char search_count_text[RT_SIDE_LINE];
 	ui_scroll_state results_scroll;
@@ -115,7 +104,6 @@ typedef struct rt_sidebar_state
 {
 	rt_sidebar_view view;
 	rt_sidebar_tab tab;
-	bool overview; // View/SidebarOverview
 	rt_code_category filter_category;
 	int32_t filter_day;     // 0 for no day filter; a day as rt_code_unix_to_day counts them
 	bool projects_expanded; // View/ProjectsExpanded
@@ -155,11 +143,10 @@ uint32_t rt_sidebar_fn(void* app, ui_view* view, const ui_event* e, ui_reply* re
 // RT_INVALID_REVIEW). Called by rt_ui_sync.
 void rt_sidebar_sync(uint32_t bits);
 
-// Binds count records to the collection id of the sidebar view with the fields named. DD_NOT_FOUND when the view is not
+// Binds count records to the collection id of the sidebar view . DD_NOT_FOUND when the view is not
 // shown.
 // Copies rows and strings for the control to borrow. If requested, bound receives the mutable rows until the next bind.
-dd_status rt_sidebar_bind(uint32_t id, const rt_side_record* records, uint32_t count, rt_side_fields fields,
-                          rt_side_record** bound);
+dd_status rt_sidebar_bind(uint32_t id, const rt_side_record* records, uint32_t count, rt_side_record** bound);
 
 // The state byte of a record at a bind (UI_ITEM_*): selected, focused (the cursor) and open.
 uint8_t rt_sidebar_item_state(bool selected, bool focused, bool open);
@@ -167,19 +154,9 @@ uint8_t rt_sidebar_item_state(bool selected, bool focused, bool open);
 // Shows tab, and asks for a sync.
 void rt_sidebar_select(rt_sidebar_tab tab);
 
-// Shows or hides the Sidebar Overview (View/SidebarOverview).
-void rt_sidebar_set_overview(bool on);
-
-// Puts the sidebar back to its start: the Files tab, no overview, and no filter.
+// Puts the sidebar back to its start: the Files tab, no filter.
 void rt_sidebar_reset(void);
 // Clears the category and day filters, which belong to the workspace they were set in.
 void rt_sidebar_clear_filter(void);
-
-// The health band of a score: 0 healthy (9 and up), 1 moderate (7 to 9), 2 complex (4 to 7), 3 at risk (under 4), as C++
-// sidebar_overview::health_band has them.
-int rt_sidebar_health_band(float score);
-
-// The colour of a health band (C++ band_color).
-ui_color rt_sidebar_band_colour(int band);
 
 #endif

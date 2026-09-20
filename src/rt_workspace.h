@@ -89,6 +89,7 @@ typedef struct rt_workspace_state
 	rt_workspace_run
 		runs[RT_JOB_QUEUE_MAX]; // the status runs started and not yet taken: run n is in slot n % RT_JOB_QUEUE_MAX
 	uint32_t started;           // status runs accepted so far
+	bool status_again;          // a newer workspace scan needs a full status when the current run finishes
 } rt_workspace_state;
 
 // Flags of a listing entry (rt_workspace_file.flags).
@@ -149,9 +150,6 @@ bool rt_workspace_status_at(size_t index, size_t file, dd_string* path, uint32_t
 
 // The totals of a folder of repository index, by its path from the repository's top ("" for the repository).
 bool rt_workspace_folder_status(size_t index, dd_string path, rt_folder_status* out);
-
-// The text of a repository's status line: branch and change count in arena, a failure from the table, or empty.
-dd_status rt_workspace_describe_status(size_t index, dd_arena* arena, dd_string* text);
 
 // The repository that holds path, the innermost where they nest. False when none does.
 bool rt_workspace_repo_of(dd_string path, rt_repo* out);

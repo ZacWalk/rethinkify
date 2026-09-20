@@ -82,6 +82,7 @@ set(rethinkify_common_sources
     src/rt_find.c
     src/rt_flow.c
     src/rt_git.c
+    src/rt_history.c
     src/rt_gitignore.c
     src/rt_index.c
     src/rt_index_build.c
@@ -96,7 +97,6 @@ set(rethinkify_common_sources
     src/rt_path.c
     src/rt_proc.c
     src/rt_projects.c
-    src/rt_projview.c
     src/rt_queue.c
     src/rt_quick.c
     src/rt_refs.c
@@ -194,6 +194,7 @@ if(BUILD_TESTING)
         tests/flow_tests.c
         tests/git_tests.c
         tests/gitignore_tests.c
+        tests/history_tests.c
         tests/index_tests.c
         tests/job_tests.c
         tests/lang_tests.c
@@ -233,7 +234,7 @@ if(BUILD_TESTING)
 
     set(rethinkify_suites
         address app audit calc changes chrome cli cmake cmd code cparse deps diff disk doc docview
-        edit explore find flow git gitignore index job lang lex main mcp menu path proc projects
+        edit explore find flow git gitignore history index job lang lex main mcp menu path proc projects
         projview quick refs resolve review reviewinputs rindex search searchview settings sidebar
         signals tree trends updates util workspace)
     foreach(suite IN LISTS rethinkify_suites)

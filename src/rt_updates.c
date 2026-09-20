@@ -370,6 +370,12 @@ static web_crash_policy crash_policy(void)
 	return policy;
 }
 
+static void crash_log(void* ctx, dd_string line)
+{
+	(void)ctx;
+	sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("crash reports"), line);
+}
+
 dd_status rt_crash_send_pending(const dd_string folder, const dd_string stem, web_crash_policy policy,
                                 const web_crash_transport* transport, size_t* sent, dd_error* error)
 {
@@ -381,12 +387,13 @@ dd_status rt_crash_send_pending(const dd_string folder, const dd_string stem, we
 	dd_status status = web_crash_read_pending(folder, stem, &arena, rt_alloc(), &reports, error);
 	if (status == DD_OK && reports.len != 0)
 	{
-		// Online is asked only where there is a report to send, as C++ asks it
-		policy.online = web_is_online();
+		if (transport == NULL) policy.online = policy.run_may_report && policy.user_allows && web_is_online();
 		web_crash_destination to;
 		memset(&to, 0, sizeof to);
 		to.host = dd_string_cstr("diffractor.com");
 		to.product = dd_string_cstr("Rethinkify");
+		to.release_field = dd_string_cstr("diffractor");
+		to.log.write = crash_log;
 		to.app_stem = stem;
 		to.alloc = rt_alloc();
 		if (transport != NULL) to.transport = *transport;
@@ -438,8 +445,9 @@ static void crash_work(void* ctx, const rt_ticket ticket)
 	size_t sent = 0;
 	dd_error error;
 	memset(&error, 0, sizeof error);
-	(void)rt_crash_send_pending(dd_block_string(input->block, in->folder), dd_string_cstr("rethinkify"), policy, NULL,
-	                            &sent, &error);
+	const dd_status status = rt_crash_send_pending(dd_block_string(input->block, in->folder),
+	                                               dd_string_cstr("rethinkify"), policy, NULL, &sent, &error);
+	if (status != DD_OK) crash_log(NULL, dd_status_name(status));
 	rt_job_deliver(&rt_state()->jobs, ticket, NULL);
 }
 

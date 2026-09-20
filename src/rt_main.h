@@ -65,7 +65,6 @@ typedef struct rt_question_view
 typedef struct rt_shell_state
 {
 	bool timer_search;
-	bool timer_disk;
 	bool timer_review;
 	bool console_mode;
 	bool self_test;
@@ -95,7 +94,7 @@ typedef void (*rt_job_done_fn)(rt_ticket ticket, const dd_block* result);
 // pf_app.start: reads the command line (rt_cli.h), restores the session and opens the main window.
 dd_status rt_start(void* ctx, const pf_start* start);
 
-// pf_app.stop: saves the window's place and the settings and the session, stops the disk watch and the jobs, and frees what the
+// pf_app.stop: saves the window's place and the settings and the session, stops the jobs, and frees what the
 // process holds. The settings store is the platform's, and it is not closed here.
 void rt_stop(void* ctx);
 

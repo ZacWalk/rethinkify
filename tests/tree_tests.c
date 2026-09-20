@@ -59,7 +59,6 @@ static bool listing_set(rt_test_run* run)
 	rt_tree_state* t = &rt_state()->tree;
 	t->cursor = 0;
 	t->expanded_count = 0;
-	t->rename_key = 0;
 	t->asking = false;
 	rt_state()->sidebar.filter_category = RT_CODE_COUNT;
 	rt_state()->sidebar.filter_day = 0;
@@ -301,18 +300,6 @@ static void should_mark_project_folders_without_duplicating_the_hierarchy(rt_tes
 		rt_tree_select_path(root);
 		send_expand(project_root, false);
 		DD_EXPECT_EQ_U64(t, 1, rows_now());
-		const dd_string saved_workspace_root = app->workspace.root;
-		app->workspace.root = (dd_string){0};
-		DD_EXPECT_OK(t, rt_tree_new_folder());
-		app->workspace.root = saved_workspace_root;
-		dd_string new_folder;
-		if (rt_test_file(run, dd_string_cstr("new-folder"), &new_folder))
-		{
-			sys_file_info info = {0};
-			DD_EXPECT_OK(t, sys_path_info(new_folder, &info, NULL));
-			DD_EXPECT_EQ_U64(t, SYS_KIND_DIRECTORY, info.kind);
-		}
-		DD_EXPECT_EQ_U64(t, 5, rows_now());
 		app->projects.block = saved_projects;
 		app->projects.count = saved_count;
 		app->jobs.generation[RT_JOB_PROJECTS] = saved_job_generation;
@@ -323,63 +310,6 @@ static void should_mark_project_folders_without_duplicating_the_hierarchy(rt_tes
 	}
 	rt_block_free(block);
 	listing_clear();
-}
-
-static void should_accept_the_names_a_file_may_take(rt_test_run* run)
-{
-	rt_test_expect_true(run, rt_tree_is_valid_name(dd_string_cstr("notes.md")), dd_string_cstr("a plain name"));
-	rt_test_expect_true(run, rt_tree_is_valid_name(dd_string_cstr("a b")), dd_string_cstr("a name with a space"));
-	rt_test_expect_true(run, rt_tree_is_valid_name(dd_string_cstr(".gitignore")),
-	                    dd_string_cstr("a name that starts with a dot"));
-	rt_test_expect_true(run, rt_tree_is_valid_name(dd_string_cstr("COM10")), dd_string_cstr("COM10 is no device name"));
-	rt_test_expect_true(run, rt_tree_is_valid_name(dd_string_cstr("con2")), dd_string_cstr("con2 is no device name"));
-}
-
-static void should_refuse_the_names_a_file_may_not_take(rt_test_run* run)
-{
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("")), dd_string_cstr("an empty name"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr(".")), dd_string_cstr("the current folder"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("..")), dd_string_cstr("the folder above"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("name.")), dd_string_cstr("a name ending in a dot"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("name ")),
-	                    dd_string_cstr("a name ending in a space"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("a/b")), dd_string_cstr("a slash"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("a\\b")), dd_string_cstr("a backslash"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("a:b")), dd_string_cstr("a colon"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("a?b")), dd_string_cstr("a question mark"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("a|b")), dd_string_cstr("a bar"));
-	rt_test_expect_true(run,
-	                    !rt_tree_is_valid_name(dd_string_cstr("a\x01"
-	                                                          "b")),
-	                    dd_string_cstr("a control character"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("CON")), dd_string_cstr("CON is a device"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("nul.md")),
-	                    dd_string_cstr("a device name with an extension"));
-	rt_test_expect_true(run, !rt_tree_is_valid_name(dd_string_cstr("lpt9.log")), dd_string_cstr("LPT9 is a device"));
-	char long_name[256];
-	memset(long_name, 'a', sizeof long_name);
-	rt_test_expect_true(run, !rt_tree_is_valid_name(ld_string_make((const uint8_t*)long_name, sizeof long_name)),
-	                    dd_string_cstr("a name of 256 bytes is too long"));
-}
-
-static void should_drop_items_only_where_they_may_go(rt_test_run* run)
-{
-	rt_test_expect_true(run, rt_tree_may_drop(dd_string_cstr("a.txt"), false, dd_string_cstr("docs")),
-	                    dd_string_cstr("a file moves into a folder"));
-	rt_test_expect_true(run, !rt_tree_may_drop(dd_string_cstr("docs"), true, dd_string_cstr("docs")),
-	                    dd_string_cstr("a folder never moves into itself"));
-	rt_test_expect_true(run, !rt_tree_may_drop(dd_string_cstr("docs"), true, dd_string_cstr("docs/sub")),
-	                    dd_string_cstr("nor below itself"));
-	rt_test_expect_true(run, !rt_tree_may_drop(dd_string_cstr("docs/sub"), true, dd_string_cstr("docs")),
-	                    dd_string_cstr("nor to the folder it is in already"));
-	rt_test_expect_true(run, rt_tree_may_drop(dd_string_cstr("docs/a.md"), false, dd_string_cstr("")),
-	                    dd_string_cstr("a file moves to the top"));
-	rt_test_expect_true(run, !rt_tree_may_drop(dd_string_cstr("a.txt"), false, dd_string_cstr("")),
-	                    dd_string_cstr("a file at the top stays where it is"));
-	rt_test_expect_true(run, !rt_tree_may_drop(dd_string_cstr(""), true, dd_string_cstr("docs")),
-	                    dd_string_cstr("the root never moves"));
-	rt_test_expect_true(run, rt_tree_may_drop(dd_string_cstr("docs"), true, dd_string_cstr("x")),
-	                    dd_string_cstr("a folder moves into another"));
 }
 
 static void should_list_the_top_level_and_hide_the_entries_of_a_shut_folder_case(dd_test* t)
@@ -414,19 +344,6 @@ static void should_mark_project_folders_without_duplicating_the_hierarchy_case(d
 {
 	rt_test_case(t, should_mark_project_folders_without_duplicating_the_hierarchy);
 }
-static void should_accept_the_names_a_file_may_take_case(dd_test* t)
-{
-	rt_test_case(t, should_accept_the_names_a_file_may_take);
-}
-static void should_refuse_the_names_a_file_may_not_take_case(dd_test* t)
-{
-	rt_test_case(t, should_refuse_the_names_a_file_may_not_take);
-}
-static void should_drop_items_only_where_they_may_go_case(dd_test* t)
-{
-	rt_test_case(t, should_drop_items_only_where_they_may_go);
-}
-
 static const dd_test_case cases[] = {
 	{"should_list_the_top_level_and_hide_the_entries_of_a_shut_folder",
      should_list_the_top_level_and_hide_the_entries_of_a_shut_folder_case},
@@ -442,9 +359,6 @@ static const dd_test_case cases[] = {
 	{"should_key_each_row_by_its_path", should_key_each_row_by_its_path_case},
 	{"should_mark_project_folders_without_duplicating_the_hierarchy",
      should_mark_project_folders_without_duplicating_the_hierarchy_case},
-	{"should_accept_the_names_a_file_may_take", should_accept_the_names_a_file_may_take_case},
-	{"should_refuse_the_names_a_file_may_not_take", should_refuse_the_names_a_file_may_not_take_case},
-	{"should_drop_items_only_where_they_may_go", should_drop_items_only_where_they_may_go_case},
 };
 
 const dd_test_suite rt_tree_suite = {"tree", cases, sizeof cases / sizeof cases[0]};

@@ -180,7 +180,7 @@ void rt_queue_bind(void)
 			r->state = rt_sidebar_item_state(queue.cursor == r->key, queue.cursor == r->key, false);
 		}
 	}
-	(void)rt_sidebar_bind(RT_SIDE_REVIEW, records, n, RT_SIDE_FIELDS_TREE, NULL);
+	(void)rt_sidebar_bind(RT_SIDE_REVIEW, records, n, NULL);
 }
 
 // The review's entry whose file has key: true with it in out.

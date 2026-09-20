@@ -17,10 +17,10 @@
 #include "rt_find.h"
 #include "rt_flow.h"
 #include "rt_path.h"
-#include "rt_projects.h"
 #include "rt_quick.h"
 #include "rt_review.h"
 #include "rt_search.h"
+#include "rt_searchview.h"
 #include "rt_settings.h"
 #include "rt_sys.h"
 #include "rt_tree.h"
@@ -145,7 +145,6 @@ static void reset(rt_address_state* a)
 	a->text = (dd_string){0};
 	a->folder = (dd_string){0};
 	a->subject = (dd_string){0};
-	a->command = (dd_string){0};
 	a->placeholder = (dd_string){0};
 	a->describe = (dd_string){0};
 }
@@ -237,42 +236,24 @@ void rt_address_open_recent(void)
 	begin(RT_PREFIX_RECENT_FOLDERS, (dd_string){0});
 }
 
-dd_status rt_address_open_entry(rt_address_entry entry, dd_string subject, dd_string command, int32_t line,
-                                size_t project, dd_string initial)
+void rt_address_open_note(dd_string subject, int32_t line)
 {
 	rt_address_state* a = &rt_state()->address;
 	reset(a);
-	a->entry = entry;
 	a->subject = dd_arena_string(&a->query, subject);
-	a->command = dd_arena_string(&a->query, command);
 	a->entry_line = line;
-	a->entry_project = project;
-	if (entry == RT_ENTRY_NOTE)
+	dd_string where = rt_path_leaf(subject);
+	if (line >= 0)
 	{
-		dd_string where = rt_path_leaf(subject);
-		if (line >= 0)
-		{
-			const dd_string with_line[] = {where, dd_string_cstr(":"), number_of(&a->query, line + 1)};
-			where = join_text(&a->query, with_line, 3);
-		}
-		const dd_string placeholder[] = {dd_string_cstr("A note on "), where, dd_string_cstr(" for the agent")};
-		const dd_string describe[] = {dd_string_cstr("Add the note on "), where};
-		a->placeholder = join_text(&a->query, placeholder, 3);
-		a->describe = join_text(&a->query, describe, 2);
+		const dd_string with_line[] = {where, dd_string_cstr(":"), number_of(&a->query, line + 1)};
+		where = join_text(&a->query, with_line, 3);
 	}
-	else
-	{
-		const dd_string placeholder[] = {dd_string_cstr("The command that runs "), subject};
-		a->placeholder = join_text(&a->query, placeholder, 2);
-		const dd_string none = dd_string_cstr("none");
-		const dd_string shown = command.len != 0 ? command : none;
-		const dd_string describe[] = {dd_string_cstr("Run "), subject,
-		                              dd_string_cstr(" with this; empty for the command worked out: "), shown};
-		a->describe = join_text(&a->query, describe, 4);
-	}
+	const dd_string placeholder[] = {dd_string_cstr("A note on "), where, dd_string_cstr(" for the agent")};
+	const dd_string describe[] = {dd_string_cstr("Add the note on "), where};
+	a->placeholder = join_text(&a->query, placeholder, 3);
+	a->describe = join_text(&a->query, describe, 2);
 	a->base = dd_arena_save(&a->query);
-	begin(RT_PREFIX_ENTRY, initial);
-	return DD_OK;
+	begin(RT_PREFIX_ENTRY, (dd_string){0});
 }
 
 void rt_address_answer(uint32_t query_number)
@@ -381,31 +362,20 @@ static void select_in_document(int32_t line, int32_t column, int32_t length)
 	rt_docview_reveal(line);
 }
 
-// The text entry's answer: a note for the agent, or a project's run command, from the text the box holds.
 static void accept_entry(rt_address_state* a)
 {
 	const dd_string text = txt_str_trim(a->text);
 	if (text.len == 0) return;
-	if (a->entry == RT_ENTRY_NOTE)
+	const dd_status status = rt_review_note_add(a->subject, a->entry_line, text, NULL);
+	if (status != DD_OK)
 	{
-		const dd_status status = rt_review_note_add(a->subject, a->entry_line, text, NULL);
-		if (status != DD_OK)
-		{
-			rt_chrome_set_message(dd_status_name(status));
-			return;
-		}
-		rt_flow_invalidate(RT_INVALID_REVIEW);
-		const dd_string parts[] = {dd_string_cstr("Noted. "), number_of(&a->query, (int64_t)rt_state()->notes.count),
-		                           dd_string_cstr(" notes so far; Copy as Prompt gathers them for the agent.")};
-		rt_chrome_set_message(join_text(&a->query, parts, 3));
+		rt_chrome_set_message(dd_status_name(status));
+		return;
 	}
-	else if (a->entry == RT_ENTRY_RUN_COMMAND)
-	{
-		(void)rt_projects_set_run_override(a->entry_project, text);
-		rt_flow_invalidate(RT_INVALID_LISTS);
-		const dd_string parts[] = {a->subject, dd_string_cstr(" now runs with: "), text};
-		rt_chrome_set_message(join_text(&a->query, parts, 3));
-	}
+	rt_flow_invalidate(RT_INVALID_REVIEW);
+	const dd_string parts[] = {dd_string_cstr("Noted. "), number_of(&a->query, (int64_t)rt_state()->notes.count),
+	                           dd_string_cstr(" notes so far; Copy as Prompt gathers them for the agent.")};
+	rt_chrome_set_message(join_text(&a->query, parts, 3));
 }
 
 // What a chosen row of quick open does (rt_quick_kind).
@@ -439,10 +409,7 @@ static void perform(rt_address_state* a, const rt_quick_row* row)
 		(void)rt_find_set(query_rest(a));
 		select_in_document(row->line, row->column, row->length);
 		break;
-	case RT_QUICK_TEXT_SEARCH:
-		rt_flow_set_search(true);
-		(void)rt_search_request(text);
-		break;
+	case RT_QUICK_TEXT_SEARCH: rt_searchview_show(text, RT_SEARCH_TEXT, false); break;
 	case RT_QUICK_PREFIX: set_box_text(a, text); break;
 	case RT_QUICK_ENTRY: accept_entry(a); break;
 	case RT_QUICK_MESSAGE: break;
@@ -571,7 +538,6 @@ void rt_address_free(void)
 	a->text = (dd_string){0};
 	a->folder = (dd_string){0};
 	a->subject = (dd_string){0};
-	a->command = (dd_string){0};
 	a->placeholder = (dd_string){0};
 	a->describe = (dd_string){0};
 }

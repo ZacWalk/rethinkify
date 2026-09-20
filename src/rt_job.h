@@ -43,6 +43,7 @@ typedef enum rt_job_kind
 	RT_JOB_DEPENDENCIES, // registry checks (rt_deps.h)
 	RT_JOB_UPDATES,      // the release check (rt_updates.h)
 	RT_JOB_HISTORY,      // git log histories (rt_git.h)
+	RT_JOB_TIMELINE,     // user-selected commits, files and diffs
 	RT_JOB_CHECKPOINT,   // checkpoint status-file reads (rt_review.h)
 	RT_JOB_FORMAT,       // clang-format on an editor snapshot (rt_edit.h)
 	RT_JOB_CRASH,        // the crash reports earlier runs left, sent (rt_updates.h)

@@ -1,7 +1,7 @@
 # Rethinkify design
 
 Rethinkify is a native reviewer, navigator and editor for code an AI agent writes: one window on libdesktop's views,
-with a documents pane, a sidebar of Review, Files and Search pages, and the Explore view of the workspace. It follows
+with Navigate (Files or Search beside a document) and History (commits, changed files and a diff). It follows
 dd's [applications](../../dd/docs/apps.md#the-design-in-brief), [memory](../../dd/docs/memory.md#the-rules) and
 [threads](../../dd/docs/threads.md#the-rules) documents; this one holds what is particular to Rethinkify. The agent
 mode is in [mcp.md](mcp.md), the review's signals in [review.md](review.md), and packages, the release check and crash
@@ -16,7 +16,7 @@ Every file is in `src/`.
 | `main.c`, `rt_main.c` | The run: `rt_start` and `rt_stop`, the question dialog, and the timers' and jobs' dispatch |
 | `rt_app.c` | `rt_app`, the state, and the action codes' ranges (`rt_app.h`) |
 | `rt_ui_window.c`, `rt_chrome.c`, `rt_palette.c` | The window's four slots, the title and status bars, the colours |
-| `rt_sidebar.c`, `rt_tree.c`, `rt_projview.c` | The sidebar's pages, the Files tree, and starting a project's actions |
+| `rt_sidebar.c`, `rt_tree.c` | The sidebar's pages and the Files tree |
 | `rt_queue.c`, `rt_searchview.c` | The Review page's queue and the steps through its files and findings, and the Search page |
 | `rt_cmd.c`, `rt_menu.c` | The command table with each command's agent tier, and the menus |
 | `rt_address.c`, `rt_quick.c` | The address box and its prefixes, and quick open's providers and ranking |
@@ -27,7 +27,8 @@ Every file is in `src/`.
 | `rt_diff.c`, `rt_diffview.c`, `rt_changes.c` | Myers' line diff, and Changes: a file against HEAD, the checkpoint or the disk |
 | `rt_job.c` | Background work: one strand per kind, tickets, counted inputs, delivery |
 | `rt_workspace.c`, `rt_gitignore.c` | The workspace's repositories and their git status, the listing's records, ignore rules |
-| `rt_disk.c` | The file watch, each open document's disk check, and the listing |
+| `rt_disk.c` | Workspace rescans and directory listings |
+| `rt_history.c` | The cross-repository timeline, changed files and read-only diff |
 | `rt_git.c` | git's read-only argument lists, and the histories read from `git log` |
 | `rt_search.c` | Search in files |
 | `rt_lex.c`, `rt_cparse.c`, `rt_lang.c` | The C and C++ lexer and parser; the parsers of Rust, C#, TypeScript, JavaScript, Python |
@@ -46,6 +47,15 @@ Every file is in `src/`.
 | `rt_seams.c`, `rt_proc.c` | The seams to processes, consoles, the network and the window; running a program |
 | `rt_alloc.c`, `rt_path.c`, `rt_code.c` | The allocator and packed blocks; path rules; a file's category and language |
 | `rt_util.c`, `rt_sys.c`, `rt_sort.c` | The host's facts, conversions between sys and dd types, a stable sort |
+
+## Bars
+
+`rt_bar_fit` budgets each row in logical units on resize and when its contents change. It starts with the full
+controls each time, then takes the compact alternatives in table order. The title keeps the address editor, Back in
+Navigate, the logo, the menu and the window buttons. Forward and update downloads remain in Go and Help. History
+is a toggle in View and on the compact bar. The status bar gives the message and Changes priority over repository
+details, zoom and wrapping. Explore's compact pickers use the same choices as its tabs; the footer drops the
+shortcut hint before the readout.
 
 ## Data
 
@@ -99,7 +109,7 @@ Every file is in `src/`.
 - **Jobs.** Each `rt_job_kind` has a strand on sys's task scheduler, which has as many threads as there are kinds: a
   kind runs one job at a time, in the order they were started, and delivers in that order
   ([threads](../../dd/docs/threads.md#where-work-runs)). The scheduler serves ready strands by their kind's priority
-  (`priority_of`): search, load, Format and Changes first; then symbols, git status, the review, the disk, projects
+  (`priority_of`): search, load, Format, History browsing and Changes first; then symbols, git status, the review, the disk, projects
   and the checkpoint; then the two indexes, trends, history and Explore; the dependency checks, the release check and
   the crash sender last. The symbol index and the reverse index spread a build over `jobs.pool`, sized to the CPU
   count; the pool takes one dispatch at a time, so the two builds take turns on it. `RT_JOB_QUICK` is reserved and
@@ -125,14 +135,11 @@ Every file is in `src/`.
 - **Posting from another thread.** `rt_ui_post` loads `shell.docs_generation`, the one atomic, and passes it to
   `pf_post` with the title view, the token and the value. Opening the window sets it and the title view's close clears
   it, so a post after the close answers `DD_NOT_FOUND`, and libdesktop drops a post made for a showing that has ended.
-- **Other threads.** The file watch runs on a `sys_loop` of its own (`watch_loop`): it owns its scratch arena and the
-  watch, closes the watch at its end, reads no state but the seams, and posts `RT_POST_DISK_CHANGED` with no path
-  (`announce_change`).
 - **Locks.** Each kind's mailbox has a `sys_mutex`; the reverse index's shared builder, which the console and tests
   use through `rt_rindex_scan`, has another. Nothing else is locked, because no worker touches live state
   ([threads](../../dd/docs/threads.md#locks)).
 - **Stopping.** `rt_stop` answers an open question as Cancel and, when a window exists outside a console mode, saves
-  the window's place, the split, the startup folder and document, and the settings. It stops the watch, then
+  the window's place, the split, the startup folder and document, and the settings. Then
   `rt_jobs_stop` drops waiting jobs, waits for running ones and frees untaken results. Only after that does it free
   what every module holds, leaving each state empty rather than pointing at freed memory: the review lets go of the
   index versions it holds before `rt_index_stop` and `rt_rindex_stop` release theirs, so the last release frees each.
@@ -184,11 +191,13 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
 - **The snapshot.** The query is debounced for `RT_SEARCH_DEBOUNCE_MS` (150 ms). The UI thread then packs the
   workspace listing's paths and a copy of every open document's lines; `RT_JOB_SEARCH` searches an open document in
   that copy, as it stood when the search started, and reads every other file from disk.
+- **Locations.** Search trims indentation and clips long lines for display only. Opening a result and `search_files`
+  use the UTF-8 byte column in the original line.
 - **The limits.** A file over `RT_SEARCH_FILE_MAX` (10 MB) is skipped, as is one with a binary extension or binary
   bytes; the answer stops at `RT_SEARCH_RESULTS_MAX` (5000) hits and says it is capped.
 - **Narrowing.** A query that extends the shown one searches only the files that one hit, while the content is as
   the shown results read it: the search's `content_generation` is unchanged, and so is every open document's path and
-  text revision. A document's load or reload, a change the disk watcher reports, a new listing and the Search page's
+  text revision. A document's load or reload, a manual refresh, a new listing and the Search page's
   Refresh advance the generation; an edit changes its document's revision. Either makes the next search read every
   file.
 - **Refusal.** A search the scheduler refuses changes nothing shown: the query stays due, and the timer tries it again
@@ -203,6 +212,8 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
 - **The symbol index** (`RT_JOB_INDEX`) holds the file table, symbols, names and includes of every file the listing
   gives a language, from `rt_cparse` for C and C++ and `rt_lang` for the rest. A file over 4 MB is not indexed. A
   build of `RT_INDEX_PARALLEL_MIN` (32) files or more is parsed in batches of `RT_INDEX_BATCH` (8) on the pool.
+  The parsers recognise declarations, not complete language grammars. For example, the C parser records
+  function-pointer aliases and fields but does not expand macros or type-check a translation unit.
 - **The overlay** (`RT_JOB_SYMBOLS`) is the declarations of the open documents that are whole (not binary or
   truncated, with a language), parsed from their text as edited. Queries read the overlay first, so a symbol in an
   unsaved edit is found before its file's indexed copy.
@@ -220,37 +231,36 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
   tables and the overlay. An include resolves beside its file, else to the indexed file whose path ends with the name
   and shares most of the includer's path (`rt_resolve_include`). F12 again steps to the next candidate. On the UI
   thread it reads CMake's presets and File API replies for include folders, and parses the headers outside the index
-  they lead to, at most 4 MB each.
+  they lead to, at most 4 MB each. For Rust, C#, JavaScript/TypeScript and Python the resolver looks up indexed
+  definitions in the same language, including open document overlays.
 - **Rebuilds.** A landed listing rebuilds both indexes from its files with a language, detects projects and refreshes
   Explore; a new symbol index refreshes Explore again.
 
 ## Files on disk
 
-- **The watch** posts each batch of changes; `rt_disk_changed` stamps the time, and `rt_disk_settled` acts once the
-  disk has been quiet for `RT_DISK_SETTLE_MS` (300 ms): it checks the open documents, starts a git status run, and
-  lists again.
-- **Each open document read from a file** is decided by `rt_disk_decide`. A file that is gone closes the document
-  when it is neither edited nor active, and marks it missing otherwise. A file that cannot be read changes nothing. A
-  file whose time is the document's clears a conflict; any other time reloads an unedited document and is a conflict
-  for an edited one, said once for each file time. Only the active document's case shows a message, and any change
-  refreshes Changes.
+- **Refresh** (`F5`, `rt_flow_refresh_focused`) rediscovers repositories, requests status and a listing, and
+  refreshes the visible timeline. Repeated requests coalesce. Search waits for the listing and open-file reads.
+- **Open files** are verified one at a time on the load strand, active file first. A length and CRC32C fingerprint
+  checks the text alongside the encoding, byte order mark, line endings and truncation even when timestamps match.
+  Timestamp-only changes preserve the caret and undo history. A changed file reloads unless the buffer has edits, in which case
+  the editor keeps them and flags the conflict. A deleted file closes only if inactive and unmodified.
 - **The listing** is `RT_JOB_DISK`, from the repository table and the folders the tree has expanded. In a workspace of
   more than 20 repositories, each repository's walk reads 3000 files before the folders below it become lazy: a lazy
   folder is listed when it is opened (`rt_disk_expand`). A listing is applied only when it answers the newest request
   and the workspace's current generation; it replaces the listing, then the indexes are rebuilt (see
   [Rebuilds](#the-indexes-and-navigation)). If collecting index sources fails, both indexes stay in place and the
   failure goes to the workspace log.
-- **The sidebar** keeps its tabs fixed. In Files the overview and filter scroll with a single workspace tree.
+- **The sidebar** keeps Files and Search fixed above the active page. Files shows a single workspace tree.
   Detected projects are marked on their folder rows; a project at the workspace root heads the tree.
-  Use a chevron or the arrow keys to expand a project folder, Enter to run the project, and its context menu
-  for the other project and folder actions. When a page overflows, the lower part of its right divider scrolls
+  Enter toggles a folder. **Open Console Here** opens the selected folder, a file's parent, or the workspace
+  root if there is no selection. When a page overflows, the lower part of its right divider scrolls
   and the upper part resizes; when it fits, the whole divider resizes.
 - **git status** (`RT_JOB_GIT`) is one run that reads every git repository, or one of them (`rt_workspace_status_repo`:
   after a save or a change in the Files tree, or when a document opens in a repository of unknown status; while a run
   is in flight it reads them all), and delivers one batch. A non-Git root with CMake or Cargo markers still discovers
-  Git checkouts directly below it or in groups. Unavailable status is shown in Review; the repository status shows
-  the error. A failed repository does not hide results from other repositories. A
-  run of all starts when a folder opens, after each settle and Save All, on the refresh commands and the agent tools
+  Git checkouts directly below it or in groups. Navigate shows the current file's repository and branch as a
+  read-only label, or the status error if Git failed. A failed repository does not hide results from other repositories. A
+  run of all starts when a folder opens, after Save All, on the refresh commands and the agent tools
   that ask, and when the window is activated more than 5 s (`RT_MAIN_GIT_STALE_MS`) after the last run an activation
   started. A run's table sits in a ring of `RT_JOB_QUEUE_MAX` slots, and a slot still held refuses the run
   (`DD_LIMIT`). A current batch is merged, then Changes, the review and Explore are refreshed.
@@ -259,7 +269,7 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
 
 - **Arguments as a list.** A program Rethinkify reads from gets its arguments as a list: `rt_proc_run` (`rt_proc.h`)
   for git and vswhere, `sys_process_capture` for clang-format, and `sys_process_spawn` for the trends' `git cat-file
-  --batch`. Run, Build, Test and Console hand a project's command line to an external console (`sys_open_terminal`).
+  --batch`. **Open Console Here** passes an empty command to `sys_open_terminal`.
 - **git only reads.** Every git argument list comes from an `rt_git_*_arguments` builder in `rt_git.c`: status
   (`--porcelain=v2 --branch`), numstat (`diff HEAD --numstat --no-renames`), a file's text at a revision (`cat-file
   -p rev:path`), the log, `cat-file --batch`, and the audit's `rev-list --max-parents=0 HEAD` and `ls-files`. Each
@@ -268,18 +278,20 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
   Every git run, `rt_proc_run`'s and the trends' reader, has `GIT_NO_LAZY_FETCH=1` added to the environment it
   inherits (`rt_proc_environment`), so a partial clone's git fails on an object it lacks rather than fetch it.
 - **The seams** (`rt_seams.h`) carry the status and numstat runs, the baselines' `git cat-file -p`, the history's
-  `git log`, the audit's git runs, vswhere, the project consoles, the registry and release fetches, and the posts of
-  the jobs and the watch; a test installs fakes for them. Format and the trends' reader write to the program's
+  `git log`, the audit's git runs, vswhere, the folder console, the registry and release fetches, and the posts of
+  the jobs; a test installs fakes for them. Format and the trends' reader write to the program's
   standard input, which the `run_process` seam has no place for, so they run outside the seams. The crash sender's
   job (`RT_JOB_CRASH`) posts its end through the `post` seam, and takes its transport as a parameter of
   `rt_crash_send_pending`.
 - **Nothing a project holds runs inside Rethinkify.** Project detection reads manifests and CMake's File API replies
-  in `RT_JOB_PROJECTS`; Run, Build, Test and Console open an external console through the `open_terminal` seam.
+  in `RT_JOB_PROJECTS`. The `projects` tool reports commands but the browser does not run them.
 
 ## Review, checkpoint and Changes
 
-- **The review** (`RT_JOB_REVIEW`) is debounced for `RT_REVIEW_DEBOUNCE_MS` (350 ms) after a restart, which a status
-  batch and a new or cleared checkpoint ask for. The UI thread snapshots the candidates (`rt_reviewinputs_snapshot`:
+- **The review** (`RT_JOB_REVIEW`) starts on demand for the review queue, a checkpoint or agent analysis.
+  Browsing and refreshing a workspace alone do not read a Git baseline for every modified file. Once requested,
+  the review refreshes after status batches with a `RT_REVIEW_DEBOUNCE_MS` (350 ms) delay.
+  The UI thread snapshots the candidates (`rt_reviewinputs_snapshot`:
   at most `RT_REVIEW_CANDIDATES_MAX` (400) changed files) and retains the checkpoint, the index and the reverse index;
   the job reads the baselines and current texts, at most `RT_REVIEW_TEXT_MAX` (1 MB) each, and builds the model. One
   review runs at a time; a request while it runs is kept and started when it lands. A landed model of the newest
@@ -296,17 +308,23 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
   the file on disk, the checkpoint's text of the file, or `git cat-file -p` of the file at the checkpoint's HEAD or
   HEAD. Against git or the checkpoint, a binary or UTF-16 document is not compared: the status bar says it is not
   UTF-8 text. A deleted text file opens from Review with an empty working side, without loading a document.
-  `rt_changes_refresh` runs after a load, a status batch, and a settle that changed a document. A model is kept only
+  `rt_changes_refresh` runs after a load, a status batch or a manual refresh. A model is kept only
   while Changes is shown and it answers the newest run for that path.
 
 ## Explore and history
 
-- **Explore's model** (`RT_JOB_EXPLORE`) is built while Explore or the sidebar's overview is shown, from a request the
+- **History** (`RT_JOB_TIMELINE`) merges repository logs by commit time, showing 200 commits at first.
+  The commits and changed files lists share their scrollbars with their right dividers, like the sidebar.
+  Drag the three dots to resize a pane and the thumb below to scroll its list.
+  Selecting a commit reads its changed paths; selecting a path reads a unified patch against the first parent
+  or the empty tree for a root commit. One job runs at a time. A newer selection cancels the current read and
+  replaces the pending one. The UI checks workspace and ticket generations before binding results.
+- **Explore's model** (`RT_JOB_EXPLORE`) is built for agent analysis, from a request the
   UI thread packs (the listing, the repositories, the review's summary of each changed file, the symbols, and a copy
   of the histories) and the index version it retains. The model is one block with no pointer in it.
   `rt_explore_refresh` rebuilds it after a listing, a status batch, a symbol index, a review and a history land, and
   when a folder opens, Explore is shown, or a document becomes the active one while Explore is shown.
-- **History** (`RT_JOB_HISTORY`) is one `git log` per repository, at most `RT_HISTORY_COMMITS_MAX` (500) commits,
+- **Analysis history** (`RT_JOB_HISTORY`) is one `git log` per repository, at most `RT_HISTORY_COMMITS_MAX` (500) commits,
   parsed into churn, days, bursts and at most `RT_TEMPORAL_COUPLES_MAX` (256) temporal couples. It is read when
   Explore is shown and the workspace holds a repository: once for a workspace, and again on showing Explore when a
   run brought nothing back. Trends (`RT_JOB_TRENDS`) are built from the histories, with `git cat-file --batch`, when
@@ -343,7 +361,8 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
 | Search | `rt_search.c`: `start_search`, `search_work`, `previous_keys`, `rt_search_job_done` |
 | Indexes | `rt_index.h`: `rt_index_state`, `rt_index_input`; `rt_cparse.h`: `rt_cparse_request`; `rt_rindex.h` |
 | Navigation | `rt_refs.h`: `rt_refs_find`; `rt_resolve.h`: `rt_resolve_definition_at_caret`, `rt_resolve_include` |
-| Disk | `rt_disk.c`: `watch_loop`, `announce_change`, `rt_disk_changed`, `rt_disk_settled`, `rt_disk_decide`, `rt_disk_job_done` |
+| Disk | `rt_disk.c`: `rt_disk_refresh`, `rt_disk_job_done`; `rt_flow.c`: `rt_flow_refresh_focused`, `verify_next` |
+| History | `rt_history.c`: `rt_history_refresh`, `rt_history_job_done`; `rt_git.c`: `rt_git_timeline`, `rt_git_changed_files`, `rt_git_patch` |
 | Workspace and git | `rt_workspace.h`: `rt_workspace_scan`, `rt_workspace_status`; `rt_workspace.c`: `start_status`; `rt_git.h`: the `rt_git_*_arguments` |
 | Seams and processes | `rt_seams.h`: `rt_seams`, `rt_seams_set`; `rt_proc.h`: `rt_proc_run` |
 | Review | `rt_review.h`: `rt_review_build`, `rt_review_checkpoint_save`, `rt_review_checkpoint`; `rt_reviewinputs.h`; `rt_changes.h` |

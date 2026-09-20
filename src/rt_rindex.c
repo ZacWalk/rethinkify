@@ -989,10 +989,43 @@ static void fill_trigrams(const rt_rindex_trigram_pair* pairs, size_t begin, siz
 	}
 }
 
-// Sorts one bucket in place, then measures its identifiers and trigrams.
+// place_pairs visits files in order, so stable passes over the 24-bit key also order each posting by file.
+static void sort_trigrams(rt_rindex_trigram_pair* pairs, size_t count, dd_arena* scratch)
+{
+	enum
+	{
+		bits = 12,
+		bins = 1 << bits
+	};
+	const dd_arena_mark mark = dd_arena_save(scratch);
+	rt_rindex_trigram_pair* tmp = count >= bins
+	                                  ? dd_arena_array(scratch, count, sizeof *tmp, _Alignof(rt_rindex_trigram_pair))
+	                                  : NULL;
+	if (tmp == NULL)
+	{
+		rt_sort(pairs, count, sizeof *pairs, compare_trigram_pairs);
+		return;
+	}
+	for (unsigned shift = 0; shift < 24; shift += bits)
+	{
+		size_t next[bins] = {0};
+		const rt_rindex_trigram_pair* from = shift == 0 ? pairs : tmp;
+		rt_rindex_trigram_pair* to = shift == 0 ? tmp : pairs;
+		for (size_t i = 0; i < count; ++i) ++next[(from[i].key >> shift) & (bins - 1u)];
+		size_t at = 0;
+		for (size_t i = 0; i < bins; ++i)
+		{
+			const size_t n = next[i];
+			next[i] = at;
+			at += n;
+		}
+		for (size_t i = 0; i < count; ++i) to[next[(from[i].key >> shift) & (bins - 1u)]++] = from[i];
+	}
+	dd_arena_restore(scratch, mark);
+}
+
 static void sort_task(void* ctx, size_t bucket, uint32_t worker)
 {
-	(void)worker;
 	rt_rindex_pass* pass = ctx;
 	rt_rindex_bucket* k = &pass->buckets[bucket];
 	const size_t idents = k->ident_end - k->ident_begin;
@@ -1003,7 +1036,7 @@ static void sort_task(void* ctx, size_t bucket, uint32_t worker)
 	const size_t trigrams = k->trigram_end - k->trigram_begin;
 	if (trigrams > 1)
 	{
-		rt_sort(&pass->trigram_pairs[k->trigram_begin], trigrams, sizeof *pass->trigram_pairs, compare_trigram_pairs);
+		sort_trigrams(&pass->trigram_pairs[k->trigram_begin], trigrams, &pass->workers[worker].temp);
 	}
 	measure_idents(pass->ident_pairs, k->ident_begin, k->ident_end, &k->ident_distinct, &k->ident_bytes);
 	measure_trigrams(pass->trigram_pairs, k->trigram_begin, k->trigram_end, &k->trigram_distinct, &k->trigram_bytes);

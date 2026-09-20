@@ -1248,7 +1248,9 @@ void rt_review_job_done(rt_ticket ticket, const dd_block* result)
 		(void)rev_entries_of(result, &count);
 		rs->entry_count = count;
 		rev_check_dependencies(result);
-		rt_explore_refresh();
+		if (!rt_explore_shown() && (rt_explore_model() != NULL || rt_state()->explore.running))
+			(void)rt_explore_build();
+		else rt_explore_refresh();
 		rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_LISTS | RT_INVALID_DOCUMENT | RT_INVALID_STATUS);
 	}
 	else
@@ -1612,7 +1614,12 @@ void rt_review_reset_workspace(void)
 	rev_clear_marks(&app->review);
 	review_again = false;
 	rt_review_clear_notes();
-	rt_review_restart();
+	app->review.due_ms = 0;
+	if (app->shell.timer_review)
+	{
+		(void)rt_ui_timer(RT_ACT_SHELL_TIMER_REVIEW, 0);
+		app->shell.timer_review = false;
+	}
 	rt_flow_invalidate(RT_INVALID_REVIEW | RT_INVALID_LISTS | RT_INVALID_STATUS);
 }
 

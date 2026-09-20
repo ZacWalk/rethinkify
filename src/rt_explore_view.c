@@ -19,6 +19,7 @@
 
 #include "rt_app.h"
 #include "rt_changes.h"
+#include "rt_chrome.h"
 #include "rt_code.h"
 #include "rt_explore_model.h"
 #include "rt_explore_wire.h"
@@ -41,7 +42,7 @@
 // clang-format off
 static const ui_def explore_def[] = {
 	{.kind = UI_COLUMN, .children = 4, .id = RT_EXPLORE_COLUMN, .state = offsetof(rt_explore_view_block, column)},
-	{.kind = UI_ROW, .children = 5, .id = RT_EXPLORE_TOPBAR, .height = 34, .pad_x = 8, .gap = 6, .align = UI_ALIGN_CENTRE,
+	{.kind = UI_ROW, .children = 8, .id = RT_EXPLORE_TOPBAR, .height = 34, .pad_x = 8, .gap = 6, .align = UI_ALIGN_CENTRE,
 	 .state = offsetof(rt_explore_view_block, topbar)},
 	{.kind = UI_TABS, .children = 5, .id = RT_EXPLORE_LENSES, .state = offsetof(rt_explore_view_block, lenses), .flags = UI_NO_FOCUS},
 	{.kind = UI_LABEL, .id = RT_EXPLORE_TAB_MAP, .text = DD_STR("Map")},
@@ -49,7 +50,9 @@ static const ui_def explore_def[] = {
 	{.kind = UI_LABEL, .id = RT_EXPLORE_TAB_DEPS, .text = DD_STR("Dependencies")},
 	{.kind = UI_LABEL, .id = RT_EXPLORE_TAB_HOTSPOTS, .text = DD_STR("Hotspots")},
 	{.kind = UI_LABEL, .id = RT_EXPLORE_TAB_TRENDS, .text = DD_STR("Trends")},
-	{.kind = UI_SPACER, .grow = 1},
+	{.kind = UI_DROPDOWN, .id = RT_EXPLORE_LENS_PICKER, .grow = 1, .text = DD_STR("Lens"),
+	 .state = offsetof(rt_explore_view_block, lens_picker), .flags = UI_HIDDEN},
+	{.kind = UI_SPACER, .grow = 1, .id = RT_EXPLORE_SPACE, .state = offsetof(rt_explore_view_block, space)},
 	{.kind = UI_SWITCH, .children = 4, .id = RT_EXPLORE_OPTIONS, .state = offsetof(rt_explore_view_block, options)},
 	{.kind = UI_TABS, .children = 5, .id = RT_EXPLORE_COLORS, .state = offsetof(rt_explore_view_block, colors),
 	 .style = UI_TABS_SEGMENTED, .flags = UI_NO_FOCUS},
@@ -70,10 +73,15 @@ static const ui_def explore_def[] = {
 	{.kind = UI_LABEL, .id = RT_EXPLORE_DEP_TARGETS, .text = DD_STR("Targets")},
 	{.kind = UI_LABEL, .id = RT_EXPLORE_DEP_DSM, .text = DD_STR("Matrix")},
 	{.kind = UI_SPACER},
+	{.kind = UI_DROPDOWN, .id = RT_EXPLORE_OPTION_PICKER, .grow = 1, .text = DD_STR("Lens options"),
+	 .state = offsetof(rt_explore_view_block, option_picker), .flags = UI_HIDDEN},
 	{.kind = UI_BUTTON, .id = RT_EXPLORE_UP, .state = offsetof(rt_explore_view_block, up), .text = DD_STR("Up"),
 	 .style = UI_BUTTON_FLAT, .flags = UI_NO_FOCUS | UI_HIDDEN},
 	{.kind = UI_BUTTON, .id = RT_EXPLORE_TIMELINE_BTN, .state = offsetof(rt_explore_view_block, timeline_btn),
 	 .text = DD_STR("Timeline"), .style = UI_BUTTON_TOGGLE, .flags = UI_NO_FOCUS},
+	{.kind = UI_BUTTON, .id = RT_EXPLORE_TIMELINE_ICON, .state = offsetof(rt_explore_view_block, timeline_icon),
+	 .text = DD_STR("Timeline"), .icon = RT_ICON_HISTORY, .width = 32, .style = UI_BUTTON_TOGGLE,
+	 .flags = UI_NO_FOCUS | UI_HIDDEN | UI_TOOLTIP | UI_BUTTON_ICON_ONLY},
 	{.kind = UI_LABEL, .id = RT_EXPLORE_BRIEFING, .pad_x = 10, .pad_y = 4, .state = offsetof(rt_explore_view_block, briefing),
 	 .buffer = offsetof(rt_explore_view_block, briefing_text), .capacity = sizeof(((rt_explore_view_block*)0)->briefing_text),
 	 .style = UI_TEXT_SMALL, .flags = UI_HIDDEN},
@@ -1204,6 +1212,55 @@ static uint32_t scope_tab_id(const rt_explore_dep_scope scope)
 	return RT_EXPLORE_DEP_INC;
 }
 
+// Both sizes read the same choices: the labels immediately following each tabs row.
+static void bind_picker(ui_view* view, uint32_t picker, uint32_t tabs, rt_explore_choice* choices, size_t capacity)
+{
+	static const ui_field fields[] = {
+		{.use = UI_USE_KEY, .type = UI_TYPE_U32, .at = offsetof(rt_explore_choice, key)},
+		{.use = UI_USE_TITLE, .type = UI_TYPE_STRING, .at = offsetof(rt_explore_choice, title)},
+	};
+	const ui_def* row = ui_def_find(view, tabs);
+	ui_dropdown_state* state = ui_state(view, picker);
+	const ui_tabs_state* selection = ui_state(view, tabs);
+	if (row->children > capacity) return;
+	if (state->binding.records == NULL || choices[0].key != row[1].id)
+	{
+		for (uint32_t i = 0; i < row->children; ++i) choices[i] = (rt_explore_choice){row[i + 1].id, row[i + 1].text};
+		const ui_binding binding = {.fields = fields,
+		                            .field_count = 2,
+		                            .records = choices,
+		                            .count = row->children,
+		                            .stride = sizeof *choices};
+		if (ui_bind(view, picker, binding) != DD_OK)
+		{
+			rt_flow_message(dd_string_cstr("Could not show the Explore choices."));
+			return;
+		}
+	}
+	state->key = selection->selected;
+}
+
+static const uint32_t option_tabs[] = {RT_EXPLORE_COLORS, RT_EXPLORE_CHANGES_MODE, RT_EXPLORE_DEP_SCOPES, 0};
+
+static void fit_explore(rt_explore_view_block* v)
+{
+	const rt_explore_state* es = &rt_state()->explore;
+	const bool up = showing_treemap(es) && zoom_node != 0;
+	const bool timeline = es->lens == RT_LENS_MAP || es->lens == RT_LENS_HOTSPOTS;
+	const int options = v->options.shown == 1 ? 260 : 392;
+	const rt_bar_part parts[] = {
+		{RT_EXPLORE_OPTIONS, RT_EXPLORE_OPTION_PICKER, options, 144, option_tabs[v->options.shown] != 0},
+		{RT_EXPLORE_LENSES, RT_EXPLORE_LENS_PICKER, 440, 148, true},
+		{RT_EXPLORE_TIMELINE_BTN, RT_EXPLORE_TIMELINE_ICON, 100, 38, timeline},
+	};
+	ui_show(&v->view, RT_EXPLORE_UP, up);
+	rt_bar_fit(&v->view, 16 + 12 + (up ? 56.0f : 0.0f), parts, sizeof parts / sizeof parts[0]);
+	ui_show(&v->view, RT_EXPLORE_SPACE,
+	        (v->lens_picker.control.flags & UI_HIDDEN) != 0 && (v->option_picker.control.flags & UI_HIDDEN) != 0);
+	const rt_bar_part footer[] = {{RT_EXPLORE_LEGEND, 0, 192, 0, true}};
+	rt_bar_fit(&v->view, 20 + 12 + 280, footer, 1);
+}
+
 void rt_explore_view_sync(const uint32_t bits)
 {
 	if ((bits & RT_INVALID_EXPLORE) == 0) return;
@@ -1220,6 +1277,7 @@ void rt_explore_view_sync(const uint32_t bits)
 	                   : es->lens == RT_LENS_DEPENDENCIES ? 2u
 	                                                      : 3u;
 	v->timeline_btn.checked = timeline_shown ? 1u : 0u;
+	v->timeline_icon.checked = v->timeline_btn.checked;
 
 	const rt_explore_head* h = rt_explore_head_of(model);
 	if (h != NULL && es->lens == RT_LENS_CHANGES)
@@ -1241,8 +1299,13 @@ void rt_explore_view_sync(const uint32_t bits)
 	put_text(v->legend_text, sizeof v->legend_text, dd_string_cstr("Esc: code  Backspace: up"));
 
 	if (!ui_view_shown(&v->view)) return;
-	ui_show(&v->view, RT_EXPLORE_UP, showing_treemap(es) && zoom_node != 0);
-	ui_show(&v->view, RT_EXPLORE_TIMELINE_BTN, es->lens == RT_LENS_MAP || es->lens == RT_LENS_HOTSPOTS);
+	bind_picker(&v->view, RT_EXPLORE_LENS_PICKER, RT_EXPLORE_LENSES, v->lens_choices,
+	            sizeof v->lens_choices / sizeof v->lens_choices[0]);
+	const uint32_t tabs = option_tabs[v->options.shown];
+	if (tabs != 0)
+		bind_picker(&v->view, RT_EXPLORE_OPTION_PICKER, tabs, v->option_choices,
+		            sizeof v->option_choices / sizeof v->option_choices[0]);
+	fit_explore(v);
 	ui_show(&v->view, RT_EXPLORE_BRIEFING, es->lens == RT_LENS_CHANGES);
 	ui_show(&v->view, RT_EXPLORE_TIMELINE, timeline_visible(es));
 	bind_timeline(model);
@@ -1372,11 +1435,20 @@ uint32_t rt_explore_view_fn(void* app, ui_view* view, const ui_event* e, ui_repl
 		rt_explore_view_sync(RT_INVALID_ALL);
 		return UI_DONE;
 	}
+	if (e->type == UI_EV_RESIZED)
+	{
+		fit_explore(v);
+		return UI_DONE;
+	}
 	if (e->type == UI_EV_SELECT)
 	{
-		if (e->id == RT_EXPLORE_LENSES)
+		const bool lens = e->id == RT_EXPLORE_LENS_PICKER;
+		const bool option = e->id == RT_EXPLORE_OPTION_PICKER;
+		const uint32_t tabs = lens ? RT_EXPLORE_LENSES : option ? option_tabs[v->options.shown] : e->id;
+		const int64_t selected = lens || option ? (int64_t)e->item : e->in.value;
+		if (tabs == RT_EXPLORE_LENSES)
 		{
-			switch (e->in.value)
+			switch (selected)
 			{
 			case RT_EXPLORE_TAB_MAP: rt_explore_set_lens(RT_LENS_MAP); break;
 			case RT_EXPLORE_TAB_CHANGES: rt_explore_set_lens(RT_LENS_CHANGES); break;
@@ -1388,9 +1460,9 @@ uint32_t rt_explore_view_fn(void* app, ui_view* view, const ui_event* e, ui_repl
 			clear_hover();
 			return UI_DONE;
 		}
-		if (e->id == RT_EXPLORE_COLORS)
+		if (tabs == RT_EXPLORE_COLORS)
 		{
-			switch (e->in.value)
+			switch (selected)
 			{
 			case RT_EXPLORE_COL_LANG: rt_explore_set_color(RT_COLOR_LANGUAGE); break;
 			case RT_EXPLORE_COL_HEAT: rt_explore_set_color(RT_COLOR_HEAT); break;
@@ -1401,14 +1473,14 @@ uint32_t rt_explore_view_fn(void* app, ui_view* view, const ui_event* e, ui_repl
 			}
 			return UI_DONE;
 		}
-		if (e->id == RT_EXPLORE_CHANGES_MODE)
+		if (tabs == RT_EXPLORE_CHANGES_MODE)
 		{
-			rt_explore_view_set_changes_as_map(e->in.value == RT_EXPLORE_CHG_MAP);
+			rt_explore_view_set_changes_as_map(selected == RT_EXPLORE_CHG_MAP);
 			return UI_DONE;
 		}
-		if (e->id == RT_EXPLORE_DEP_SCOPES)
+		if (tabs == RT_EXPLORE_DEP_SCOPES)
 		{
-			switch (e->in.value)
+			switch (selected)
 			{
 			case RT_EXPLORE_DEP_INC: rt_explore_set_dep_scope(RT_DEP_INCLUDES); break;
 			case RT_EXPLORE_DEP_FILE: rt_explore_set_dep_scope(RT_DEP_ACTIVE_FILE); break;
@@ -1450,7 +1522,7 @@ uint32_t rt_explore_view_fn(void* app, ui_view* view, const ui_event* e, ui_repl
 			rt_explore_view_zoom_out();
 			return UI_DONE;
 		}
-		if (e->id == RT_EXPLORE_TIMELINE_BTN)
+		if (e->id == RT_EXPLORE_TIMELINE_BTN || e->id == RT_EXPLORE_TIMELINE_ICON)
 		{
 			rt_explore_view_set_timeline_shown(!timeline_shown);
 			return UI_DONE;
