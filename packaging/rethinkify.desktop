@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Rethinkify
-Comment=Review AI-written code and navigate repositories
+Comment=Browse code and the changes an AI agent proposes
 Exec=rethinkify-64 %f
 Icon=rethinkify
 Categories=Development;IDE;

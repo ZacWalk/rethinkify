@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -1457,6 +1457,29 @@ static void should_drop_a_refresh_read_after_a_save(rt_test_run* run)
 	reset_flow();
 }
 
+// F5's read replaces the one an open waits for: the line the open asked for is still where the reader goes.
+static void should_keep_the_line_an_open_asked_for_when_a_refresh_replaces_its_read(rt_test_run* run)
+{
+	reset_flow();
+	dd_string path;
+	flow_jobs fj;
+	if (!file_with(run, "refresh-place.txt", "a\nb\nc\nd\n", &path) || !jobs_start(&fj, run)) return;
+	dd_test* t = rt_test_of(run);
+	if (DD_EXPECT_OK(t, rt_flow_open_path(path, -1, -1)) && DD_EXPECT(t, drain_loads(&fj, 1)))
+	{
+		rt_doc* doc = rt_docs_active(&rt_state()->docs);
+		(void)file_with(run, "refresh-place.txt", "a\nb\nc\nd\ne\n", &path);
+		rt_doc_set_disk_time(doc, rt_doc_disk_time(doc) + 1);
+		DD_EXPECT_OK(t, rt_flow_open_path(path, 2, 0));
+		rt_flow_refresh_focused();
+		DD_EXPECT(t, drain_loads(&fj, 2));
+		DD_EXPECT_EQ_I64(t, 2, txt_buffer_cursor(rt_doc_buffer(doc)).y);
+		DD_EXPECT_EQ_U64(t, 0, rt_state()->flow.place_key);
+	}
+	jobs_stop(&fj);
+	reset_flow();
+}
+
 // The load strand's job that holds the strand until gate is set: the reads queued behind it wait with it.
 static void hold_work(void* ctx, const rt_ticket ticket)
 {
@@ -1608,6 +1631,11 @@ static void should_refresh_equal_time_edits_without_losing_local_work_case(dd_te
 {
 	rt_test_case(t, should_refresh_equal_time_edits_without_losing_local_work);
 }
+static void should_keep_the_line_an_open_asked_for_when_a_refresh_replaces_its_read_case(dd_test* t)
+{
+	rt_test_case(t, should_keep_the_line_an_open_asked_for_when_a_refresh_replaces_its_read);
+}
+
 static void should_drop_a_refresh_read_after_a_save_case(dd_test* t)
 {
 	rt_test_case(t, should_drop_a_refresh_read_after_a_save);
@@ -1630,6 +1658,8 @@ static const dd_test_case cases[] = {
 	{"should_refresh_equal_time_edits_without_losing_local_work",
      should_refresh_equal_time_edits_without_losing_local_work_case},
 	{"should_drop_a_refresh_read_after_a_save", should_drop_a_refresh_read_after_a_save_case},
+	{"should_keep_the_line_an_open_asked_for_when_a_refresh_replaces_its_read",
+	 should_keep_the_line_an_open_asked_for_when_a_refresh_replaces_its_read_case},
 	{"should_keep_recent_files_most_recent_first", should_keep_recent_files_most_recent_first_case},
 	{"should_remember_recent_root_folders_most_recent_first",
      should_remember_recent_root_folders_most_recent_first_case},

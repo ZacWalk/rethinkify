@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -14,6 +14,7 @@
 #include "rt_changes.h"
 #include "rt_chrome.h"
 #include "rt_doc.h"
+#include "rt_docview.h"
 #include "rt_flow.h"
 #include "rt_menu.h"
 #include "rt_path.h"
@@ -306,9 +307,9 @@ static void select_row(uint64_t key, size_t group)
 	rt_flow_invalidate(RT_INVALID_REVIEW);
 }
 
-// Shows the entry's file and selects its row: its changes when changes is set or Changes shows against HEAD or the
+// Shows the entry's file, its cursor on the change landing names, and selects its row: its changes when changes is set or Changes shows against HEAD or the
 // checkpoint, else the editor. A file whose changes cannot be shown opens in the editor.
-static void go_to_file(const rt_review_entry_view* view, bool changes)
+static void go_to_file(const rt_review_entry_view* view, bool changes, rt_changes_landing landing)
 {
 	const uint64_t key = key_of_rel(view->rel_path);
 	const size_t group = (size_t)view->group;
@@ -321,7 +322,7 @@ static void go_to_file(const rt_review_entry_view* view, bool changes)
 		if (view->is_deleted || changes || (rt_changes_shown() && !rt_state()->changes.against_disk))
 		{
 			rt_flow_record();
-			if (rt_changes_show(path, false) != DD_OK && !view->is_deleted) (void)rt_flow_open_path(path, 0, 0);
+			if (rt_changes_show_at(path, landing, 0) != DD_OK && !view->is_deleted) (void)rt_flow_open_path(path, 0, 0);
 		}
 		else (void)rt_flow_open_path(path, 0, 0);
 		select_row(key, group);
@@ -377,7 +378,7 @@ bool rt_queue_mark_reviewed_next(void)
 	rt_review_entry_view next;
 	if (first_to_review(&next))
 	{
-		go_to_file(&next, false);
+		go_to_file(&next, false, RT_CHANGES_LAND_FIRST);
 		return true;
 	}
 	if (rt_changes_shown()) rt_changes_close();
@@ -390,7 +391,34 @@ bool rt_queue_mark_reviewed_next(void)
 	return true;
 }
 
-bool rt_queue_step_changed_file(bool forward)
+// Where the file shown is in the queue's order; count when it is not an entry.
+static size_t shown_at(const size_t* order, size_t count)
+{
+	const dd_string shown = shown_path();
+	rt_review_entry_view view;
+	for (size_t i = 0; i < count && shown.len > 0; ++i)
+		if (rt_review_entry_at(order[i], &view) && rt_path_compare(view.path, shown) == 0) return i;
+	return count;
+}
+
+void rt_queue_changed_position(size_t* at, size_t* count)
+{
+	*at = 0;
+	*count = rt_review_entry_count();
+	if (*count == 0) return;
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, rt_alloc(), 4096);
+	size_t ordered = 0;
+	const size_t* order = queue_order(&scratch, &ordered);
+	if (order != NULL)
+	{
+		const size_t found = shown_at(order, ordered);
+		if (found < ordered) *at = found + 1;
+	}
+	dd_arena_free(&scratch);
+}
+
+static bool step_file(bool forward, rt_changes_landing landing)
 {
 	if (rt_review_entry_count() == 0)
 	{
@@ -407,22 +435,50 @@ bool rt_queue_step_changed_file(bool forward)
 	if (order != NULL && count > 0)
 	{
 		// From the file shown: the next in the queue's order, wrapping; the first or the last when it is not an entry
-		const dd_string shown = shown_path();
-		size_t at = count;
+		const size_t at = shown_at(order, count);
 		rt_review_entry_view view;
-		for (size_t i = 0; i < count && at == count && shown.len > 0; ++i)
-			if (rt_review_entry_at(order[i], &view) && rt_path_compare(view.path, shown) == 0) at = i;
 		const size_t next = at == count ? (forward ? 0 : count - 1)
 		                                : (forward ? (at + 1) % count : (at + count - 1) % count);
 		if (rt_review_entry_at(order[next], &view))
 		{
-			go_to_file(&view, true);
+			go_to_file(&view, true, landing);
 			moved = true;
 		}
 	}
 	else rt_flow_message(dd_string_cstr("The changed files could not be listed."));
 	dd_arena_free(&scratch);
 	return moved;
+}
+
+bool rt_queue_step_changed_file(bool forward)
+{
+	return step_file(forward, RT_CHANGES_LAND_FIRST);
+}
+
+bool rt_queue_step_change(bool forward)
+{
+	const rt_app* app = rt_state();
+	// A press while the file's changes are being read is the step already under way
+	if (rt_changes_landing_pending()) return true;
+	if (rt_changes_step(forward, false)) return true;
+	size_t at = 0;
+	size_t count = 0;
+	rt_queue_changed_position(&at, &count);
+	const bool stays = app->changes.against_disk || count == 0 || (at != 0 && count == 1);
+	if (rt_changes_shown() && stays && rt_changes_step(forward, true)) return true;
+	if (!rt_changes_shown() && at != 0)
+	{
+		// The source is showing: from where it is being read
+		const int32_t line = rt_docview_current_line();
+		const rt_doc* doc = rt_docs_active(&app->docs);
+		if (doc != NULL)
+		{
+			rt_flow_record();
+			return rt_changes_show_at(rt_doc_path(doc), forward ? RT_CHANGES_LAND_AFTER : RT_CHANGES_LAND_BEFORE,
+			                          line) == DD_OK;
+		}
+	}
+	return step_file(forward, forward ? RT_CHANGES_LAND_FIRST : RT_CHANGES_LAND_LAST);
 }
 
 void rt_queue_toggle(void)

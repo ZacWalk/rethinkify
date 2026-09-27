@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -74,16 +74,57 @@ static void should_keep_the_typed_text_and_route_it_by_its_prefix(rt_test_run* r
 	type_text("main");
 	rt_test_expect_true(run, a->prefix == RT_PREFIX_FILE, dd_string_cstr("no prefix routes to the files"));
 	rt_address_close();
-	dd_string folder = {0};
-	if (rt_test_file(run, dd_string_cstr("project"), &folder))
-	{
-		rt_address_open_folder(folder);
-		rt_test_expect_equal_string(run, dd_string_cstr("Go to a file in project"), a->placeholder,
-		                            dd_string_cstr("a folder pick names its folder"));
-	}
-	rt_address_close();
 	rt_address_free();
 	rt_quick_free();
+}
+
+static void send_to_box(uint16_t type, int32_t value)
+{
+	ui_event e;
+	memset(&e, 0, sizeof e);
+	e.type = type;
+	e.id = type == UI_EV_FOCUS && value == 0 ? 0 : RT_TITLE_ADDRESS;
+	e.via = UI_VIA_KEY;
+	e.in.value = value;
+	(void)rt_address_event(NULL, &e, NULL);
+}
+
+// The keyboard entering the box begins a session on the path it shows, which asks nothing until it is changed.
+static void should_begin_on_the_path_it_shows_and_leave_it_unasked(rt_test_run* run)
+{
+	rt_app* app = rt_state();
+	const rt_address_state* a = &app->address;
+	const dd_string saved_root = app->flow.root;
+	dd_string root = {0};
+	char place[RT_CHROME_ADDRESS];
+	if (!rt_test_file(run, dd_string_cstr("project"), &root)) return;
+	app->flow.root = root;
+
+	send_to_box(UI_EV_FOCUS, 1);
+	rt_test_expect_true(run, a->open, dd_string_cstr("a press in the box opens it"));
+	rt_test_expect_equal_string(run, dd_string_cstr("project"), a->text, dd_string_cstr("it holds the path it showed"));
+	send_to_box(UI_EV_COMMIT, 0);
+	rt_test_expect_true(run, !a->open, dd_string_cstr("Return on the path unchanged closes it"));
+
+	send_to_box(UI_EV_FOCUS, 1);
+	type_text(":12");
+	rt_test_expect_true(run, a->prefix == RT_PREFIX_LINE, dd_string_cstr("text typed over the path is routed"));
+	send_to_box(UI_EV_CANCEL, 0);
+	rt_test_expect_true(run, !a->open, dd_string_cstr("Escape closes the box"));
+	rt_test_expect_equal_string(run, dd_string_cstr("project"), rt_chrome_place(place, sizeof place),
+	                            dd_string_cstr("and the path is what it shows again"));
+
+	send_to_box(UI_EV_FOCUS, 1);
+	send_to_box(UI_EV_FOCUS, 0);
+	rt_test_expect_true(run, !a->open, dd_string_cstr("the keyboard leaving the box closes it"));
+	app->flow.root = saved_root;
+	rt_address_free();
+	rt_quick_free();
+}
+
+static void should_begin_on_the_path_it_shows_and_leave_it_unasked_case(dd_test* t)
+{
+	rt_test_case(t, should_begin_on_the_path_it_shows_and_leave_it_unasked);
 }
 
 // The help's row pressed routes the box by its place in the list, and what the box was for goes when it closes.
@@ -111,29 +152,25 @@ static void should_choose_a_row_by_its_place_and_clear_its_cue(rt_test_run* run)
 	rt_quick_free();
 }
 
-// The hint is the mode's own while only its prefix is there, and the status bar follows the prefix typed.
-static void should_say_what_the_box_is_for_until_text_is_typed(rt_test_run* run)
+// The status bar follows the prefix typed.
+static void should_say_what_the_box_is_for(rt_test_run* run)
 {
 	rt_address_open(RT_PREFIX_FILE);
-	const dd_string files = rt_address_cue();
+	const dd_string files = dd_arena_string(rt_test_arena(run), rt_chrome_message());
 	rt_test_expect_true(run, files.len != 0, dd_string_cstr("the empty box says what it searches"));
 	type_text("@");
-	const dd_string symbols = rt_address_cue();
+	const dd_string symbols = rt_chrome_message();
 	rt_test_expect_true(run, symbols.len != 0 && !dd_string_eq(files, symbols),
 	                    dd_string_cstr("a prefix changes the hint"));
-	rt_test_expect_equal_string(run, symbols, rt_chrome_message(), dd_string_cstr("and the status bar with it"));
-	type_text("@run");
-	rt_test_expect_equal_string(run, (dd_string){0}, rt_address_cue(), dd_string_cstr("typed text needs no hint"));
 	rt_address_close();
-	rt_test_expect_equal_string(run, (dd_string){0}, rt_address_cue(), dd_string_cstr("nor does a closed box"));
 	rt_test_expect_equal_string(run, (dd_string){0}, rt_chrome_message(), dd_string_cstr("the status bar is cleared"));
 	rt_address_free();
 	rt_quick_free();
 }
 
-static void should_say_what_the_box_is_for_until_text_is_typed_case(dd_test* t)
+static void should_say_what_the_box_is_for_case(dd_test* t)
 {
-	rt_test_case(t, should_say_what_the_box_is_for_until_text_is_typed);
+	rt_test_case(t, should_say_what_the_box_is_for);
 }
 
 static void should_choose_a_row_by_its_place_and_clear_its_cue_case(dd_test* t)
@@ -157,7 +194,8 @@ static void should_keep_the_typed_text_and_route_it_by_its_prefix_case(dd_test* 
 }
 
 static const dd_test_case cases[] = {
-	{"should_say_what_the_box_is_for_until_text_is_typed", should_say_what_the_box_is_for_until_text_is_typed_case},
+	{"should_begin_on_the_path_it_shows_and_leave_it_unasked", should_begin_on_the_path_it_shows_and_leave_it_unasked_case},
+	{"should_say_what_the_box_is_for", should_say_what_the_box_is_for_case},
 	{"should_route_each_prefix_to_its_provider", should_route_each_prefix_to_its_provider_case},
 	{"should_pass_the_rest_after_the_prefix", should_pass_the_rest_after_the_prefix_case},
 	{"should_keep_the_typed_text_and_route_it_by_its_prefix",

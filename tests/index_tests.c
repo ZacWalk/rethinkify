@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -91,7 +91,7 @@ static void should_keep_symbols_from_two_files_apart(rt_test_run* run)
 static void check_workspace_symbol(rt_test_run* run, const char* name, const char* scope)
 {
 	dd_test* t = rt_test_of(run);
-	DD_EXPECT_OK(t, rt_quick_query(RT_PREFIX_WORKSPACE_SYMBOL, dd_string_cstr(name), (dd_string){0}, 1));
+	DD_EXPECT_OK(t, rt_quick_query(RT_PREFIX_WORKSPACE_SYMBOL, dd_string_cstr(name), 1));
 	size_t count = 0;
 	const rt_quick_row* rows = rt_quick_rows(&count);
 	if (scope == NULL) DD_EXPECT_EQ_U64(t, 0, count);

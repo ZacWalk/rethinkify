@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -19,6 +19,7 @@
 
 #include "libdesktop/sys/listing.h"
 #include "libdesktop/sys/log.h"
+#include "libdesktop/sys/pool.h"
 #include "libdesktop/text/compare.h"
 
 #include <stdio.h>
@@ -995,7 +996,14 @@ dd_status rt_workspace_read_status(const dd_string git, const dd_string repo, dd
 		return status_failure(draft, arena, dd_string_cstr(message));
 	}
 
-	// The lines each file changed by, which git diff counts; the status stands even when that run fails
+	// The lines each file changed by, which git diff counts; the status stands even when that run fails. A repository with
+	// no change to a tracked file has none to count, and most of a folder's repositories are such.
+	if (draft->changed == 0)
+	{
+		status = rt_status_finish(draft, arena);
+		*known = status == DD_OK;
+		return status;
+	}
 	status = rt_git_numstat_arguments(repo, arena, &args);
 	if (status != DD_OK) return status;
 	line_sink count_sink = {.draft = draft, .arena = arena};
@@ -1117,6 +1125,47 @@ static dd_status merge_batch(const dd_block* batch)
 	return status;
 }
 
+// The status reads of a run: one repository each, all at once, each with its own arena.
+typedef struct status_reads
+{
+	dd_string git;
+	const dd_block* targets;
+	const repo_record* recs;
+	draft_repo* drafts;
+	dd_arena* arenas;
+	dd_status* statuses;
+} status_reads;
+
+static void read_target(void* ctx, const size_t index, const uint32_t participant)
+{
+	(void)participant;
+	const status_reads* reads = ctx;
+	draft_repo* d = &reads->drafts[index];
+	memset(d, 0, sizeof *d);
+	d->path = dd_block_string(reads->targets, reads->recs[index].path);
+	d->git = true;
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, rt_alloc(), RT_WORKSPACE_CHUNK);
+	rt_status_draft read;
+	bool known = false;
+	reads->statuses[index] = rt_workspace_read_status(reads->git, d->path, &reads->arenas[index], &scratch, &read,
+	                                                  &known);
+	d->known = known;
+	d->branch = read.branch;
+	d->head_oid = read.head_oid;
+	d->upstream = read.upstream;
+	d->error = read.error;
+	d->ahead = read.ahead;
+	d->behind = read.behind;
+	d->changed = read.changed;
+	d->untracked = read.untracked;
+	d->files = read.files;
+	d->file_count = read.file_count;
+	d->folders = read.folders;
+	d->folder_count = read.folder_count;
+	dd_arena_free(&scratch);
+}
+
 // The job's work: reads the status of each repository its input names, and delivers the statuses as one batch.
 static void status_work(void* ctx, const rt_ticket ticket)
 {
@@ -1124,37 +1173,18 @@ static void status_work(void* ctx, const rt_ticket ticket)
 	const dd_block* targets = run->input.block;
 	dd_arena arena;
 	dd_arena_init_growable(&arena, rt_alloc(), RT_WORKSPACE_CHUNK);
-	dd_arena scratch;
-	dd_arena_init_growable(&scratch, rt_alloc(), RT_WORKSPACE_CHUNK);
-
 	size_t count = 0;
 	const table_header* header = (const table_header*)targets;
 	const repo_record* recs = dd_block_array(targets, header->repos, sizeof *recs, _Alignof(repo_record), &count);
 	draft_repo* drafts = dd_arena_array(&arena, count, sizeof *drafts, _Alignof(draft_repo));
-	dd_status status = count != 0 && drafts == NULL ? DD_NO_MEMORY : DD_OK;
-	for (size_t i = 0; status == DD_OK && i < count; ++i)
-	{
-		draft_repo* d = &drafts[i];
-		memset(d, 0, sizeof *d);
-		d->path = dd_block_string(targets, recs[i].path);
-		d->git = true;
-		rt_status_draft read;
-		bool known = false;
-		status = rt_workspace_read_status(run->git, d->path, &arena, &scratch, &read, &known);
-		d->known = known;
-		d->branch = read.branch;
-		d->head_oid = read.head_oid;
-		d->upstream = read.upstream;
-		d->error = read.error;
-		d->ahead = read.ahead;
-		d->behind = read.behind;
-		d->changed = read.changed;
-		d->untracked = read.untracked;
-		d->files = read.files;
-		d->file_count = read.file_count;
-		d->folders = read.folders;
-		d->folder_count = read.folder_count;
-	}
+	dd_arena* arenas = dd_arena_array(&arena, count, sizeof *arenas, _Alignof(dd_arena));
+	dd_status* statuses = dd_arena_array(&arena, count, sizeof *statuses, _Alignof(dd_status));
+	dd_status status = count != 0 && (drafts == NULL || arenas == NULL || statuses == NULL) ? DD_NO_MEMORY : DD_OK;
+	const size_t running = status == DD_OK ? count : 0;
+	for (size_t i = 0; i < running; ++i) dd_arena_init_growable(&arenas[i], rt_alloc(), RT_WORKSPACE_CHUNK);
+	status_reads reads = {run->git, targets, recs, drafts, arenas, statuses};
+	sys_pool_run(&rt_state()->jobs.pool, read_target, &reads, running);
+	for (size_t i = 0; status == DD_OK && i < running; ++i) status = statuses[i];
 
 	const dd_block* batch = NULL;
 	if (status == DD_OK)
@@ -1162,7 +1192,7 @@ static void status_work(void* ctx, const rt_ticket ticket)
 		const table_draft t = {drafts, count, true, run->generation};
 		(void)pack_table(&t, &batch);
 	}
-	dd_arena_free(&scratch);
+	for (size_t i = 0; i < running; ++i) dd_arena_free(&arenas[i]);
 	dd_arena_free(&arena);
 	rt_job_deliver(&rt_state()->jobs, ticket, batch);
 }
@@ -1274,8 +1304,8 @@ void rt_workspace_job_done(const rt_ticket ticket, const dd_block* result)
 		{
 			// HEAD may have moved even when the document only shows margin markers.
 			(void)rt_changes_refresh();
-			if (app->review.generation != 0 || app->review.due_ms != 0 || app->sidebar.tab == RT_TAB_REVIEW)
-				rt_review_restart();
+			// The title bar counts the changed files and goes to them, whether or not Review was ever shown.
+			rt_review_restart();
 			rt_flow_invalidate(RT_INVALID_LISTS | RT_INVALID_STATUS | RT_INVALID_DOCUMENT);
 		}
 		else sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("workspace status"), dd_status_name(status));

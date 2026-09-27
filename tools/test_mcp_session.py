@@ -260,6 +260,48 @@ def check_address_list(session, check, scope_file):
     session.call("keys", {"keys": ["escape"]}, check=True)
 
 
+def check_title_navigation(session, check, root, c_file):
+    def nodes(view):
+        session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+        return session.call("snapshot", {"view": view}, check=True)["structuredContent"]["nodes"]
+
+    def address():
+        return next(n["text"] for n in nodes("title") if n["name"] == "Type to search")
+
+    place = str(Path(c_file).resolve().relative_to(Path(root).resolve().parent))
+    check(address() == place, f"The address box shows the document from the workspace's folder on ({address()})")
+    session.call("act", {"action": "focus", "view": "title", "name": "Type to search"}, check=True)
+    keyboard = session.call("status", {}, check=True)["structuredContent"]["keyboard"]
+    check(keyboard == "address box", f"Entering the address box begins a session ({keyboard})")
+    session.call("type_text", {"text": ":1"}, check=True)
+    check(address() == ":1", f"Typing replaces the whole path ({address()})")
+    session.call("keys", {"keys": ["escape"]}, check=True)
+    session.call("keys", {"keys": ["escape"]}, check=True)
+    check(address() == place, f"Escape puts the path back ({address()})")
+    session.call("run_command", {"command": "nav_parent"}, check=True)
+    parent = Path(c_file).resolve().parent
+    selected = [n["name"] for n in nodes("sidebar") if n["state"] & 0x40]
+    check(parent == Path(root).resolve() or parent.name in selected, f"Up selects the document's folder ({selected})")
+    if shutil.which("git"):
+        deadline = time.monotonic() + 15
+        while not any(n["name"] == "Next Change" for n in nodes("title")) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        check(any(n["name"] == "Next Change" for n in nodes("title")),
+              "The title bar steps through the changes without Review being shown")
+        before = address()
+        session.call("run_command", {"command": "git_next_changed_file"}, check=True)
+        check(address() != before, f"Next Changed File goes to another file ({address()})")
+        for command in ("git_next_change", "git_previous_change"):
+            session.call("run_command", {"command": command}, check=True)
+            session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+            state = session.call("status", {}, check=True)["structuredContent"]
+            check(state["keyboard"] == "changes" and state["view"] == "changes",
+                  f"{command} shows a change and gives it the keyboard ({state['keyboard']}, {state['view']})")
+    status = nodes("status")
+    check(any(Path(root).name in n["name"] for n in status if n["role"] == "menu_button"),
+          "The status bar's folder button names the open folder")
+
+
 def check_tree_question(session, check, name, path):
     def nodes():
         session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
@@ -383,7 +425,8 @@ def check_palette(session, check, source, markdown):
 
     # The box gives the keyboard back to the control that had it, in every part of the window
     def focused():
-        return [(n["view"], n["id"]) for n in nodes() if n["state"] & 4]
+        # A list and its current row share the list's id
+        return sorted({(n["view"], n["id"]) for n in nodes() if n["state"] & 4})
 
     def palette_and_back(part, home):
         had = focused()
@@ -652,6 +695,15 @@ def main():
                             check("deleted.c" in history_names("changed-files") and
                                   any(n.endswith("sample.cpp") for n in history_names("patch")),
                                   "F5 reloads History and preserves the selected file")
+                            session.call("act", {"action": "focus", "view": "title", "name": "Type to search"},
+                                         check=True)
+                            session.call("type_text", {"text": "start"}, check=True)
+                            session.call("keys", {"keys": ["enter"]}, check=True)
+                            session.call("run_command", {"command": "git_next_change"}, check=True)
+                            session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+                            keyboard = session.call("status", {}, check=True)["structuredContent"]["keyboard"]
+                            check("start" in history_names("patch") and keyboard == "history",
+                                  f"The address box finds a commit, and Next Change steps through it ({keyboard})")
                 check_navigation(session, check, c_file, md_file)
                 check_document_views(session, check, scope_file, csv_file, malformed_csv)
                 check_address_list(session, check, scope_file)
@@ -707,8 +759,9 @@ def main():
                     # The compact status bar hides the repository label first.
                     session.call("resize_window", {"width": 1440, "height": 800}, check=True)
                     status_nodes = session.call("snapshot", {"view": "status"}, check=True)["structuredContent"]["nodes"]
-                    check(any(n["role"] == "text" and repo["name"] in n["name"] and repo["branch"] in n["name"]
-                              for n in status_nodes), "The current repository and branch are plain status text")
+                    check(any(n["role"] == "text" and repo["branch"] in n["name"] for n in status_nodes)
+                          and any(n["role"] == "menu_button" and repo["name"] in n["name"] for n in status_nodes),
+                          "The status bar names the folder in its button and the branch beside it")
                     rv = session.call("review", {}, check=True)["structuredContent"]
                     files = {f["rel_path"]: f for f in rv.get("files", [])}
                     sample = files.get("sample.cpp", {})
@@ -800,9 +853,7 @@ def main():
                     check_changes_place(session, check, scope_file)
                     session.call("open", {"path": c_file, "line": 2, "wait_s": 2}, check=True)
                     session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
-                    title = session.call("snapshot", {"view": "title"}, check=True)["structuredContent"]["nodes"]
-                    check(any(n["name"] == "run" and n["role"] == "button" for n in title),
-                          "The address bar names a function written on one line")
+                    check_title_navigation(session, check, root, c_file)
         except (McpError, ToolError, ValueError, OSError) as e:
             check(False, f"rethinkify MCP session ran: {e}")
 

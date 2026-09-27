@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -112,6 +112,7 @@ typedef struct rt_docview_state
 	uint32_t hex_generation;
 	uint32_t bound_page;
 	bool focus_text;
+	bool focus_page; // a step gives the page shown the keyboard at the next sync
 } rt_docview_state;
 
 // Sets the view's definition into its block; called once before the view is shown.

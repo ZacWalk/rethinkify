@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -342,6 +342,7 @@ static void set_path(rt_changes_state* c, dd_string path)
 	if (rt_path_compare(c->path, path) == 0) return;
 	dd_arena_restore(&c->text, c->text_mark);
 	c->path = dd_arena_string(&c->text, path);
+	c->landing = RT_CHANGES_LAND_NONE;
 }
 
 static void clear_model(rt_app* app)
@@ -508,6 +509,61 @@ static void sync_layout(rt_app* app)
 	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_STATUS);
 }
 
+// The first row of each change of the current model.
+static const uint32_t* change_starts(size_t* count)
+{
+	*count = 0;
+	const rt_changes_model* m = rt_changes_current();
+	return m != NULL ? dd_block_array(&m->block, m->changes, sizeof(uint32_t), _Alignof(uint32_t), count) : NULL;
+}
+
+// The change to go to from a row: the first at it or after it, or the last before it. count when there is none.
+static size_t change_from(const uint32_t* starts, size_t count, size_t row, bool forward)
+{
+	if (forward)
+	{
+		size_t i = 0;
+		while (i < count && starts[i] < row) ++i;
+		return i;
+	}
+	size_t i = count;
+	while (i > 0 && starts[i - 1] >= row) --i;
+	return i > 0 ? i - 1 : count;
+}
+
+// Puts the cursor on a change, in view and with the keyboard on it, wherever the view was scrolled to.
+static void go_to_change(rt_app* app, const uint32_t* starts, size_t change)
+{
+	app->diff.current_change = change;
+	app->diff.cursor_row = starts[change];
+	rt_diffview_reveal_change();
+	rt_flow_set_focus(RT_FOCUS_DIFF);
+	app->docview.focus_page = true;
+	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_TITLE);
+}
+
+// The model a step waited for is here: the cursor goes to the change the step asked for.
+static void land(rt_app* app)
+{
+	rt_changes_state* c = &app->changes;
+	const rt_changes_landing landing = c->landing;
+	c->landing = RT_CHANGES_LAND_NONE;
+	size_t count = 0;
+	const uint32_t* starts = change_starts(&count);
+	if (landing == RT_CHANGES_LAND_NONE || starts == NULL || count == 0) return;
+	size_t change = landing == RT_CHANGES_LAND_LAST ? count - 1 : 0;
+	if (landing == RT_CHANGES_LAND_AFTER || landing == RT_CHANGES_LAND_BEFORE)
+	{
+		const bool forward = landing == RT_CHANGES_LAND_AFTER;
+		const rt_diff_rows rows = app->diff.rows;
+		size_t row = 0;
+		while (row < rows.len && rows.p[row].right < c->landing_line) ++row;
+		change = change_from(starts, count, row, forward);
+		if (change == count) change = forward ? count - 1 : 0;
+	}
+	go_to_change(app, starts, change);
+}
+
 static void show_model(rt_app* app, const dd_block* result)
 {
 	rt_changes_state* c = &app->changes;
@@ -531,6 +587,7 @@ static void show_model(rt_app* app, const dd_block* result)
 		if ((was_shown && c->shown) || (m->flags & RT_CHANGES_GIT_FAILED) != 0) describe(app, m);
 	}
 	else describe(app, m);
+	land(app);
 	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_STATUS);
 }
 
@@ -586,6 +643,7 @@ static dd_status refresh_against_head(rt_app* app, rt_changes_state* c, rt_doc* 
 		clear_model(app);
 		c->generation = 0;
 		c->pending = false;
+		c->landing = RT_CHANGES_LAND_NONE;
 		dd_slice_u8 storage = dd_arena_bytes(&c->build, c->path.len + 128);
 		ld_string_buf b = ld_string_buf_make(storage);
 		ld_string_buf_add(&b, rt_path_leaf(c->path));
@@ -659,7 +717,11 @@ dd_status rt_changes_refresh(void)
 	}
 	const dd_status status = c->against_disk ? refresh_against_disk(app, c, doc)
 	                                         : refresh_against_head(app, c, missing ? NULL : doc);
-	if (status != DD_OK) rt_flow_message(dd_string_cstr("Could not start calculating changes for this file."));
+	if (status != DD_OK)
+	{
+		c->landing = RT_CHANGES_LAND_NONE;
+		rt_flow_message(dd_string_cstr("Could not start calculating changes for this file."));
+	}
 	return status;
 }
 
@@ -793,7 +855,7 @@ bool rt_changes_layout_available(void)
 	       (rt_changes_can_show_git(rt_doc_path(doc)) || txt_buffer_is_modified(rt_doc_buffer(doc)));
 }
 
-static void show_path(rt_app* app, dd_string path, bool against_disk)
+static void show_path(rt_app* app, dd_string path, bool against_disk, rt_changes_landing landing)
 {
 	if (!app->settings.navigate) rt_flow_set_navigating(true);
 	app->flow.changes_folder = (dd_string){0};
@@ -812,10 +874,11 @@ static void show_path(rt_app* app, dd_string path, bool against_disk)
 	c->shown = true;
 	c->against_disk = against_disk;
 	c->automatic = false;
+	c->landing = landing;
 	if (newly) rt_flow_set_focus(RT_FOCUS_DIFF);
 }
 
-dd_status rt_changes_show(dd_string path, bool against_disk)
+static dd_status show_changes(dd_string path, bool against_disk, rt_changes_landing landing)
 {
 	rt_app* app = rt_state();
 	rt_changes_state* c = &app->changes;
@@ -829,7 +892,7 @@ dd_status rt_changes_show(dd_string path, bool against_disk)
 				dd_string_cstr("Only a text document read from a file can be compared with the disk."));
 			return DD_INVALID_ARGUMENT;
 		}
-		show_path(app, path, true);
+		show_path(app, path, true, landing);
 		return rt_changes_refresh();
 	}
 
@@ -843,7 +906,7 @@ dd_status rt_changes_show(dd_string path, bool against_disk)
 		rt_chrome_set_message(dd_string_cstr("git was not found on PATH."));
 		return DD_NOT_FOUND;
 	}
-	show_path(app, path, false);
+	show_path(app, path, false, landing);
 	if (working_file_missing(c->path)) return rt_changes_refresh();
 	// The file becomes the document, as choosing it in the browser makes it; a file still loading has its changes read
 	// once it has loaded (WP2 calls rt_changes_refresh then)
@@ -858,6 +921,25 @@ dd_status rt_changes_show(dd_string path, bool against_disk)
 		}
 	}
 	return rt_changes_refresh();
+}
+
+dd_status rt_changes_show(dd_string path, bool against_disk)
+{
+	return show_changes(path, against_disk, RT_CHANGES_LAND_NONE);
+}
+
+dd_status rt_changes_show_at(dd_string path, rt_changes_landing landing, int32_t line)
+{
+	rt_state()->changes.landing_line = line;
+	const dd_status status = show_changes(path, false, landing);
+	if (status == DD_OK) rt_flow_set_focus(RT_FOCUS_DIFF); // opening the file gave the keyboard to its text
+	return status;
+}
+
+bool rt_changes_landing_pending(void)
+{
+	const rt_changes_state* c = &rt_state()->changes;
+	return c->shown && c->landing != RT_CHANGES_LAND_NONE;
 }
 
 void rt_changes_job_done(rt_ticket ticket, const dd_block* result)
@@ -892,6 +974,7 @@ void rt_changes_job_done(rt_ticket ticket, const dd_block* result)
 	if (result != NULL) show_model(app, result);
 	else
 	{
+		c->landing = RT_CHANGES_LAND_NONE;
 		clear_model(app);
 		sync_layout(app);
 		rt_flow_invalidate(RT_INVALID_DOCUMENT);
@@ -899,25 +982,27 @@ void rt_changes_job_done(rt_ticket ticket, const dd_block* result)
 	}
 }
 
-bool rt_changes_step(bool forward)
+bool rt_changes_step(bool forward, bool wrap)
 {
 	rt_app* app = rt_state();
-	rt_diff_state* d = &app->diff;
-	if (!app->changes.shown || d->change_count == 0) return false;
-	const size_t count = d->change_count;
-	if (d->current_change == RT_DIFF_NO_CHANGE) d->current_change = forward ? 0 : count - 1;
-	else d->current_change = forward ? (d->current_change + 1) % count : (d->current_change + count - 1) % count;
-
-	// The list's cursor goes to the change's first row, so the list shows it
-	const rt_changes_model* m = rt_changes_current();
-	if (m != NULL)
+	const rt_diff_state* d = &app->diff;
+	size_t count = 0;
+	const uint32_t* starts = change_starts(&count);
+	if (!app->changes.shown || starts == NULL || count == 0) return false;
+	size_t next = count;
+	if (d->current_change < count)
 	{
-		size_t starts_count = 0;
-		const uint32_t* starts = dd_block_array(&m->block, m->changes, sizeof(uint32_t), _Alignof(uint32_t),
-		                                        &starts_count);
-		if (starts != NULL && d->current_change < starts_count) d->cursor_row = starts[d->current_change];
+		if (forward) next = d->current_change + 1;
+		else if (d->current_change > 0) next = d->current_change - 1;
 	}
-	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_TITLE);
+	else if (d->cursor_row < d->rows.len) next = change_from(starts, count, d->cursor_row, forward);
+	else next = forward ? 0 : count - 1;
+	if (next == count)
+	{
+		if (!wrap) return false;
+		next = forward ? 0 : count - 1;
+	}
+	go_to_change(app, starts, next);
 	return true;
 }
 

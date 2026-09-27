@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -454,6 +454,91 @@ static void should_show_a_git_deletion_without_opening_a_document(rt_test_run* r
 	sys_event_destroy(&fixture.delivered);
 }
 
+// Shows path's changes with the cursor going where landing says, and gives the row it went to.
+static size_t landed(dd_test* t, deleted_fixture* fixture, dd_string path, rt_changes_landing landing, int32_t line)
+{
+	rt_app* app = rt_state();
+	rt_ticket ticket;
+	const dd_block* result = NULL;
+	if (!DD_EXPECT_OK(t, rt_changes_show_at(path, landing, line)) || !DD_EXPECT(t, rt_changes_landing_pending()) ||
+	    !DD_EXPECT_OK(t, sys_event_wait(&fixture->delivered, 5000)) ||
+	    !DD_EXPECT(t, rt_job_take(&app->jobs, RT_JOB_CHANGES, &ticket, &result)))
+		return SIZE_MAX;
+	rt_changes_job_done(ticket, result);
+	DD_EXPECT(t, !rt_changes_landing_pending() && app->flow.focus == RT_FOCUS_DIFF);
+	return app->diff.cursor_row;
+}
+
+static void should_step_through_a_files_changes(rt_test_run* run)
+{
+	dd_string marker;
+	dd_string path;
+	rt_doc* doc = NULL;
+	dd_test* t = rt_test_of(run);
+	if (!rt_test_file(run, dd_string_cstr(".git"), &marker) || !rt_test_file(run, dd_string_cstr("steps.c"), &path) ||
+	    !rt_test_write_file(run, marker, dd_string_bytes(dd_string_cstr("gitdir: elsewhere\n"))))
+		return;
+	const dd_string working = dd_string_cstr("a\nB\nc\nd\ne\nF\ng\nh\ni\nJ\n");
+	deleted_fixture fixture = {.git = {"a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n", 0, DD_OK, 0, false}};
+	if (!rt_test_write_file(run, path, dd_string_bytes(working)) ||
+	    !DD_EXPECT_OK(t, sys_event_init(&fixture.delivered, false, false, NULL)))
+		return;
+	rt_app* app = rt_state();
+	if (DD_EXPECT_OK(t, rt_doc_new(path, &doc)) && DD_EXPECT_OK(t, txt_buffer_set_text(rt_doc_buffer(doc), working)) &&
+	    DD_EXPECT_OK(t, rt_workspace_scan(rt_path_parent(marker))) &&
+	    DD_EXPECT_OK(t, rt_jobs_start(&app->jobs, 1, NULL)))
+	{
+		txt_buffer_set_modified(rt_doc_buffer(doc), false);
+		rt_doc_free(rt_docs_add(&app->docs, doc));
+		const rt_seams original = *rt_seams_get();
+		rt_seams seams = original;
+		seams.ctx = &fixture;
+		seams.run_process = fake_run_process;
+		seams.post = changes_post;
+		rt_seams_set(&seams);
+		const dd_string saved_git = app->git.path;
+		app->git.path = dd_string_cstr("fake-git");
+
+		// The changes are rows 1, 5 and 9.
+		DD_EXPECT_EQ_U64(t, 9, landed(t, &fixture, path, RT_CHANGES_LAND_LAST, 0));
+		DD_EXPECT_EQ_U64(t, 1, landed(t, &fixture, path, RT_CHANGES_LAND_FIRST, 0));
+		DD_EXPECT_EQ_U64(t, 5, landed(t, &fixture, path, RT_CHANGES_LAND_AFTER, 3));
+		DD_EXPECT_EQ_U64(t, 1, landed(t, &fixture, path, RT_CHANGES_LAND_BEFORE, 3));
+
+		DD_EXPECT(t, rt_changes_step(true, false) && app->diff.cursor_row == 5);
+		DD_EXPECT(t, rt_changes_step(true, false) && app->diff.cursor_row == 9);
+		DD_EXPECT(t, !rt_changes_step(true, false) && app->diff.cursor_row == 9);
+		DD_EXPECT(t, rt_changes_step(true, true) && app->diff.cursor_row == 1);
+		DD_EXPECT(t, !rt_changes_step(false, false) && app->diff.cursor_row == 1);
+
+		// The reader moved: a step goes by the row they are on.
+		app->diff.current_change = RT_DIFF_NO_CHANGE;
+		app->diff.cursor_row = 7;
+		DD_EXPECT(t, rt_changes_step(false, false) && app->diff.cursor_row == 5);
+
+		rt_jobs_stop(&app->jobs);
+		app->git.path = saved_git;
+		rt_seams_set(&original);
+	}
+	rt_changes_close();
+	rt_changes_free();
+	for (size_t i = 0; i < RT_RESIDENT_DOCUMENTS; ++i)
+	{
+		if (app->docs.slot[i] != doc || doc == NULL) continue;
+		rt_doc_free(doc);
+		app->docs.slot[i] = NULL;
+		--app->docs.count;
+		app->docs.active = RT_RESIDENT_DOCUMENTS;
+	}
+	rt_workspace_reset();
+	sys_event_destroy(&fixture.delivered);
+}
+
+static void should_step_through_a_files_changes_case(dd_test* t)
+{
+	rt_test_case(t, should_step_through_a_files_changes);
+}
+
 static void should_show_a_files_changes_beside_head_case(dd_test* t)
 {
 	rt_test_case(t, should_show_a_files_changes_beside_head);
@@ -554,6 +639,7 @@ static void should_name_the_working_line_at_the_diffs_cursor_case(dd_test* t)
 }
 
 static const dd_test_case cases[] = {
+	{"should_step_through_a_files_changes", should_step_through_a_files_changes_case},
 	{"should_name_the_working_line_a_shown_row_stands_for", should_name_the_working_line_a_shown_row_stands_for_case},
 	{"should_name_the_working_line_at_the_diffs_cursor", should_name_the_working_line_at_the_diffs_cursor_case},
 	{"should_show_a_files_changes_beside_head", should_show_a_files_changes_beside_head_case},

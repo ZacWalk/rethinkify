@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -132,6 +132,11 @@ dd_status rt_tree_copy_target_path(bool relative);
 
 // Show in Files: selects the row of path and reveals it, as C++'s show_folder_in_files does.
 void rt_tree_select_path(dd_string path);
+
+// Up: selects in Files the folder that holds the file or folder shown, as clicking it does; again, the folder above that.
+// It can while there is one within the workspace.
+bool rt_tree_can_parent(void);
+void rt_tree_select_parent(void);
 
 // Frees the tree's arenas at exit; the state is left as it was before the window started, and the next use makes them
 // again.

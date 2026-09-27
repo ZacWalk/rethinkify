@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -87,6 +87,7 @@ typedef enum rt_cmd_index
 	RT_CMD_NAV_GO_TO_TEST,
 	RT_CMD_NAV_BACK,
 	RT_CMD_NAV_FORWARD,
+	RT_CMD_NAV_PARENT,
 	RT_CMD_GIT_SHOW_CHANGES,
 	RT_CMD_GIT_NEXT_CHANGE,
 	RT_CMD_GIT_PREVIOUS_CHANGE,
@@ -129,6 +130,9 @@ uint32_t rt_cmd_id(uint32_t index);
 
 // The index of the command with id, through *index. False for an id that is none of the table's.
 bool rt_cmd_index_of(uint32_t id, uint32_t* index);
+
+// Whether the workspace holds a git repository.
+bool rt_cmd_any_git_repo(void);
 
 // Whether the command at index is enabled, and checked, as the last rt_cmd_refresh wrote it.
 bool rt_cmd_enabled(uint32_t index);

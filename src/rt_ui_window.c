@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -171,6 +171,8 @@ dd_status rt_ui_open(const bool offscreen, const pf_placement* placement)
 		(void)pf_window_close(RT_WINDOW_MAIN);
 		return status;
 	}
+	// Left with the title bar, which came first, the keyboard would go to the address box as a question closes.
+	ui_window_set_focus(w, rt_ui_docs_view());
 
 	if (!drawn_caption)
 	{
@@ -213,8 +215,9 @@ void rt_ui_sync(void)
 	if (left_history && app->flow.focus == RT_FOCUS_TEXT) app->docview.focus_text = true;
 
 	if ((bits & RT_INVALID_DOCUMENT) != 0) rt_changes_sync_document();
-	if ((bits & RT_INVALID_TITLE) != 0) rt_chrome_sync_title();
-	if ((bits & (RT_INVALID_STATUS | RT_INVALID_DOCUMENT)) != 0) rt_chrome_sync_status();
+	// The title says which changed file the document is, and the status bar which folder is open.
+	if ((bits & (RT_INVALID_TITLE | RT_INVALID_REVIEW | RT_INVALID_DOCUMENT)) != 0) rt_chrome_sync_title();
+	if ((bits & (RT_INVALID_STATUS | RT_INVALID_DOCUMENT | RT_INVALID_TITLE)) != 0) rt_chrome_sync_status();
 	if ((bits & (RT_INVALID_LISTS | RT_INVALID_REVIEW)) != 0) rt_sidebar_sync(bits);
 	if (left_history && app->flow.focus == RT_FOCUS_LIST) rt_sidebar_focus();
 	if ((bits & RT_INVALID_DOCUMENT) != 0) rt_docview_sync(bits);

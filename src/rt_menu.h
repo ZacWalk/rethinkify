@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -37,7 +37,7 @@ typedef enum rt_menu_id
 	RT_MENU_RECENT,
 	RT_MENU_HELP,
 	RT_MENU_PANE,    // the right-click menu of the documents
-	RT_MENU_FOLDER,  // Open Folder's menu, from the title bar
+	RT_MENU_FOLDER,  // Open Folder's menu, from the status bar
 	RT_MENU_ZOOM,    // the zoom's menu, from the status bar
 	RT_MENU_CHANGES, // how changes show, from the status bar and View
 	RT_MENU_SIDE,    // the right-click menu of the sidebar's lists

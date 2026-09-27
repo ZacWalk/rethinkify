@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -525,7 +525,7 @@ static bool cli_time_query(cli_text* out, const dd_string text, const rt_address
 	for (size_t i = 0; i < CLI_QUERY_RUNS; ++i)
 	{
 		const uint64_t start = sys_monotonic_ns();
-		const dd_status status = rt_quick_query(prefix, text, dd_string_make(NULL, 0), ++*query_number);
+		const dd_status status = rt_quick_query(prefix, text, ++*query_number);
 		times[i] = cli_ms_since(start);
 		if (status != DD_OK)
 		{

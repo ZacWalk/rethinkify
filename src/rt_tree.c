@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -1027,6 +1027,51 @@ void rt_tree_select_path(dd_string path)
 		t->reveal_key = 0;
 	}
 	rt_flow_invalidate(RT_INVALID_LISTS);
+}
+
+// The folder above what is shown: the folder whose changes show, else the folder the list's cursor is on, else the file.
+static bool parent_target(dd_string* parent)
+{
+	const dd_string root = rt_flow_root();
+	if (root.len == 0 || rt_state()->timeline.shown) return false;
+	dd_string from = rt_state()->flow.changes_folder;
+	dd_string selected = {0};
+	bool folder = false;
+	if (from.len == 0 && rt_state()->flow.focus == RT_FOCUS_LIST && rt_tree_target(&selected, &folder) && folder)
+		from = selected;
+	if (from.len == 0)
+	{
+		const rt_doc* doc = rt_docs_active(&rt_state()->docs);
+		if (doc != NULL) from = rt_doc_path(doc);
+	}
+	if (from.len == 0 || rt_path_compare(from, root) == 0) return false;
+	*parent = rt_path_parent(from);
+	return rt_path_compare(root, *parent) == 0 || rt_path_contains(root, *parent);
+}
+
+bool rt_tree_can_parent(void)
+{
+	dd_string parent = {0};
+	return parent_target(&parent);
+}
+
+void rt_tree_select_parent(void)
+{
+	dd_string parent = {0};
+	if (!parent_target(&parent)) return;
+	// What is selected below reuses the arena, and the flow the path, that parent is a view of
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, rt_alloc(), 1024);
+	const dd_string path = dd_arena_string(&scratch, parent);
+	if (path.len == parent.len)
+	{
+		rt_flow_set_search(false);
+		rt_sidebar_select(RT_TAB_FILES);
+		rt_tree_select_path(path);
+		if (rt_state()->flow.navigating) rt_flow_show_folder(path);
+		rt_flow_set_focus(RT_FOCUS_LIST);
+	}
+	dd_arena_free(&scratch);
 }
 
 void rt_tree_free(void)

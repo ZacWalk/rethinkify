@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -71,7 +71,7 @@ enum rt_action
 	RT_ACT_HISTORY = 47000,
 	RT_ACT_DIALOG = 50000,  // answers of questions and file dialogs (rt_dialog.h)
 	RT_ACT_ADDRESS = 55000, // the address box and quick open (rt_address.h, rt_quick.h)
-	RT_ACT_CHROME = 60000,  // the title bar, status bar, breadcrumbs and caption (rt_chrome.h)
+	RT_ACT_CHROME = 60000,  // the title bar, status bar and caption (rt_chrome.h)
 	RT_ACT_MENU = 65000,    // menus, right-click menus and popups (rt_menu.h)
 };
 

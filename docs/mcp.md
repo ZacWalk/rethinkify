@@ -110,7 +110,7 @@ have acted:
 | `repository`, `project` | The document's repository and project, when it has them |
 | `projects` | How many projects the folder holds |
 | `baseline` | The review baseline: `HEAD` or the checkpoint's label |
-| `review_left`, `notes` | Files left in the loaded review (zero before the first review), and notes written |
+| `review_left`, `notes` | Files left in the loaded review (zero until the first review finishes), and notes written |
 | `zoom`, `full_screen` | The text's size as a percentage of its default, and whether the window fills the screen |
 | `sticky_scope` | The scope the editor holds at its top, when there is one |
 
@@ -125,7 +125,8 @@ files.
 and so does a file in `edit`. The automatic Git comparison uses HEAD even when `baseline` names a review checkpoint.
 
 `view_history` (`F4`) switches between Code and History. The History views are `commits`, `changed-files`
-and `patch`. Run `view_refresh_folder` (`F5`) after external changes and wait for idle before reading results.
+and `patch`. `git_next_change` and `git_previous_change` go from change to change in either: through the changed files
+in Code, and through a commit's files and on to the next commit in History. Run `view_refresh_folder` (`F5`) after external changes and wait for idle before reading results.
 
 ## Examples
 

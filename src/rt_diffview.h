@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -24,6 +24,9 @@ uint32_t rt_diffview_event(ui_view* view, const ui_event* e, ui_reply* reply);
 
 // Scrolls the diff to a 0-based line of the working text.
 void rt_diffview_reveal(int32_t line);
+
+// The next sync scrolls to the cursor's row, though the cursor was there already or the file's changes were only read again.
+void rt_diffview_reveal_change(void);
 
 // Round the model of one file being replaced by a newer one: keep before it goes, restore once the new rows are in place.
 // The cursor's line, the current change and what is scrolled into view stay as they were.

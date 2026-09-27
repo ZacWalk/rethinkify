@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -79,6 +79,7 @@ static ui_menu_entry entries_view[] = {
 static ui_menu_entry entries_go[] = {
 	{.command = RT_CMD_NAV_BACK},
 	{.command = RT_CMD_NAV_FORWARD},
+	{.command = RT_CMD_NAV_PARENT},
 	{.kind = UI_MENU_SEPARATOR},
 	{.command = RT_CMD_NAV_QUICK_OPEN},
 	{.command = RT_CMD_NAV_GO_TO_SYMBOL},
@@ -681,6 +682,7 @@ static void answer_side_review(ui_reply* reply, uint64_t item)
 		side_row(reply, RT_SIDE_OP_COPY, (dd_string)DD_STR("Copy &Path"), RT_ICON_COPY_PATH, true);
 		rule(reply);
 	}
+	command(reply, RT_CMD_GIT_NEXT_CHANGE);
 	command(reply, RT_CMD_GIT_NEXT_CHANGED_FILE);
 	rule(reply);
 	command(reply, RT_CMD_REVIEW_COPY_PROMPT);

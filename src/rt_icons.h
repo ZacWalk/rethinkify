@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -39,6 +39,7 @@ typedef enum rt_icon
 	RT_ICON_LIGHTBULB = 0xEB3A,        // lightbulb
 	RT_ICON_HISTORY = 0xEA2E,          // history
 	RT_ICON_REFRESH = 0xE0BF,          // arrow_clockwise
+	RT_ICON_CHEVRON_LEFT = 0xE48C,     // chevron_left
 	RT_ICON_CHEVRON_RIGHT = 0xE48E,    // chevron_right
 	RT_ICON_MORE = 0xEC72,             // more_horizontal
 	RT_ICON_CHECK = 0xE460,            // checkmark

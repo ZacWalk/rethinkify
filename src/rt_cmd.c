@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -487,6 +487,14 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.keys = {UI_MOD_ALT | UI_KEY_RIGHT, RT_CMD_KEY_BROWSER_FORWARD},
 				.icon = RT_ICON_FORWARD,
 			},
+		[RT_CMD_NAV_PARENT] =
+			{
+				.id = RT_CMD_ID_BASE + RT_CMD_NAV_PARENT,
+				.name = DD_STR("nav_parent"),
+				.text = DD_STR("&Up One Folder"),
+				.keys = {UI_MOD_ALT | UI_KEY_UP},
+				.icon = RT_ICON_PREVIOUS,
+			},
 		[RT_CMD_GIT_SHOW_CHANGES] =
 			{
 				.id = RT_CMD_ID_BASE + RT_CMD_GIT_SHOW_CHANGES,
@@ -502,6 +510,7 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.id = RT_CMD_ID_BASE + RT_CMD_GIT_NEXT_CHANGE,
 				.name = DD_STR("git_next_change"),
 				.text = DD_STR("&Next Change"),
+				.tooltip = DD_STR("Next change"),
 				.keys = {UI_MOD_ALT | (UI_KEY_F1 + 4)},
 				.icon = RT_ICON_NEXT,
 			},
@@ -510,6 +519,7 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.id = RT_CMD_ID_BASE + RT_CMD_GIT_PREVIOUS_CHANGE,
 				.name = DD_STR("git_previous_change"),
 				.text = DD_STR("&Previous Change"),
+				.tooltip = DD_STR("Previous change"),
 				.keys = {UI_MOD_ALT | UI_MOD_SHIFT | (UI_KEY_F1 + 4)},
 				.icon = RT_ICON_PREVIOUS,
 			},
@@ -697,7 +707,7 @@ static bool can_show_changes(void)
 }
 
 // True when the workspace holds a repository with git (C++ the repositories' git flags).
-static bool any_git_repo(void)
+bool rt_cmd_any_git_repo(void)
 {
 	for (size_t i = 0; i < rt_state()->workspace.repo_count; ++i)
 	{
@@ -750,6 +760,10 @@ static bool command_enabled(uint32_t index)
 		case RT_CMD_APP_EXIT:
 		case RT_CMD_APP_MENU:
 		case RT_CMD_APP_ABOUT: return true;
+		case RT_CMD_GIT_NEXT_CHANGE:
+		case RT_CMD_GIT_PREVIOUS_CHANGE:
+		case RT_CMD_GIT_NEXT_CHANGED_FILE:
+		case RT_CMD_GIT_PREVIOUS_CHANGED_FILE: return rt_history_can_step();
 		default: return false;
 		}
 	}
@@ -793,7 +807,7 @@ static bool command_enabled(uint32_t index)
 	case RT_CMD_HELP_NEW_VERSION: return rt_updates_available_version().len > 0;
 	case RT_CMD_HELP_RUN_TESTS: return false;
 	case RT_CMD_REVIEW_CHECKPOINT:
-	case RT_CMD_GIT_REFRESH: return any_git_repo();
+	case RT_CMD_GIT_REFRESH: return rt_cmd_any_git_repo();
 	case RT_CMD_REVIEW_CLEAR_CHECKPOINT: return rt_review_has_checkpoint();
 	case RT_CMD_REVIEW_MARK_REVIEWED: return rt_queue_has_target();
 	case RT_CMD_REVIEW_ADD_NOTE: return saved_path(active_path());
@@ -807,9 +821,11 @@ static bool command_enabled(uint32_t index)
 	case RT_CMD_NAV_GO_TO_TEST: return saved_path(active_path());
 	case RT_CMD_NAV_BACK: return rt_flow_can_back();
 	case RT_CMD_NAV_FORWARD: return rt_flow_can_forward();
+	case RT_CMD_NAV_PARENT: return rt_tree_can_parent();
 	case RT_CMD_GIT_SHOW_CHANGES: return (changes && !against_disk) || can_show_changes();
 	case RT_CMD_GIT_NEXT_CHANGE:
-	case RT_CMD_GIT_PREVIOUS_CHANGE: return changes && rt_diff_change_count(rt_state()->diff.rows) > 0;
+	case RT_CMD_GIT_PREVIOUS_CHANGE:
+		return rt_state()->review.entry_count > 0 || (changes && rt_diff_change_count(rt_state()->diff.rows) > 0);
 	case RT_CMD_GIT_NEXT_CHANGED_FILE:
 	case RT_CMD_GIT_PREVIOUS_CHANGED_FILE: return rt_state()->review.entry_count > 0;
 	case RT_CMD_FILE_REVEAL:
@@ -852,7 +868,17 @@ static bool command_checked(uint32_t index)
 // Why a dimmed row is dimmed (app_commands.cpp disabled_reason). Most say what would make it run; the rest say what is missing.
 static dd_string disabled_reason_of(uint32_t index)
 {
-	if (rt_state()->timeline.shown) return dd_string_cstr("Switch to Code to work with local files");
+	if (rt_state()->timeline.shown)
+	{
+		switch (index)
+		{
+		case RT_CMD_GIT_NEXT_CHANGE:
+		case RT_CMD_GIT_PREVIOUS_CHANGE:
+		case RT_CMD_GIT_NEXT_CHANGED_FILE:
+		case RT_CMD_GIT_PREVIOUS_CHANGED_FILE: return dd_string_cstr("No commit to step through");
+		default: return dd_string_cstr("Switch to Code to work with local files");
+		}
+	}
 	rt_doc* doc = active_doc();
 	const rt_view_focus focus = rt_state()->flow.focus;
 	const bool read_only = doc && txt_buffer_is_read_only(rt_doc_buffer(doc));
@@ -908,8 +934,6 @@ static dd_string disabled_reason_of(uint32_t index)
 	case RT_CMD_VIEW_CHANGES_SIDE_BY_SIDE: return dd_string_cstr("No changes to show here");
 	case RT_CMD_GIT_NEXT_CHANGE:
 	case RT_CMD_GIT_PREVIOUS_CHANGE:
-		return dd_string_cstr(rt_state()->changes.shown ? "No changes against the baseline"
-		                                                : "Only while changes show");
 	case RT_CMD_GIT_NEXT_CHANGED_FILE:
 	case RT_CMD_GIT_PREVIOUS_CHANGED_FILE:
 		return dd_string_cstr(rt_review_has_checkpoint() ? "Nothing changed since the checkpoint"
@@ -936,6 +960,7 @@ static dd_string disabled_reason_of(uint32_t index)
 	case RT_CMD_NAV_GO_TO_TEST: return dd_string_cstr("Only for a saved file in a workspace");
 	case RT_CMD_NAV_BACK: return dd_string_cstr("Nowhere to go back to");
 	case RT_CMD_NAV_FORWARD: return dd_string_cstr("Nowhere to go forward to");
+	case RT_CMD_NAV_PARENT: return dd_string_cstr("No folder above this in the workspace");
 	case RT_CMD_VIEW_ZOOM_IN: return dd_string_cstr("The text is as large as it goes");
 	case RT_CMD_VIEW_ZOOM_OUT: return dd_string_cstr("The text is as small as it goes");
 	case RT_CMD_HELP_RUN_TESTS: return dd_string_cstr("Tests run via rethinkify_tests");
@@ -1107,6 +1132,19 @@ static void switch_header_source(const rt_doc* doc)
 	dd_arena_free(&arena);
 }
 
+// The steps go through what is showing: History's commits, or the changes made here.
+static void step_change(bool forward)
+{
+	if (rt_state()->timeline.shown) (void)rt_history_step_change(forward);
+	else (void)rt_queue_step_change(forward);
+}
+
+static void step_changed_file(bool forward)
+{
+	if (rt_state()->timeline.shown) (void)rt_history_step_file(forward);
+	else (void)rt_queue_step_changed_file(forward);
+}
+
 // Runs the handler of the row at index. Each handler calls the module that owns the work; the rows that show a menu or
 // choose between two paths (the search panel, a find) choose by the state they read.
 static void run_command(uint32_t index)
@@ -1237,11 +1275,12 @@ static void run_command(uint32_t index)
 	case RT_CMD_NAV_GO_TO_TEST: go_to_test(doc); break;
 	case RT_CMD_NAV_BACK: (void)rt_flow_back(); break;
 	case RT_CMD_NAV_FORWARD: (void)rt_flow_forward(); break;
+	case RT_CMD_NAV_PARENT: rt_tree_select_parent(); break;
 	case RT_CMD_GIT_SHOW_CHANGES: toggle_changes(); break;
-	case RT_CMD_GIT_NEXT_CHANGE: (void)rt_changes_step(true); break;
-	case RT_CMD_GIT_PREVIOUS_CHANGE: (void)rt_changes_step(false); break;
-	case RT_CMD_GIT_NEXT_CHANGED_FILE: (void)rt_queue_step_changed_file(true); break;
-	case RT_CMD_GIT_PREVIOUS_CHANGED_FILE: (void)rt_queue_step_changed_file(false); break;
+	case RT_CMD_GIT_NEXT_CHANGE: step_change(true); break;
+	case RT_CMD_GIT_PREVIOUS_CHANGE: step_change(false); break;
+	case RT_CMD_GIT_NEXT_CHANGED_FILE: step_changed_file(true); break;
+	case RT_CMD_GIT_PREVIOUS_CHANGED_FILE: step_changed_file(false); break;
 	case RT_CMD_GIT_REFRESH: (void)rt_workspace_status(); break;
 	case RT_CMD_FILE_REVEAL: (void)rt_tree_reveal_target(); break;
 	case RT_CMD_FILE_COPY_PATH: (void)rt_tree_copy_target_path(false); break;

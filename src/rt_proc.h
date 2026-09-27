@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -34,9 +34,13 @@ typedef struct rt_proc_request
 	void* ctx;
 	uint32_t timeout_ms;                              // 0: no limit; a program still running at the limit is killed
 	void (*on_error_line)(void* ctx, dd_string line); // standard error, with the same lifetime as on_line
+	dd_string input;                                  // written to standard input; only with on_output
+	// Set instead of on_line for output that is not lines: called once, with all of standard output, when the program has
+	// ended. The bytes last for the call only.
+	void (*on_output)(void* ctx, dd_view_u8 output);
 } rt_proc_request;
 
-// Runs the program and waits for it. Standard input is empty; streams without callbacks are drained and discarded.
+// Runs the program and waits for it. Standard input is empty unless on_output is set; streams without callbacks are drained and discarded.
 // Output written after the program has ended is read for up to a mebibyte more, and then the call returns. The scratch arena
 // holds the line buffer (RT_PROC_LINE_MAX bytes), the read buffer and the environment, and is restored by the call.
 // exit_code receives the program's exit code, or -1 when it was killed at its timeout. Returns DD_OK when the program ran

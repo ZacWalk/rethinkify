@@ -327,6 +327,7 @@ static void clear_patch(rt_history_patch* p)
 
 static void failed(rt_history_state* s, dd_status status)
 {
+	s->landing = RT_HISTORY_LAND_NONE;
 	if (status == DD_LIMIT)
 	{
 		(void)snprintf(s->message, sizeof s->message, "Diff exceeds the 8 MB display limit.");
@@ -342,7 +343,7 @@ static void failed(rt_history_state* s, dd_status status)
 	show_if_open(&s->patch.view, HISTORY_HASH, false);
 	set_patch_stats(&s->patch, 0, 0, false);
 	(void)snprintf(s->patch.title, sizeof s->patch.title, "%s", s->message);
-	rt_flow_invalidate(RT_INVALID_STATUS);
+	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_STATUS);
 }
 
 // At most one process in flight. Arrow-key repeats replace the pending selection rather than filling a strand.
@@ -425,8 +426,16 @@ static void request(rt_history_state* s, rt_history_step step)
 	               step == RT_HISTORY_LOG     ? "Reading repositories..."
 	               : step == RT_HISTORY_FILES ? "Reading changed files..."
 	                                          : "Loading diff...");
-	rt_flow_invalidate(RT_INVALID_STATUS);
+	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_STATUS);
 	start_pending(s);
+}
+
+// Scrolls to the selected row, which the arrow keys then go on from.
+static void reveal_selected(rt_history_list* list)
+{
+	list->list.items.focus = list->selected + 1;
+	list->list.items.anchor = list->selected + 1;
+	ui_reveal(&list->view, HISTORY_LIST, list->selected + 1);
 }
 
 static dd_status bind_list(rt_history_list* list, bool commits)
@@ -442,6 +451,7 @@ static dd_status bind_list(rt_history_list* list, bool commits)
 	dd_arena_init_growable(arena, rt_alloc(), 16384);
 	history_row* rows = dd_arena_array(arena, count, sizeof *rows, _Alignof(history_row));
 	if (rows == NULL) return DD_NO_MEMORY;
+	list->records = rows;
 	for (size_t i = 0; i < count; ++i)
 	{
 		history_row* row = &rows[i];
@@ -495,8 +505,23 @@ static dd_status bind_list(rt_history_list* list, bool commits)
 	                            .templates = commits ? &commit_template : &file_template,
 	                            .template_count = 1};
 	const dd_status status = ui_bind(&list->view, HISTORY_LIST, binding);
-	if (status == DD_OK) ui_reveal(&list->view, HISTORY_LIST, list->selected + 1);
+	if (status == DD_OK) reveal_selected(list);
 	return status;
+}
+
+// Chooses the row at index as a press on it would, with nothing read yet.
+static void choose_row(rt_history_list* list, size_t index)
+{
+	const ui_binding* b = &list->list.items.binding;
+	const size_t was = list->selected;
+	list->selected = index;
+	if (!ui_view_shown(&list->view) || b->records == NULL || index >= b->count) return;
+	history_row* rows = list->records;
+	for (size_t i = 0; i < b->count; ++i)
+		if (i == was || rows[i].state != 0) rows[i].state = 0;
+	rows[index].state = rt_sidebar_item_state(true, true, false);
+	ui_changed_selection(&list->view, HISTORY_LIST);
+	reveal_selected(list);
 }
 
 // Skips the redundant git header preamble (diff --git / index / --- / +++) when a unified hunk follows.
@@ -585,6 +610,156 @@ static dd_status bind_patch(rt_history_state* s, dd_string text)
 	return ui_bind_document(&p->view, HISTORY_CODE, doc);
 }
 
+// Whether line of the patch begins a change.
+static bool starts_change(const txt_buffer* text, int32_t line)
+{
+	const dd_string row = txt_buffer_line(text, (size_t)line);
+	return row.len >= 3 && row.p[0] == '@' && row.p[1] == '@' && row.p[2] == ' ';
+}
+
+// The line the next or previous change from line begins on; -1 for none. To begin from outside the patch, line is -1 or its
+// line count.
+static int32_t change_from(const txt_buffer* text, int32_t line, bool forward)
+{
+	const int32_t count = (int32_t)txt_buffer_line_count(text);
+	for (int32_t i = forward ? line + 1 : line - 1; i >= 0 && i < count; i += forward ? 1 : -1)
+		if (starts_change(text, i)) return i;
+	return -1;
+}
+
+static void go_to_change(rt_history_patch* p, int32_t line)
+{
+	enum
+	{
+		BELOW = 8, // the lines of the change shown with its first
+	};
+	const txt_location at = {0, line};
+	txt_buffer_select(p->text, (txt_selection){at, at});
+	if (!ui_view_shown(&p->view)) return;
+	const int32_t last = (int32_t)txt_buffer_line_count(p->text) - 1;
+	ui_reveal(&p->view, HISTORY_CODE, (uint64_t)(line + BELOW < last ? line + BELOW : last) + 1);
+	ui_reveal(&p->view, HISTORY_CODE, (uint64_t)line + 1);
+	if (!rt_state()->address.open) (void)ui_focus(&p->view, HISTORY_CODE);
+}
+
+// The patch a step went to has been read: its first or last change, or its start when it has none, as a binary file's.
+static void land(rt_history_state* s)
+{
+	const uint32_t landing = s->landing;
+	s->landing = RT_HISTORY_LAND_NONE;
+	if (landing == RT_HISTORY_LAND_NONE) return;
+	const bool first = (landing & RT_HISTORY_LAND_FIRST) != 0;
+	const int32_t line = change_from(s->patch.text, first ? -1 : (int32_t)txt_buffer_line_count(s->patch.text), first);
+	go_to_change(&s->patch, line >= 0 ? line : 0);
+}
+
+static bool step_commit(rt_history_state* s, bool forward, uint32_t landing)
+{
+	size_t count = 0;
+	(void)rt_git_entries(s->commits.data, &count);
+	const size_t at = s->commits.selected;
+	if (forward ? at + 1 >= count : at == 0 || count == 0)
+	{
+		s->landing = RT_HISTORY_LAND_NONE;
+		(void)snprintf(s->message, sizeof s->message, "%s",
+		               !forward ? "That is the newest change"
+		               : rt_git_more(s->commits.data)
+		                   ? "That is the oldest change loaded; Load more lists older commits"
+		                   : "That is the oldest change");
+		rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_STATUS);
+		return false;
+	}
+	choose_row(&s->commits, forward ? at + 1 : at - 1);
+	s->restore_file = 0;
+	s->landing = landing;
+	request(s, RT_HISTORY_FILES);
+	return true;
+}
+
+static bool step_file(rt_history_state* s, bool forward, uint32_t change)
+{
+	if (selected_commit(s) == NULL) return false;
+	if (s->landing != RT_HISTORY_LAND_NONE) return true; // the step already under way
+	const uint32_t landing = change | (forward ? 0u : (uint32_t)RT_HISTORY_LAND_LAST_FILE);
+	size_t count = 0;
+	(void)rt_git_files(s->files.data, &count);
+	const size_t at = s->files.selected;
+	if (forward ? at + 1 < count : at > 0 && at < count)
+	{
+		choose_row(&s->files, forward ? at + 1 : at - 1);
+		s->landing = change;
+		request(s, RT_HISTORY_PATCH);
+		return true;
+	}
+	return step_commit(s, forward, landing);
+}
+
+bool rt_history_step_file(bool forward)
+{
+	return step_file(&rt_state()->timeline, forward, RT_HISTORY_LAND_FIRST);
+}
+
+bool rt_history_step_change(bool forward)
+{
+	rt_history_state* s = &rt_state()->timeline;
+	const uint32_t change = forward ? RT_HISTORY_LAND_FIRST : RT_HISTORY_LAND_LAST;
+	if (selected_commit(s) == NULL) return false;
+	if (s->landing != RT_HISTORY_LAND_NONE) return true;
+	if (s->pending != RT_HISTORY_IDLE || s->running != RT_HISTORY_IDLE)
+	{
+		// What was chosen is still being read: the step goes to a change of it.
+		s->landing = change;
+		return true;
+	}
+	if (s->patch.text != NULL && selected_file(s) != NULL)
+	{
+		const int32_t line = change_from(s->patch.text, (int32_t)txt_buffer_cursor(s->patch.text).y, forward);
+		if (line >= 0)
+		{
+			go_to_change(&s->patch, line);
+			return true;
+		}
+	}
+	return step_file(s, forward, change);
+}
+
+bool rt_history_can_step(void)
+{
+	return selected_commit(&rt_state()->timeline) != NULL;
+}
+
+void rt_history_position(size_t* at, size_t* count)
+{
+	const rt_history_state* s = &rt_state()->timeline;
+	(void)rt_git_files(s->files.data, count);
+	*at = s->files.selected < *count ? s->files.selected + 1 : 0;
+}
+
+const dd_block* rt_history_commits(void)
+{
+	return rt_state()->timeline.commits.data;
+}
+
+void rt_history_select_commit(size_t index)
+{
+	rt_history_state* s = &rt_state()->timeline;
+	size_t count = 0;
+	(void)rt_git_entries(s->commits.data, &count);
+	if (index >= count) return;
+	choose_row(&s->commits, index);
+	s->restore_file = 0;
+	s->landing = RT_HISTORY_LAND_NONE;
+	// A refresh restores the selection, and reads its files (history_event).
+	if (s->pending == RT_HISTORY_LOG || (s->running == RT_HISTORY_LOG && !cancelled(&s->work))) return;
+	request(s, RT_HISTORY_FILES);
+}
+
+void rt_history_focus(void)
+{
+	rt_history_state* s = &rt_state()->timeline;
+	if (ui_view_shown(&s->commits.view)) (void)ui_focus(&s->commits.view, HISTORY_LIST);
+}
+
 void rt_history_job_done(rt_ticket ticket, const dd_block* result)
 {
 	rt_app* app = rt_state();
@@ -604,6 +779,7 @@ void rt_history_job_done(rt_ticket ticket, const dd_block* result)
 	if (status == DD_OK && step == RT_HISTORY_PATCH)
 	{
 		status = bind_patch(s, rt_git_patch_text(result));
+		if (status == DD_OK) land(s);
 		const rt_git_entry* entry = selected_commit(s);
 		if (status == DD_OK && entry != NULL)
 		{
@@ -647,6 +823,12 @@ void rt_history_job_done(rt_ticket ticket, const dd_block* result)
 				}
 			s->restore_file = 0;
 		}
+		else if (!log && (s->landing & RT_HISTORY_LAND_LAST_FILE) != 0)
+		{
+			size_t count = 0;
+			(void)rt_git_files(result, &count);
+			if (count > 0) selected = count - 1;
+		}
 		clear_list(list);
 		list->data = result;
 		result = NULL;
@@ -663,12 +845,15 @@ void rt_history_job_done(rt_ticket ticket, const dd_block* result)
 				(void)snprintf(s->patch.title, sizeof s->patch.title, "%s", empty);
 				if (log) s->patch.comment[0] = '\0';
 				(void)snprintf(s->message, sizeof s->message, "%s", empty);
+				// A merge has no files of its own, so a step goes on past it.
+				if (!log && s->landing != RT_HISTORY_LAND_NONE)
+					(void)step_commit(s, (s->landing & RT_HISTORY_LAND_LAST_FILE) == 0, s->landing);
 			}
 		}
 	}
 	rt_block_free(result);
 	if (status != DD_OK) failed(s, status);
-	rt_flow_invalidate(RT_INVALID_STATUS);
+	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_STATUS);
 }
 
 static uint32_t history_event(void* ctx, ui_view* view, const ui_event* e, ui_reply* reply)
@@ -682,6 +867,7 @@ static uint32_t history_event(void* ctx, ui_view* view, const ui_event* e, ui_re
 		{
 			list->selected = (size_t)(key - 1);
 			s->restore_file = 0;
+			s->landing = RT_HISTORY_LAND_NONE;
 			// A refresh restores the latest selection by repository and hash. Don't cancel it to read the old log.
 			if (list == &s->commits &&
 			    (s->pending == RT_HISTORY_LOG || (s->running == RT_HISTORY_LOG && !cancelled(&s->work))))
@@ -729,6 +915,7 @@ void rt_history_reset_workspace(void)
 	clear_list(&s->files);
 	clear_patch(&s->patch);
 	s->restore_file = 0;
+	s->landing = RT_HISTORY_LAND_NONE;
 	s->limit = HISTORY_PAGE;
 	s->pending = RT_HISTORY_IDLE;
 	s->message[0] = '\0';
@@ -741,6 +928,7 @@ void rt_history_refresh(void)
 	rt_history_state* s = &app->timeline;
 	if (!s->shown) return;
 	s->workspace = app->workspace.generation;
+	s->landing = RT_HISTORY_LAND_NONE;
 	request(s, RT_HISTORY_LOG);
 }
 
@@ -777,7 +965,7 @@ bool rt_history_sync(ui_window* w)
 	ui_update_view(&s->commits.view);
 	ui_update_view(&s->files.view);
 	ui_update_view(&s->patch.view);
-	if (!was_shown) (void)ui_focus(&s->commits.view, HISTORY_LIST);
+	if (!was_shown) rt_history_focus();
 	return false;
 }
 

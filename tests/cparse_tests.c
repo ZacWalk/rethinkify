@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -768,7 +768,7 @@ static void should_list_the_symbols_on_the_one_being_read(rt_test_run* run)
 	{
 		const txt_location inside = {0, 3};
 		txt_buffer_select(rt_doc_buffer(doc), (txt_selection){inside, inside});
-		(void)rt_quick_query(RT_PREFIX_SYMBOL, (dd_string){0}, (dd_string){0}, 1);
+		(void)rt_quick_query(RT_PREFIX_SYMBOL, (dd_string){0}, 1);
 		size_t count = 0;
 		const rt_quick_row* rows = rt_quick_rows(&count);
 		uint32_t query = 0;
@@ -778,7 +778,7 @@ static void should_list_the_symbols_on_the_one_being_read(rt_test_run* run)
 		if (rt_test_expect_true(run, count == 3 && selected >= 0, dd_string_cstr("three symbols, one of them current")))
 			rt_test_expect_equal_string(run, dd_string_cstr("two"), rt_quick_text(rows[selected].label),
 			                            dd_string_cstr("the caret's function"));
-		(void)rt_quick_query(RT_PREFIX_SYMBOL, dd_string_cstr("o"), (dd_string){0}, 2);
+		(void)rt_quick_query(RT_PREFIX_SYMBOL, dd_string_cstr("o"), 2);
 		rt_quick_answer_info(&query, &selected, &message);
 		rt_test_expect_true(run, selected <= 0, dd_string_cstr("typed text goes back to the best match"));
 	}

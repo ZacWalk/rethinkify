@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -34,15 +34,15 @@ typedef enum rt_address_prefix
 	RT_PREFIX_DOCUMENT_TEXT,    // /
 	RT_PREFIX_TEXT,             // %
 	RT_PREFIX_HELP,             // ?
-	// The modes that are not typed prefixes: a breadcrumb's folder, Open Recent, and text an action takes on Return. A mode
-	// is the whole provider of its session, so the text is not routed by a prefix.
-	RT_PREFIX_FOLDER_PICK,
+	// The modes that are not typed prefixes: Open Recent, and text an action takes on Return. A mode is the whole provider
+	// of its session, so the text is not routed by a prefix.
 	RT_PREFIX_RECENT_FOLDERS,
+	RT_PREFIX_HISTORY, // the commits History has read
 	RT_PREFIX_ENTRY,
 } rt_address_prefix;
 
 // The address box's state (rt_app.address): what is typed, which query is awaited, and what a mode is for. The strings lie
-// in query, made on first use: the folder and the entry's path sit before base, and the typed text after it, so each change
+// in query, made on first use: the place and the entry's path sit before base, and the typed text after it, so each change
 // restores to base.
 typedef struct rt_address_state
 {
@@ -52,7 +52,7 @@ typedef struct rt_address_state
 	dd_arena query;
 	dd_arena_mark base;
 	dd_string text;        // what the box shows, prefix included
-	dd_string folder;      // the folder a folder pick lists
+	dd_string place;       // the path the box showed as the reader clicked into it: it asks nothing until it is changed
 	dd_string subject;     // the note's file
 	dd_string placeholder; // the cue of a mode
 	dd_string describe;    // what a text entry says it is for
@@ -71,11 +71,11 @@ rt_address_prefix rt_address_prefix_of(dd_string text, dd_string* rest);
 // Opens the box with the prefix, as a menu item or a key would (Ctrl+P, Ctrl+Shift+P, Ctrl+G, Ctrl+Shift+O, Ctrl+T).
 void rt_address_open(rt_address_prefix prefix);
 
-// Opens the box on a breadcrumb's folder: its entries, typed text filtering them (C++ folder_pick).
-void rt_address_open_folder(dd_string folder);
-
 // Opens the box on Open Recent's folders (C++ recent_folders).
 void rt_address_open_recent(void);
+
+// Opens the box on History's commits, which is what it searches while History shows.
+void rt_address_open_history(void);
 
 // Opens the box on the document's text, as Find does: "/" and the selection when it is one line, else what was looked for.
 void rt_address_open_find(void);
@@ -92,14 +92,12 @@ void rt_address_list(void);
 // Closes the box, and the keyboard goes back to where it was when the box opened.
 void rt_address_close(void);
 
-// What the open box is for, until something is typed after the prefix; empty otherwise.
-dd_string rt_address_cue(void);
-
 // Frees the box's strings at exit; the next session makes them again.
 void rt_address_free(void);
 
-// What the title bar's address box and its breadcrumbs' typed path hear (rt_chrome.c): each change is a query, the
-// completions are quick open's rows, Return chooses the row the text names (or the first), and Escape closes the box.
+// What the title bar's address box hears (rt_chrome.c): the keyboard entering it begins a session on the path it shows and
+// leaving it ends one, each change is a query, the completions are quick open's rows, Return chooses the row the text names
+// (or the first), and Escape closes the box.
 // UI_DEFAULT for an event that is not theirs.
 uint32_t rt_address_event(ui_view* view, const ui_event* e, ui_reply* reply);
 

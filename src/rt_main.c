@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -688,10 +688,9 @@ dd_status rt_main_about_text(dd_arena* arena, dd_string* out)
 	ld_string_buf b = ld_string_buf_make(storage);
 	ld_string_buf_add(&b, dd_string_cstr("# Rethinkify\n\nVersion "));
 	ld_string_buf_add(&b, dd_string_cstr(RETHINKIFY_VERSION));
-	ld_string_buf_add(&b,
-	                  dd_string_cstr("\n\n*Rethinkify \xE2\x80\x94 a fast native code browser, diff "
-	                                 "reviewer and editor by Zac Walker ([rethinkify.com](https://rethinkify.com))*\n\n"
-	                                 "## Keyboard Shortcuts\n\n"));
+	ld_string_buf_add(&b, dd_string_cstr("\n\n*Rethinkify \xE2\x80\x94 a fast, simple code browser "
+	                                     "by Zac Walker ([rethinkify.com](https://rethinkify.com))*\n\n"
+	                                     "## Keyboard Shortcuts\n\n"));
 	size_t count = 0;
 	const ui_command* table = rt_cmd_table(&count);
 	uint8_t key[64];

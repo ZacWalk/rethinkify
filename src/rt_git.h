@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -73,12 +73,29 @@ dd_status rt_git_patch(const rt_git_reader* reader, dd_string repo, dd_string ha
                        const dd_block** out);
 dd_string rt_git_patch_text(const dd_block* result);
 
+// ---- Files at a revision ---------------------------------------------------------------------------------------------
+
+typedef struct rt_git_blob
+{
+	dd_string path; // the caller's: below the repository, with '/'
+	dd_string text; // its text at the revision, each line ended by a line feed alone
+	bool found;     // the revision has a file at the path
+} rt_git_blob;
+
+// Reads every blob's text at rev with one git process, as starting git costs more than reading a file: text lies in
+// arena, and scratch is restored. An error is the whole run's, and leaves every blob not found. A path that holds a line
+// break cannot be asked for this way and is an invalid argument.
+dd_status rt_git_read_blobs(dd_string git, dd_string repo, dd_string rev, rt_git_blob* blobs, size_t count,
+                            dd_arena* arena, dd_arena* scratch);
+
 // ---- Argument lists (strictly read-only) -----------------------------------------------------------------------------
 
 // The argument lists, built in arena. Each string of a list lies in the arena.
 dd_status rt_git_status_arguments(dd_string repo, dd_arena* arena, dd_slice_string* args);
 dd_status rt_git_numstat_arguments(dd_string repo, dd_arena* arena, dd_slice_string* args);
 dd_status rt_git_show_arguments(dd_string repo, dd_string path, dd_string rev, dd_arena* arena, dd_slice_string* args);
+// The objects named on standard input, one a line, each answered by a header line and its bytes.
+dd_status rt_git_batch_arguments(dd_string repo, dd_arena* arena, dd_slice_string* args);
 // The files whose text at HEAD differs from their text at rev, a full object id: what the commits since rev changed.
 dd_status rt_git_committed_arguments(dd_string repo, dd_string rev, dd_arena* arena, dd_slice_string* args);
 

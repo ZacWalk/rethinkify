@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -262,6 +262,7 @@ static void check_status_batch(rt_test_run* run, dd_string good, dd_string bad)
 		app->git.path = dd_string_cstr("fake-git");
 		app->git.located = true;
 		const uint64_t due = app->review.due_ms;
+		app->review.due_ms = 0;
 		if (DD_EXPECT_OK(t, rt_workspace_status()) && DD_EXPECT_OK(t, sys_event_wait(&fake.delivered, 5000)))
 		{
 			rt_ticket ticket;
@@ -269,7 +270,7 @@ static void check_status_batch(rt_test_run* run, dd_string good, dd_string bad)
 			if (DD_EXPECT(t, rt_job_take(&app->jobs, RT_JOB_GIT, &ticket, &result)))
 			{
 				rt_workspace_job_done(ticket, result);
-				DD_EXPECT_EQ_U64(t, due, app->review.due_ms);
+				DD_EXPECT(t, app->review.due_ms != 0); // the changed files are listed without Review being shown
 				const uint32_t good_index = rt_workspace_repo_index_of(good);
 				const uint32_t bad_index = rt_workspace_repo_index_of(bad);
 				rt_repo_status repo;

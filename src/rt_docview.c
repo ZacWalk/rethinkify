@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -9,6 +9,7 @@
 // RT_SLOT_DOCS. A reveal takes effect after binding. The clipboard and selection commands run on the active buffer.
 #include "rt_docview.h"
 
+#include "rt_address.h"
 #include "rt_app.h"
 #include "rt_changes.h"
 #include "rt_chrome.h"
@@ -573,7 +574,10 @@ void rt_docview_sync(uint32_t bits)
 	case RT_DOC_PAGE_CODE: bind_code(app, doc, app->flow.mode.content == RT_VIEW_CSV); break;
 	case RT_DOC_PAGE_MARKDOWN: bind_markdown(app, doc); break;
 	case RT_DOC_PAGE_HEX: bind_hex(app, doc); break;
-	case RT_DOC_PAGE_DIFF: rt_diffview_sync(&v->view, RT_DOCVIEW_DIFF); break;
+	case RT_DOC_PAGE_DIFF:
+		rt_diffview_sync(&v->view, RT_DOCVIEW_DIFF);
+		if (d->reveal_key == key) d->reveal_key = 0; // the changes took the line when it was asked for
+		break;
 	case RT_DOC_PAGE_FOLDER: bind_folder(d, app->flow.changes_folder); break;
 	case RT_DOC_PAGE_CSV:
 		if (page_changed || csv_parsed)
@@ -600,6 +604,12 @@ void rt_docview_sync(uint32_t bits)
 	if (page_changed && page == RT_DOC_PAGE_DIFF && app->flow.focus == RT_FOCUS_DIFF) rt_docview_focus();
 	if ((d->focus_text || page_changed) && app->flow.focus == RT_FOCUS_TEXT) rt_docview_focus();
 	d->focus_text = false;
+	if (d->focus_page && page == RT_DOC_PAGE_DIFF)
+	{
+		if (app->address.open) rt_address_close();
+		rt_docview_focus();
+	}
+	d->focus_page = false;
 }
 
 void rt_docview_focus(void)
@@ -905,6 +915,8 @@ int32_t rt_docview_current_line(void)
 	if (rt_changes_shown() || !ui_view_shown(&d->view.view) || d->bound_page != RT_DOC_PAGE_CODE ||
 	    d->bound_doc != doc || code->lines_shown == 0)
 		return caret;
+	// A line asked for and not painted yet is where the reader is going, whatever still shows
+	if (d->reveal_key == rt_path_key(rt_doc_path(doc)) && d->reveal_at.y >= 0) return d->reveal_at.y;
 	const int64_t first = code->first_line;
 	return caret >= first && caret < first + code->lines_shown ? caret : (int32_t)first;
 }

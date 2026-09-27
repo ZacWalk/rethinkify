@@ -1,9 +1,14 @@
 # Rethinkify design
 
-Rethinkify is a native code browser. Its design goal is to minimise the time between opening a workspace,
-finding a name and reading the code behind it, even when that path crosses repositories. It follows
-dd's [applications](../../dd/docs/apps.md#the-design-in-brief), [memory](../../dd/docs/memory.md#the-rules) and
-[threads](../../dd/docs/threads.md#the-rules) documents; this one holds what is particular to Rethinkify. The agent
+Rethinkify is a very fast and simple code browser. It serves two tasks: finding and reading code in a workspace of any
+number of repositories, and looking quickly through the changes an AI agent proposes. Three choices follow:
+
+- **Reading comes first.** A file opens in **Read**. **Edit** is there for a small fix, not to replace an editor.
+- **Speed comes before features.** Opening a file or a folder never waits for an index, git or a comparison.
+- **Nothing to set up.** There is no language server, project file or index on disk, and git is only read.
+
+It follows dd's [applications](../../dd/docs/apps.md#the-design-in-brief), [memory](../../dd/docs/memory.md#the-rules)
+and [threads](../../dd/docs/threads.md#the-rules) documents; this one holds what is particular to Rethinkify. The agent
 mode is in [mcp.md](mcp.md), reviewing a change in [review.md](review.md), and packages, the release check and crash
 reports in [deployment.md](deployment.md).
 
@@ -20,7 +25,8 @@ The browser uses different paths for different questions:
 - **Where does this text occur?** [Find in Files](#search-in-files) reads the files directly, on every core. Extending
   a query can narrow the search to files that already matched.
 - **What changed here?** The folder tree uses Git status and line counts. Only the active document needs a
-  line comparison for browsing. A [workspace review](#review-checkpoint-and-changes) runs on demand.
+  line comparison for browsing. A [workspace review](#review-checkpoint-and-changes) follows in the background, for the
+  title bar's count and its steps between changes.
 
 ## The parts
 
@@ -61,19 +67,31 @@ Every file is in `src/`.
 
 ## Bars
 
-The title bar holds the folder, the address, **Code** and **History**, and the menu. The status bar holds the
-repository, the message, the zoom, the position, the **Changes** menu (**Markers**, **Inline**, **Side by side**), and
-**Read** and **Edit**. Word wrap and the rest are in the menus and the command palette.
+The title bar holds **Back**, **Forward** and **Up**, the address box, the previous and next change, **Code** and
+**History**, and the menu. The bar on both sides of the address is left free to drag the window by, however narrow the
+window is. The status bar holds the folder's menu, the branch, the message, the zoom, the position, the **Changes** menu
+(**Markers**, **Inline**, **Side by side**), and **Read** and **Edit**. Word wrap and the rest are in the menus and the
+command palette.
 
-The address shows where the reader is: the folders below the workspace, the document, and the symbol at the caret, or at
-the top of the view once the caret has scrolled out of it. A folder's part lists that folder, and the document's and the
-symbol's parts list the symbols; each list opens on the reader's own entry. The rest of the bar is **Go to file**. Going
-to a line or a symbol moves whichever view shows the document, its source or its changes, and changes read again keep
-the reader's place.
+The address box shows the document's path from the workspace's folder on. A path that does not fit loses its first
+folders and keeps the file's name. A click selects the whole path, so typing replaces it: a name finds a file, and
+`>` `:` `@` `#` `/` `%` `?` ask for the rest. Escape puts the path back. **Up** selects the document's folder in the
+Files tab, and then the folder above it.
+
+The two arrows go to the next and previous change, bring it into view, mark it at its margin and give it the keyboard.
+Past a file's last change comes the first of the next file in the review queue, and past the last file, the first. A
+file whose changes show as markers opens them inline, since a marker cannot show what was removed. The count between
+the arrows is the document's place in the review queue, or how many files changed when the document is not one of them.
+It reads **No changes** when there are none, and the group is hidden only when no folder of the workspace is in a git
+repository, or the window is too narrow. The arrows have a ground, as a push button has, so that they look pressable.
+
+In History the arrows go on from a commit's last file to the next older commit, and stop at the oldest and the newest.
+The count is the file's place in its commit. The address box shows the commit, and what is typed there finds one by its
+subject, author, repository or the start of its hash. It searches the commits listed; **Load more** lists older ones.
 
 `rt_bar_fit` budgets each row in logical units on resize and when its contents change. It starts with the full
-controls each time, then takes the compact alternatives in table order. The title keeps the address editor, Back,
-the logo, the menu and the window buttons. Forward and update downloads remain in Go and Help. The status bar
+controls each time, then takes the compact alternatives in table order. The title keeps the address box, the logo, the
+menu and the window buttons; the changed files, Forward and update downloads remain in the menus. The status bar
 drops repository details, zoom and the position first.
 
 With no document open, the documents pane offers **Open Folder** and the recent folders other than the open one.
@@ -121,7 +139,8 @@ With no document open, the documents pane offers **Open Folder** and the recent 
   (`[Projects]`) are in `rethinkify.ini` beside the program, or in the data folder when the program's folder cannot be
   written (`PF_DATA_BESIDE_PROGRAM`, through `pf_settings()`); libdesktop keeps an agent session's changes in memory.
   On close, Rethinkify saves the workspace, active file, expanded folders, sidebar widths, diff layout and divider.
-  The app icon lists recent workspaces. **Recent Workspaces and Files** in the main menu also lists individual files.
+  The app icon and the status bar's folder button list recent workspaces. **Recent Workspaces and Files** in the main
+  menu also lists individual files.
   Notes, reviewed marks and the checkpoint last for the run.
 - **Read** remembers the status bar's Changes choice. **Markers** shows new and changed lines in the margin.
   **Inline** stacks removals above additions. **Side by side** puts the baseline left of the working file with a
@@ -314,8 +333,8 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
 - **git status** (`RT_JOB_GIT`) is one run that reads every git repository, or one of them (`rt_workspace_status_repo`:
   after a save or a change in the Files tree, or when a document opens in a repository of unknown status; while a run
   is in flight it reads them all), and delivers one batch. A non-Git root with CMake or Cargo markers still discovers
-  Git checkouts directly below it or in groups. The status bar shows the current file's repository and branch as a
-  read-only label, or the status error if Git failed. A failed repository does not hide results from other repositories. A
+  Git checkouts directly below it or in groups. The status bar shows the current file's branch as a read-only label, after
+  the repository's name where that is not the folder's, or the status error if Git failed. A failed repository does not hide results from other repositories. A
   run of all starts when a folder opens, after Save All, on the refresh commands and the agent tools
   that ask, and when the window is activated more than 5 s (`RT_MAIN_GIT_STALE_MS`) after the last run an activation
   started. A run's table sits in a ring of `RT_JOB_QUEUE_MAX` slots, and a slot still held refuses the run
@@ -328,8 +347,8 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
   `sys_open_terminal`.
 - **git only reads.** Every git argument list comes from an `rt_git_*_arguments` builder in `rt_git.c`: status (`-c
   status.renames=false status --porcelain=v2 --branch --untracked-files=all`), numstat (`diff HEAD --numstat
-  --no-renames`), a file's text at a revision (`cat-file -p rev:path`), the paths changed since a revision, and
-  History's log, changed files and patch. Status and numstat share one rename policy: a rename is a deletion and an
+  --no-renames`), a file's text at a revision (`cat-file -p rev:path`), many files' texts (`cat-file --batch`), the paths changed since a
+  revision, and History's log, changed files and patch. Status and numstat share one rename policy: a rename is a deletion and an
   addition in both, so the counts meet the paths. Each starts with `--no-optional-locks`, `-c core.fsmonitor=false` and
   `-c core.quotePath=false`; all but the log add `-c core.autocrlf=true` for a repository under WSL on a Windows drive,
   and the log adds `-c diff.renames=false`. Every git run has `GIT_NO_LAZY_FETCH=1` added to the environment it inherits
@@ -347,13 +366,15 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
 
 ## Review, checkpoint and Changes
 
-- **The review** (`RT_JOB_REVIEW`) starts on demand for the review queue, a checkpoint or the agent's `review`.
-  Browsing and refreshing a workspace alone do not read a Git baseline for every modified file. Once requested,
-  the review refreshes after status batches with a `RT_REVIEW_DEBOUNCE_MS` (350 ms) delay.
+- **The review** (`RT_JOB_REVIEW`) starts after each batch of git status, once `RT_REVIEW_DEBOUNCE_MS` (350 ms) pass
+  without another, and when a checkpoint is set or cleared. The title bar's changed files, the review queue and the
+  agent's `review` read the same result, so the count appears whether or not the queue was ever opened.
   The UI thread snapshots the candidates (`rt_reviewinputs_snapshot`: at most `RT_REVIEW_CANDIDATES_MAX` (400)
   changed files) and retains the checkpoint; the job reads the baselines and current texts, at most
   `RT_REVIEW_TEXT_MAX` (1 MB) each, and builds the model: each file's changed line counts and what it is. One review
-  runs at a time; a request while it runs is kept and started when it lands. What a person does with it is in
+  runs at a time; a request while it runs is kept and started when it lands. A process takes about 50 ms to start on
+  Windows, so each repository's baselines come from one `cat-file --batch` (`rt_git_read_blobs`), and the repositories
+  are read at once on `jobs.pool`. What a person does with it is in
   [review.md](review.md).
 - **The checkpoint** (`RT_JOB_CHECKPOINT`) is drafted on the UI thread by `rt_review_checkpoint_save`: each git
   repository's HEAD from its status, and a copy of each path the status names. The job lists the untracked folders,

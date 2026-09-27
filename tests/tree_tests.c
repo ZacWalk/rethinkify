@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -367,6 +367,55 @@ static void should_select_only_the_path_it_shows(rt_test_run* run)
 	listing_clear();
 }
 
+// Up goes from the document to its folder, from there to the folder above, and stops at the workspace.
+static void should_go_up_one_folder_at_a_time_to_the_workspace(rt_test_run* run)
+{
+	if (!listing_set(run)) return;
+	rt_app* app = rt_state();
+	const dd_string saved_root = app->flow.root;
+	const rt_view_focus saved_focus = app->flow.focus;
+	const dd_string root = dd_string_cstr("workspace");
+	dd_arena* arena = rt_test_arena(run);
+	dd_string docs = {0};
+	dd_string sub = {0};
+	dd_string file = {0};
+	rt_doc* doc = NULL;
+	app->flow.root = root;
+	(void)rows_now();
+	if (rt_test_expect_true(run,
+	                        rt_path_join(arena, root, dd_string_cstr("docs"), &docs) == DD_OK &&
+	                            rt_path_join(arena, docs, dd_string_cstr("sub"), &sub) == DD_OK &&
+	                            rt_path_join(arena, sub, dd_string_cstr("c.cpp"), &file) == DD_OK &&
+	                            rt_doc_new(file, &doc) == DD_OK,
+	                        dd_string_cstr("the document is made")))
+	{
+		rt_doc_free(rt_docs_add(&app->docs, doc));
+		app->flow.focus = RT_FOCUS_TEXT;
+		dd_string selected = {0};
+		bool folder = false;
+		rt_tree_select_parent();
+		(void)rows_now();
+		rt_test_expect_true(run, rt_tree_target(&selected, &folder) && folder, dd_string_cstr("a folder is selected"));
+		rt_test_expect_equal_string(run, sub, selected, dd_string_cstr("the document's own"));
+		rt_tree_select_parent();
+		(void)rows_now();
+		(void)rt_tree_target(&selected, &folder);
+		rt_test_expect_equal_string(run, docs, selected, dd_string_cstr("then the one above it"));
+		rt_tree_select_parent();
+		rt_test_expect_true(run, !rt_tree_can_parent() || app->flow.focus == RT_FOCUS_LIST,
+		                    dd_string_cstr("the workspace is the last"));
+		rt_doc_free(rt_docs_remove(&app->docs, doc));
+	}
+	app->flow.focus = saved_focus;
+	app->flow.root = saved_root;
+	listing_clear();
+}
+
+static void should_go_up_one_folder_at_a_time_to_the_workspace_case(dd_test* t)
+{
+	rt_test_case(t, should_go_up_one_folder_at_a_time_to_the_workspace);
+}
+
 // The file commands act on the Files row while the list holds the keyboard, and on the active document while the editor does.
 static void should_act_on_the_files_row_only_while_the_list_has_the_keyboard(rt_test_run* run)
 {
@@ -450,6 +499,7 @@ static void should_act_on_the_files_row_only_while_the_list_has_the_keyboard_cas
 }
 
 static const dd_test_case cases[] = {
+	{"should_go_up_one_folder_at_a_time_to_the_workspace", should_go_up_one_folder_at_a_time_to_the_workspace_case},
 	{"should_restore_open_folders_only_in_the_saved_workspace", should_restore_open_folders_only_in_the_saved_workspace_case},
 	{"should_keep_the_selected_rows_of_a_rebuild_by_key", should_keep_the_selected_rows_of_a_rebuild_by_key_case},
 	{"should_select_only_the_path_it_shows", should_select_only_the_path_it_shows_case},

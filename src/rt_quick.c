@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -236,7 +236,6 @@ typedef struct rt_draft
 	int32_t length;
 	int32_t score;
 	uint32_t icon;
-	uint32_t accept_on_enter;
 } rt_draft;
 
 typedef struct rt_build
@@ -1366,143 +1365,54 @@ static void recent_folder_rows(rt_build* b, dd_string text)
 	if (b->count == 0) b->message = dd_string_cstr("No folder matches");
 }
 
-// The entries of the listing whose folder is the one given (relative to the root, in either separator).
-static bool same_folder_text(dd_string a, dd_string b)
+// The commits History has read: the newest first, or the best matches of what is typed.
+static void commit_rows(rt_build* b, dd_string text)
 {
-	if (a.len != b.len) return false;
-	for (size_t i = 0; i < a.len; ++i)
+	enum
 	{
-		const uint8_t x = rt_path_is_separator(a.p[i]) ? (uint8_t)'/' : a.p[i];
-		const uint8_t y = rt_path_is_separator(b.p[i]) ? (uint8_t)'/' : b.p[i];
-		if (x != y) return false;
-	}
-	return true;
-}
-
-// The folder a breadcrumb lists, entered by the typed folders before the last separator (folder_provider): its entries,
-// filtered by the rest of the text, folders first until something is typed.
-static void folder_rows(rt_build* b, dd_string text, dd_string folder)
-{
-	const dd_string root = rt_flow_root();
-	size_t split = text.len;
-	while (split > 0 && !rt_path_is_separator(text.p[split - 1])) --split;
-	const bool within_any = split > 0;
-	const dd_string within = within_any ? ld_string_sub(text, 0, split) : (dd_string){0};
-	const dd_string filter = within_any ? sub(text, split) : text;
-
-	dd_string target = folder;
-	dd_string above = folder; // the folder one level above target, which '..' goes to
-	size_t at = 0;
-	while (at < within.len)
-	{
-		size_t end = at;
-		while (end < within.len && !rt_path_is_separator(within.p[end])) ++end;
-		if (end > at)
-		{
-			dd_string next = {0};
-			if (rt_path_join(b->arena, target, ld_string_sub(within, at, end - at), &next) == DD_OK)
-			{
-				above = target;
-				target = next;
-			}
-		}
-		at = end + 1;
-	}
-
-	if (within_any)
-	{
-		rt_draft* up = add_row(b);
-		if (up != NULL)
-		{
-			dd_string trimmed = ld_string_sub(within, 0, within.len - 1);
-			size_t cut = trimmed.len;
-			while (cut > 0 && !rt_path_is_separator(trimmed.p[cut - 1])) --cut;
-			up->kind = RT_QUICK_FOLDER_ENTRY;
-			up->target = 1;
-			up->icon = RT_ICON_FOLDER;
-			up->label = dd_string_cstr("..");
-			up->path = above;
-			up->edit_text = cut > 0 ? ld_string_sub(trimmed, 0, cut) : (dd_string){0};
-			up->accept_on_enter = 1;
-		}
-	}
-
+		HASH_MIN = 4, // the shortest start of a hash git takes
+	};
+	const dd_block* data = rt_history_commits();
+	size_t count = 0;
+	const rt_git_entry* entries = rt_git_entries(data, &count);
 	txt_fuzzy_query query;
-	prepare_fuzzy(filter, b->arena, &query);
-	const dd_string target_rel = relative_of(root, target);
-	const bool inside = root.len != 0 && rt_path_contains(root, target);
+	prepare_fuzzy(text, b->arena, &query);
+	const bool typed = query.terms.len != 0;
 	const size_t first = b->count;
-	size_t total = 0;
-	const dd_block* listing = rt_workspace_files();
-	const rt_workspace_file* entries = listing != NULL ? rt_workspace_files_in(listing, &total) : NULL;
-	for (size_t i = 0; inside && i < total; ++i)
+	for (size_t i = 0; i < count; ++i)
 	{
-		const dd_string relative = dd_block_string(listing, entries[i].path);
-		const size_t slash = name_offset(relative);
-		const dd_string parent = slash > 0 ? ld_string_sub(relative, 0, slash - 1) : (dd_string){0};
-		if (!(slash == 0 ? target_rel.len == 0 : same_folder_text(parent, target_rel))) continue;
-		const dd_string name = dd_block_string(listing, entries[i].name);
-		const bool folder_entry = !entry_is_file(&entries[i]);
-		int32_t score = 0;
-		if (query.terms.len != 0)
+		const dd_string subject = dd_block_string(data, entries[i].subject);
+		const dd_string dot = dd_string_cstr(" \xC2\xB7 ");
+		const dd_string parts[] = {dd_block_string(data, entries[i].name), dot,
+		                           dd_block_string(data, entries[i].author), dot,
+		                           dd_block_string(data, entries[i].hash)};
+		const dd_arena_mark mark = dd_arena_save(b->arena);
+		const dd_string detail = joined(b->arena, parts, sizeof parts / sizeof parts[0]);
+		const dd_string hash = parts[4];
+		const dd_string names = ld_string_sub(detail, 0, detail.len - hash.len);
+		int32_t score = typed ? score_of(&query, subject, names, b->arena) : 0;
+		// A hash is matched from its start alone: letters taken from all along it would make a match of most words.
+		if (text.len >= HASH_MIN &&
+		    txt_fuzzy_starts_with_folded(text, hash.len > text.len ? ld_string_sub(hash, 0, text.len) : hash))
+			score = INT32_MAX;
+		if (typed && score <= 0)
 		{
-			score = score_of(&query, name, (dd_string){0}, b->arena);
-			if (score <= 0) continue;
+			dd_arena_restore(b->arena, mark);
+			continue;
 		}
 		rt_draft* row = add_row(b);
 		if (row == NULL) break;
-		row->label = name;
-		row->icon = folder_entry ? RT_ICON_FOLDER : RT_ICON_DOCUMENT;
-		row->kind = RT_QUICK_FOLDER_ENTRY;
-		row->score = folder_entry ? score + 1 : score;
-		row->accept_on_enter = folder_entry ? 1u : 0u;
-		row->target = folder_entry ? 1u : 0u;
-		if (folder_entry)
-		{
-			const uint8_t sep = rt_path_separator();
-			const dd_string separator = ld_string_make(&sep, 1);
-			const dd_string joined_parts[] = {within, name, separator};
-			row->edit_text = joined(b->arena, joined_parts, 3);
-		}
-		else
-		{
-			row->edit_text = joined(b->arena, (const dd_string[]){within, name}, 2);
-			dd_string abs = {0};
-			if (rt_path_join(b->arena, target, name, &abs) == DD_OK) row->path = abs;
-		}
-		if (query.terms.len != 0) add_label_spans(row, &query, name, (dd_string){0}, b->arena);
+		row->kind = RT_QUICK_COMMIT;
+		row->target = (uint32_t)i;
+		row->icon = RT_ICON_BRANCH;
+		row->label = subject.len != 0 ? subject : dd_string_cstr("(No subject)");
+		row->description = hash.len > 10 ? ld_string_sub(detail, 0, detail.len - (hash.len - 10)) : detail;
+		row->score = score;
+		if (typed) add_label_spans(row, &query, subject, names, b->arena);
 	}
-	if (query.terms.len == 0)
-	{
-		for (size_t i = first + 1; i < b->count; ++i)
-		{
-			const rt_draft item = b->rows[i];
-			size_t pos = i;
-			while (pos > first && (item.accept_on_enter > b->rows[pos - 1].accept_on_enter ||
-			                       (item.accept_on_enter == b->rows[pos - 1].accept_on_enter &&
-			                        txt_icmp(item.label, b->rows[pos - 1].label) < 0)))
-			{
-				b->rows[pos] = b->rows[pos - 1];
-				--pos;
-			}
-			b->rows[pos] = item;
-		}
-		// The entry the document is, or is under
-		const dd_string active = active_path();
-		for (size_t i = first; active.len != 0 && b->selected < 0 && i < b->count; ++i)
-		{
-			const rt_draft* row = &b->rows[i];
-			dd_string entry = row->path;
-			if (row->target == 1 && rt_path_join(b->arena, target, row->label, &entry) != DD_OK) continue;
-			if (row->target == 1 ? rt_path_contains(entry, active) : rt_path_compare(entry, active) == 0)
-				b->selected = (int32_t)i;
-		}
-	}
-	else sort_rows(b->rows + first, b->count - first);
-	if (b->selected < 0 && within_any && b->count > 1) b->selected = 1;
-	if (b->count == first)
-		b->message = query.terms.len == 0 ? dd_string_cstr("This folder is empty")
-		                                  : dd_string_cstr("Nothing here matches");
+	if (typed) sort_rows(b->rows + first, b->count - first);
+	if (b->count == 0)
+		b->message = dd_string_cstr(count == 0 ? "No commits have been read" : "No commit listed matches");
 }
 
 // ---- The answer ------------------------------------------------------------------------------------------------------------
@@ -1544,7 +1454,6 @@ static void layout_answer(dd_packer* p, const void* draft)
 			o->length = r->length;
 			o->score = r->score;
 			o->icon = r->icon;
-			o->accept_on_enter = r->accept_on_enter;
 			if (r->span_count != 0)
 				memcpy(dd_packer_records(p, spans), r->spans, r->span_count * sizeof(rt_quick_span));
 		}
@@ -1567,7 +1476,7 @@ static const rt_answer_head* answer_head(void)
 
 // ---- The public contract ----------------------------------------------------------------------------------------------------
 
-dd_status rt_quick_query(rt_address_prefix prefix, dd_string text, dd_string folder, uint32_t query_number)
+dd_status rt_quick_query(rt_address_prefix prefix, dd_string text, uint32_t query_number)
 {
 	rt_quick_state* q = &rt_state()->quick;
 	dd_status status = rt_quick_catalog_refresh();
@@ -1599,7 +1508,7 @@ dd_status rt_quick_query(rt_address_prefix prefix, dd_string text, dd_string fol
 		case RT_PREFIX_DOCUMENT_TEXT: find_rows(&b, text); break;
 		case RT_PREFIX_TEXT: text_rows(&b, text); break;
 		case RT_PREFIX_RECENT_FOLDERS: recent_folder_rows(&b, text); break;
-		case RT_PREFIX_FOLDER_PICK: folder_rows(&b, text, folder); break;
+		case RT_PREFIX_HISTORY: commit_rows(&b, text); break;
 		case RT_PREFIX_FILE:
 		case RT_PREFIX_HELP:
 		case RT_PREFIX_ENTRY: file_rows(&b, text); break;

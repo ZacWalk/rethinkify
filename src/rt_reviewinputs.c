@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -20,6 +20,7 @@
 #include "rt_workspace.h"
 
 #include "libdesktop/sys/listing.h"
+#include "libdesktop/sys/pool.h"
 
 #include <string.h>
 
@@ -176,6 +177,8 @@ typedef struct review_entry
 	dd_string rel;
 	uint32_t code;
 	uint32_t seq;
+	bool has_baseline; // git has a text for it at the repository's rev
+	dd_string baseline;
 } review_entry;
 
 typedef struct review_entries
@@ -200,6 +203,8 @@ static dd_status add_entry(dd_arena* arena, review_entries* list, const dd_strin
 	e->rel = rel;
 	e->code = code;
 	e->seq = (uint32_t)list->count;
+	e->has_baseline = false;
+	e->baseline = (dd_string){0};
 	list->count += 1;
 	return DD_OK;
 }
@@ -374,40 +379,44 @@ typedef struct collect_ctx
 {
 	dd_string root;
 	const dd_block* checkpoint;
+	const dd_block* snapshot;
 	dd_string git;
 	dd_arena* scratch;
-	dd_arena* sink;
-	dd_arena* proc;
+	struct repo_read* reads;
 } collect_ctx;
 
-static dd_status build_candidate(const collect_ctx* ctx, const dd_string repo_path, const dd_string repo_name,
-                                 const dd_string rev, const review_entry* e, rt_review_candidate* c)
+// One repository's part of a collect. The repositories are read at once, so each has its own arenas.
+typedef struct repo_read
 {
-	const dd_string path = join(ctx->scratch, repo_path, separator_of(repo_path), e->rel);
+	const snapshot_repo* record;
+	dd_string path;
+	dd_string name;
+	dd_string rev;
+	dd_arena work; // keeps the entries and their baselines until the candidates are built
+	dd_arena sink;
+	dd_arena proc;
+	review_entries list;
+	dd_status status;
+} repo_read;
+
+static dd_status build_candidate(const collect_ctx* ctx, const repo_read* r, const review_entry* e,
+                                 rt_review_candidate* c)
+{
+	const dd_string path = join(ctx->scratch, r->path, separator_of(r->path), e->rel);
 	if (path.len == 0) return DD_NO_MEMORY;
 	memset(c, 0, sizeof *c);
 	c->path = path;
 	c->rel_path = relative_to(ctx->scratch, ctx->root, path);
-	c->repo_name = repo_name;
+	c->repo_name = r->name;
 	c->code = e->code;
 	dd_string baseline = ld_string_make(NULL, 0);
 	dd_string kept_text = ld_string_make(NULL, 0);
-	bool existed;
-	if (rt_review_kept_text(ctx->checkpoint, path, &kept_text, &existed))
+	bool existed = e->has_baseline;
+	if (!rt_review_kept_text(ctx->checkpoint, path, &kept_text, &existed)) kept_text = e->baseline;
+	if (existed)
 	{
-		if (existed)
-		{
-			baseline = kept_text.len == 0 ? ld_string_make(NULL, 0) : dd_arena_string(ctx->scratch, kept_text);
-			if (kept_text.len != 0 && baseline.p == NULL)
-			{
-				return DD_NO_MEMORY;
-			}
-			c->has_baseline = true;
-		}
-	}
-	else if (e->code != 'A' && e->code != 'U' &&
-	         read_baseline(ctx->git, repo_path, e->rel, rev, ctx->scratch, ctx->sink, ctx->proc, &baseline))
-	{
+		baseline = kept_text.len == 0 ? ld_string_make(NULL, 0) : dd_arena_string(ctx->scratch, kept_text);
+		if (kept_text.len != 0 && baseline.p == NULL) return DD_NO_MEMORY;
 		c->has_baseline = true;
 	}
 	c->baseline = baseline;
@@ -433,28 +442,118 @@ static void committed_line(void* ctx, const dd_string line)
 }
 
 // Adds the files the commits since rev changed. A rev git no longer has names none: the working tree's changes still show.
-static dd_status add_committed(const collect_ctx* ctx, dd_arena* work, const dd_string repo, const dd_string rev,
-                               review_entries* list)
+static dd_status add_committed(const collect_ctx* ctx, repo_read* r)
 {
 	if (ctx->git.len == 0) return DD_OK;
-	const dd_arena_mark mark = dd_arena_save(ctx->proc);
+	const dd_arena_mark mark = dd_arena_save(&r->proc);
 	dd_slice_string args = {0};
-	committed_ctx lines = {work, list, DD_OK};
-	if (rt_git_committed_arguments(repo, rev, ctx->proc, &args) == DD_OK)
+	committed_ctx lines = {&r->work, &r->list, DD_OK};
+	if (rt_git_committed_arguments(r->path, r->rev, &r->proc, &args) == DD_OK)
 	{
 		const rt_proc_request request = {.program = ctx->git,
 		                                 .args = ld_view_string_make(args.p, args.len),
-		                                 .folder = repo,
+		                                 .folder = r->path,
 		                                 .on_line = committed_line,
 		                                 .ctx = &lines,
 		                                 .timeout_ms = RT_REVIEW_GIT_TIMEOUT_MS};
 		const rt_seams* seams = rt_seams_get();
 		int32_t code = -1;
 		dd_error error = {0};
-		(void)seams->run_process(seams->ctx, &request, ctx->proc, &code, &error);
+		(void)seams->run_process(seams->ctx, &request, &r->proc, &code, &error);
 	}
-	dd_arena_restore(ctx->proc, mark);
+	dd_arena_restore(&r->proc, mark);
 	return lines.status;
+}
+
+// Lists the paths of one repository: its status, the files below its untracked folders, those the commits since the checkpoint
+// changed and those the checkpoint kept, each once, in path order.
+static dd_status list_paths(const collect_ctx* ctx, repo_read* r)
+{
+	const dd_block* snapshot = ctx->snapshot;
+	size_t file_count = 0;
+	const dd_ref* files = dd_block_array(snapshot, r->record->files, sizeof(dd_ref), _Alignof(dd_ref), &file_count);
+	size_t code_count = 0;
+	const uint32_t* codes = dd_block_array(snapshot, r->record->codes, sizeof(uint32_t), _Alignof(uint32_t),
+	                                       &code_count);
+	size_t kept_count = 0;
+	const dd_ref* kept = dd_block_array(snapshot, r->record->kept, sizeof(dd_ref), _Alignof(dd_ref), &kept_count);
+
+	dd_status status = DD_OK;
+	size_t untracked = RT_REVIEW_UNTRACKED_MAX;
+	for (size_t i = 0; status == DD_OK && i < file_count && i < code_count; ++i)
+	{
+		const dd_string path = dd_block_string(snapshot, files[i]);
+		if (path.len == 0) continue;
+		if (path.p[path.len - 1] == '/')
+			status = expand_untracked(&r->work, &r->proc, r->path, path, &r->list, &untracked);
+		else status = add_entry(&r->work, &r->list, path, codes[i]);
+	}
+	if (status == DD_OK && r->record->moved != 0) status = add_committed(ctx, r);
+	for (size_t i = 0; status == DD_OK && i < kept_count; ++i)
+		status = add_entry(&r->work, &r->list, dd_block_string(snapshot, kept[i]), ' ');
+	if (status != DD_OK || r->list.count == 0) return status;
+
+	// The first one added keeps its letter
+	review_entry* items = r->list.items;
+	rt_sort(items, r->list.count, sizeof *items, compare_entries);
+	size_t n = 1;
+	for (size_t i = 1; i < r->list.count; ++i)
+		if (!same(items[i].rel, items[n - 1].rel)) items[n++] = items[i];
+	r->list.count = n;
+	return DD_OK;
+}
+
+static void list_task(void* ctx, const size_t index, const uint32_t participant)
+{
+	(void)participant;
+	const collect_ctx* c = ctx;
+	repo_read* r = &c->reads[index];
+	r->status = list_paths(c, r);
+}
+
+// Reads the baselines git holds for a repository's entries, all with one process. A path it cannot be asked for that way, or a
+// failed run, falls back to a process a file.
+static dd_status read_baselines(const collect_ctx* ctx, repo_read* r)
+{
+	const size_t count = r->list.count;
+	rt_git_blob* blobs = dd_arena_array(&r->work, count, sizeof *blobs, _Alignof(rt_git_blob));
+	review_entry** wanted = dd_arena_array(&r->work, count, sizeof *wanted, _Alignof(review_entry*));
+	if (count != 0 && (blobs == NULL || wanted == NULL)) return DD_NO_MEMORY;
+	size_t n = 0;
+	for (size_t i = 0; i < count; ++i)
+	{
+		review_entry* e = &r->list.items[i];
+		if (e->code == 'A' || e->code == 'U') continue;
+		const dd_arena_mark mark = dd_arena_save(&r->proc);
+		const dd_string path = join(&r->proc, r->path, separator_of(r->path), e->rel);
+		dd_string kept = {0};
+		bool existed = false;
+		const bool in_checkpoint = rt_review_kept_text(ctx->checkpoint, path, &kept, &existed);
+		dd_arena_restore(&r->proc, mark);
+		if (in_checkpoint) continue;
+		wanted[n] = e;
+		blobs[n++].path = e->rel;
+	}
+	if (n == 0 || ctx->git.len == 0) return DD_OK;
+	const dd_status status = rt_git_read_blobs(ctx->git, r->path, r->rev, blobs, n, &r->work, &r->proc);
+	if (status == DD_NO_MEMORY) return status;
+	for (size_t i = 0; i < n; ++i)
+	{
+		wanted[i]->has_baseline = blobs[i].found;
+		wanted[i]->baseline = blobs[i].text;
+		if (status != DD_OK)
+			wanted[i]->has_baseline = read_baseline(ctx->git, r->path, wanted[i]->rel, r->rev, &r->work, &r->sink,
+			                                        &r->proc, &wanted[i]->baseline);
+	}
+	return DD_OK;
+}
+
+static void baselines_task(void* ctx, const size_t index, const uint32_t participant)
+{
+	(void)participant;
+	const collect_ctx* c = ctx;
+	repo_read* r = &c->reads[index];
+	r->status = read_baselines(c, r);
 }
 
 // The status paths of repository repo, with their letters, from its last status run.
@@ -561,25 +660,10 @@ dd_status rt_reviewinputs_collect(const dd_block* snapshot, const dd_block* chec
 {
 	memset(out, 0, sizeof *out);
 	const snapshot_head* head = (const snapshot_head*)snapshot;
-	collect_ctx ctx;
-	memset(&ctx, 0, sizeof ctx);
-	ctx.checkpoint = checkpoint;
-	ctx.scratch = scratch;
-	dd_arena work;
-	dd_arena listing;
-	dd_arena proc;
-	dd_arena sink;
-	dd_arena_init_growable(&work, rt_alloc(), RT_REVIEW_CHUNK);
-	dd_arena_init_growable(&listing, rt_alloc(), RT_REVIEW_CHUNK);
-	dd_arena_init_growable(&proc, rt_alloc(), RT_REVIEW_CHUNK);
-	dd_arena_init_growable(&sink, rt_alloc(), RT_REVIEW_CHUNK);
-	ctx.sink = &sink;
-	ctx.proc = &proc;
-
-	dd_status status = DD_OK;
 	size_t repo_count = 0;
 	const snapshot_repo* repos = dd_block_array(snapshot, head->repos, sizeof *repos, _Alignof(snapshot_repo),
 	                                            &repo_count);
+	collect_ctx ctx = {.checkpoint = checkpoint, .snapshot = snapshot, .scratch = scratch};
 	if (repo_count != 0)
 	{
 		ctx.root = dd_block_string(snapshot, repos[0].root);
@@ -587,47 +671,41 @@ dd_status rt_reviewinputs_collect(const dd_block* snapshot, const dd_block* chec
 	}
 	rt_review_candidate* cands = dd_arena_array(scratch, RT_REVIEW_CANDIDATES_MAX, sizeof *cands,
 	                                            _Alignof(rt_review_candidate));
-	if (cands == NULL) status = DD_NO_MEMORY;
-	size_t budget = RT_REVIEW_CANDIDATES_MAX;
-	size_t count = 0;
-	for (size_t i = 0; status == DD_OK && i < repo_count && budget > 0; ++i)
+	ctx.reads = dd_arena_array(scratch, repo_count, sizeof *ctx.reads, _Alignof(repo_read));
+	if (cands == NULL || (repo_count != 0 && ctx.reads == NULL)) return DD_NO_MEMORY;
+	for (size_t i = 0; i < repo_count; ++i)
 	{
-		const snapshot_repo* r = &repos[i];
-		const dd_string repo_path = dd_block_string(snapshot, r->path);
-		const dd_string repo_name = dd_block_string(snapshot, r->name);
-		const dd_string rev = dd_block_string(snapshot, r->rev);
-		size_t file_count = 0;
-		const dd_ref* file_refs = dd_block_array(snapshot, r->files, sizeof(dd_ref), _Alignof(dd_ref), &file_count);
-		size_t code_count = 0;
-		const uint32_t* codes = dd_block_array(snapshot, r->codes, sizeof(uint32_t), _Alignof(uint32_t), &code_count);
-		size_t kept_count = 0;
-		const dd_ref* kept = dd_block_array(snapshot, r->kept, sizeof(dd_ref), _Alignof(dd_ref), &kept_count);
+		repo_read* r = &ctx.reads[i];
+		memset(r, 0, sizeof *r);
+		r->record = &repos[i];
+		r->path = dd_block_string(snapshot, repos[i].path);
+		r->name = dd_block_string(snapshot, repos[i].name);
+		r->rev = dd_block_string(snapshot, repos[i].rev);
+		dd_arena_init_growable(&r->work, rt_alloc(), RT_REVIEW_CHUNK);
+		dd_arena_init_growable(&r->sink, rt_alloc(), RT_REVIEW_CHUNK);
+		dd_arena_init_growable(&r->proc, rt_alloc(), RT_REVIEW_CHUNK);
+	}
 
-		review_entries list;
-		memset(&list, 0, sizeof list);
-		size_t untracked = RT_REVIEW_UNTRACKED_MAX;
-		for (size_t j = 0; status == DD_OK && j < file_count && j < code_count; ++j)
-		{
-			const dd_string path = dd_block_string(snapshot, file_refs[j]);
-			if (path.len == 0) continue;
-			if (path.p[path.len - 1] == '/')
-				status = expand_untracked(&work, &listing, repo_path, path, &list, &untracked);
-			else status = add_entry(&work, &list, path, codes[j]);
-		}
-		if (status == DD_OK && r->moved != 0) status = add_committed(&ctx, &work, repo_path, rev, &list);
-		for (size_t j = 0; status == DD_OK && j < kept_count; ++j)
-			status = add_entry(&work, &list, dd_block_string(snapshot, kept[j]), ' ');
-		if (status != DD_OK || list.count == 0) continue;
-
-		// Each path once, in path order; the first one added keeps its letter
-		rt_sort(list.items, list.count, sizeof *list.items, compare_entries);
-		for (size_t k = 0; status == DD_OK && k < list.count && budget > 0; ++k)
-		{
-			if (k > 0 && same(list.items[k].rel, list.items[k - 1].rel)) continue;
-			budget -= 1;
-			status = build_candidate(&ctx, repo_path, repo_name, rev, &list.items[k], &cands[count]);
-			count += 1;
-		}
+	// The budget is given out in repository order, between the two parts that run at once
+	sys_pool* pool = &rt_state()->jobs.pool;
+	dd_status status = DD_OK;
+	size_t budget = RT_REVIEW_CANDIDATES_MAX;
+	sys_pool_run(pool, list_task, &ctx, repo_count);
+	for (size_t i = 0; status == DD_OK && i < repo_count; ++i)
+	{
+		repo_read* r = &ctx.reads[i];
+		status = r->status;
+		if (r->list.count > budget) r->list.count = budget;
+		budget -= r->list.count;
+	}
+	if (status == DD_OK) sys_pool_run(pool, baselines_task, &ctx, repo_count);
+	size_t count = 0;
+	for (size_t i = 0; status == DD_OK && i < repo_count; ++i)
+	{
+		const repo_read* r = &ctx.reads[i];
+		status = r->status;
+		for (size_t j = 0; status == DD_OK && j < r->list.count; ++j)
+			status = build_candidate(&ctx, r, &r->list.items[j], &cands[count++]);
 	}
 
 	if (status == DD_OK)
@@ -636,9 +714,11 @@ dd_status rt_reviewinputs_collect(const dd_block* snapshot, const dd_block* chec
 		out->candidates = cands;
 		out->count = count;
 	}
-	dd_arena_free(&work);
-	dd_arena_free(&listing);
-	dd_arena_free(&proc);
-	dd_arena_free(&sink);
+	for (size_t i = 0; i < repo_count; ++i)
+	{
+		dd_arena_free(&ctx.reads[i].work);
+		dd_arena_free(&ctx.reads[i].sink);
+		dd_arena_free(&ctx.reads[i].proc);
+	}
 	return status;
 }

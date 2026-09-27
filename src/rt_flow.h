@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -124,7 +124,11 @@ typedef struct rt_flow_state
 	// handled, and the job's own reference is released by the take.
 	rt_input loads[RT_JOB_QUEUE_MAX];
 	bool obsolete[RT_JOB_QUEUE_MAX]; // a save, close or newer disk check superseded this read
-	uint32_t verifying;              // the one manual refresh read in flight; zero for none
+	uint64_t place_key;              // the document whose read an open's place waits for; zero for none
+	int32_t place_line;
+	int32_t place_column;
+	int32_t place_length;
+	uint32_t verifying; // the one manual refresh read in flight; zero for none
 } rt_flow_state;
 
 // Startup opens an explicit folder as the workspace, or an explicit file within the session's containing workspace,

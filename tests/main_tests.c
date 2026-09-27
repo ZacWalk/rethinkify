@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -158,6 +158,7 @@ static void should_answer_with_the_button_id(rt_test_run* run)
 	rt_main_answer(RT_ANSWER_YES);
 	rt_test_expect_equal_size(run, 1, record.count,
 	                          dd_string_cstr("an answer with no question open is given to none"));
+	rt_test_expect_true(run, !rt_state()->address.open, dd_string_cstr("the keyboard does not go to the address box"));
 	close_offscreen();
 }
 

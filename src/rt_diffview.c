@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -30,7 +30,8 @@ typedef struct diffview_cache
 	const rt_changes_model* bound_model;
 	uint64_t key; // the file the bound rows are of
 	uint32_t generation;
-	bool kept; // the next model is the same file's: its rows show where these did
+	bool reveal; // a step put the cursor on a change: it is scrolled to even when the cursor's row is the same
+	bool kept;   // the next model is the same file's: its rows show where these did
 	ui_scroll_point kept_offset;
 	int32_t kept_line;
 	size_t kept_change;
@@ -174,6 +175,21 @@ static size_t map_row(const ui_diff_state* st, size_t row, bool to_model, size_t
 	return RT_DIFF_NO_CHANGE;
 }
 
+// The hunk the shown row is in, counted from one as the control counts it: it marks that change's rows.
+static uint32_t hunk_at(const ui_diff_state* st, size_t row)
+{
+	size_t shown = 0;
+	for (uint32_t i = 0; i < st->diff.hunk_count; ++i)
+	{
+		const ui_hunk* h = &st->diff.hunks[i];
+		const bool stacked = st->unified != 0 && h->kind != UI_HUNK_SAME;
+		const size_t most = h->left_count > h->right_count ? h->left_count : h->right_count;
+		shown += stacked ? (size_t)h->left_count + h->right_count : most;
+		if (row < shown) return i + 1;
+	}
+	return 0;
+}
+
 // Scrolls to the cursor's row with a few lines about it. What a change takes away has no line to name, so the line before
 // the change is what shows, with the change below it.
 static void reveal_cursor(ui_view* view, uint32_t id)
@@ -243,11 +259,19 @@ void rt_diffview_sync(ui_view* view, uint32_t id)
 		if (dv.kept) st->scroll.offset = dv.kept_offset;
 	}
 	else if (switched && ui_bind_diff(view, id, st->diff) != DD_OK) return;
-	const bool kept = dv.kept;
+	const bool reveal = dv.reveal;
+	const bool kept = dv.kept && !reveal;
 	dv.kept = false;
+	dv.reveal = false;
 	if (app->diff.cursor_row == RT_DIFF_NO_CHANGE) return;
 	const size_t row = map_row(st, app->diff.cursor_row, false, NULL);
-	if (row < st->rows && (switched || st->caret_row != row))
+	const uint32_t hunk = hunk_at(st, row);
+	if (st->hunk != hunk)
+	{
+		st->hunk = hunk;
+		ui_update(view, id);
+	}
+	if (row < st->rows && (switched || reveal || st->caret_row != row))
 	{
 		st->caret_row = (uint32_t)row;
 		st->anchor_row = st->caret_row;
@@ -323,10 +347,17 @@ void rt_diffview_restore(void)
 	if (dv.kept_change < d->change_count) d->current_change = dv.kept_change;
 }
 
+void rt_diffview_reveal_change(void)
+{
+	dv.reveal = true;
+}
+
 void rt_diffview_reveal(int32_t line)
 {
 	dv.kept = false;
+	dv.reveal = true; // newer changes that arrive before the next sync must not put the old scroll back
 	put_cursor(line);
+	rt_state()->diff.current_change = RT_DIFF_NO_CHANGE;
 	ui_view* docs = rt_docview_view();
 	if (line >= 0 && ui_view_shown(docs)) ui_reveal(docs, RT_DOCVIEW_DIFF, (uint64_t)line + 1);
 	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_TITLE);

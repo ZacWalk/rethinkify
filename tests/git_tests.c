@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -226,6 +226,68 @@ static void should_read_literal_commit_changes(rt_test_run* run)
 	rt_seams_set(&saved);
 }
 
+// Answers git cat-file --batch: a file, one the revision lacks, a submodule and an empty file.
+static dd_status batch_process(void* ctx, const rt_proc_request* request, dd_arena* scratch, int32_t* code,
+                               dd_error* error)
+{
+	(void)scratch;
+	(void)error;
+	browser_fake* fake = ctx;
+	++fake->calls;
+	*code = 0;
+	rt_test_expect_true(fake->run, has_arg(request, "--no-optional-locks") && has_arg(request, "cat-file") &&
+	                                  has_arg(request, "--batch"), dd_string_cstr("one read-only batch"));
+	rt_test_expect_equal_string(fake->run, dd_string_cstr("HEAD:a b.c\nHEAD:gone.c\nHEAD:module\nHEAD:empty.c\n"),
+	                            request->input, dd_string_cstr("the names are asked for one to a line"));
+#define OBJECT "0123456789abcdef0123456789abcdef01234567"
+	static const char answer[] = OBJECT " blob 12\none\r\n\r\nthree\n"
+	                             "HEAD:gone.c missing\n" OBJECT " submodule\n" OBJECT " blob 0\n\n";
+#undef OBJECT
+	const size_t len = fake->cancel ? 45 : sizeof answer - 1;
+	request->on_output(request->ctx, dd_view_u8_make((const uint8_t*)answer, len));
+	return DD_OK;
+}
+
+static void should_read_many_files_with_one_git_process(rt_test_run* run)
+{
+	browser_fake fake = {.run = run};
+	const rt_seams saved = *rt_seams_get();
+	rt_seams seams = saved;
+	seams.ctx = &fake;
+	seams.run_process = batch_process;
+	rt_seams_set(&seams);
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, rt_alloc(), 4096);
+	const dd_string git = dd_string_cstr("git");
+	const dd_string repo = dd_string_cstr("repo-a");
+	const dd_string head = dd_string_cstr("HEAD");
+	rt_git_blob blobs[] = {
+		{.path = DD_STR("a b.c")}, {.path = DD_STR("gone.c")}, {.path = DD_STR("module")}, {.path = DD_STR("empty.c")}};
+	rt_test_expect_true(run, rt_git_read_blobs(git, repo, head, blobs, 4, rt_test_arena(run), &scratch) == DD_OK &&
+	                             fake.calls == 1, dd_string_cstr("four files, one process"));
+	rt_test_expect_equal_string(run, dd_string_cstr("one\n\nthree\n"), blobs[0].text,
+	                            dd_string_cstr("every line ends in a line feed alone"));
+	rt_test_expect_true(run, blobs[0].found && !blobs[1].found && !blobs[2].found && blobs[3].found &&
+	                             blobs[3].text.len == 0,
+	                    dd_string_cstr("each answer goes to the file it was asked for"));
+
+	fake.cancel = true;
+	rt_test_expect_true(run, rt_git_read_blobs(git, repo, head, blobs, 4, rt_test_arena(run), &scratch) == DD_IO &&
+	                             !blobs[0].found && !blobs[3].found,
+	                    dd_string_cstr("an answer cut short finds nothing"));
+	blobs[1].path = dd_string_cstr("two\nnames.c");
+	rt_test_expect_true(run, rt_git_read_blobs(git, repo, head, blobs, 4, rt_test_arena(run), &scratch) ==
+	                             DD_INVALID_ARGUMENT && fake.calls == 2,
+	                    dd_string_cstr("a name that holds a line break is not asked for"));
+	dd_arena_free(&scratch);
+	rt_seams_set(&saved);
+}
+
+static void should_read_many_files_with_one_git_process_case(dd_test* t)
+{
+	rt_test_case(t, should_read_many_files_with_one_git_process);
+}
+
 static void should_merge_repository_timelines_case(dd_test* t)
 {
 	rt_test_case(t, should_merge_repository_timelines);
@@ -247,6 +309,7 @@ static void should_compare_line_endings_only_for_a_windows_drive_under_wsl_case(
 }
 
 static const dd_test_case cases[] = {
+	{"should_read_many_files_with_one_git_process", should_read_many_files_with_one_git_process_case},
 	{"should_merge_repository_timelines", should_merge_repository_timelines_case},
 	{"should_read_literal_commit_changes", should_read_literal_commit_changes_case},
 	{"should_build_the_argument_lists_byte_for_byte", should_build_the_argument_lists_byte_for_byte_case},

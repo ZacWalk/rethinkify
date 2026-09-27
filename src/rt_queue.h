@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -51,9 +51,18 @@ bool rt_queue_has_target(void);
 // is no file to mark, or the mark is refused (which it says).
 bool rt_queue_mark_reviewed_next(void);
 
+// Goes to the next (forward) or previous change: in the file shown, and past its last or first one in the next or previous
+// changed file, wrapping round the queue. From the source of a changed file, to the change nearest the line being read. The
+// change is scrolled to and has the keyboard. False when nothing changed, which it says.
+bool rt_queue_step_change(bool forward);
+
 // Goes to the next (forward) or previous changed file in the queue's order, wrapping, and shows its changes (the editor
-// when they cannot be shown). From the first or the last when the file shown is not an entry. False when nothing changed,
+// when they cannot be shown), at the first one. From the first or the last when the file shown is not an entry. False when nothing changed,
 // which it says.
 bool rt_queue_step_changed_file(bool forward);
+
+// Where the file shown is among the changed files, in the order rt_queue_step_changed_file goes: *at is its place from 1,
+// or 0 when it has not changed, and *count how many have.
+void rt_queue_changed_position(size_t* at, size_t* count);
 
 #endif

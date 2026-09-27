@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -626,9 +626,40 @@ static void should_mark_the_file_shown_reviewed_and_go_to_the_next(rt_test_run* 
 	reset_steps();
 }
 
+// What changed can be stepped through from the start, before any file is open.
+static void should_offer_the_next_change_with_no_document_open(rt_test_run* run)
+{
+	reset_steps();
+	(void)rt_cmd_refresh();
+	rt_test_expect_true(run, !rt_cmd_enabled(RT_CMD_GIT_NEXT_CHANGE) && !rt_cmd_enabled(RT_CMD_GIT_PREVIOUS_CHANGE),
+	                    dd_string_cstr("nothing changed, nothing to step to"));
+	dd_string path;
+	if (!rt_test_file(run, dd_string_cstr("a.c"), &path)) return;
+	rev_entry entry = make_entry(dd_string_cstr("a.c"), path, 1);
+	step_review sr;
+	if (step_review_begin(run, &entry, 1, &sr))
+	{
+		(void)rt_cmd_refresh();
+		rt_test_expect_true(run, rt_cmd_enabled(RT_CMD_GIT_NEXT_CHANGE) && rt_cmd_enabled(RT_CMD_GIT_PREVIOUS_CHANGE),
+		                    dd_string_cstr("a file changed, and none is open"));
+		step_review_end(&sr);
+	}
+	(void)rt_cmd_refresh();
+	reset_steps();
+}
+
+static void should_offer_the_next_change_with_no_document_open_case(dd_test* t)
+{
+	rt_test_case(t, should_offer_the_next_change_with_no_document_open);
+}
+
 static void should_step_through_the_changed_files_in_the_queue_order(rt_test_run* run)
 {
 	reset_steps();
+	size_t at = 1;
+	size_t count = 1;
+	rt_queue_changed_position(&at, &count);
+	rt_test_expect_true(run, at == 0 && count == 0, dd_string_cstr("no position when nothing changed"));
 	rt_test_expect_true(run, !rt_queue_step_changed_file(true), dd_string_cstr("no step when nothing changed"));
 	rt_test_expect_equal_string(run, dd_string_cstr("Nothing has changed."), rt_chrome_message(),
 	                            dd_string_cstr("and the status line says so"));
@@ -651,12 +682,16 @@ static void should_step_through_the_changed_files_in_the_queue_order(rt_test_run
 	}
 
 	// With no git repository the changes cannot be shown, and each file opens in the editor
+	rt_queue_changed_position(&at, &count);
+	rt_test_expect_true(run, at == 2 && count == 3, dd_string_cstr("w is the second of the three"));
 	rt_test_expect_true(run, rt_queue_step_changed_file(true), dd_string_cstr("a step from w"));
 	rt_test_expect_equal_string(run, t_path, active_path(), dd_string_cstr("w is followed by t"));
 	rt_test_expect_true(run, rt_queue_step_changed_file(true), dd_string_cstr("a step from t"));
 	rt_test_expect_equal_string(run, s_path, active_path(), dd_string_cstr("t wraps to s"));
 	rt_test_expect_true(run, rt_queue_step_changed_file(false), dd_string_cstr("a step back from s"));
 	rt_test_expect_equal_string(run, t_path, active_path(), dd_string_cstr("s wraps back to t"));
+	rt_queue_changed_position(&at, &count);
+	rt_test_expect_true(run, at == 3 && count == 3, dd_string_cstr("t is the last of the three"));
 
 	step_review_end(&sr);
 	reset_steps();
@@ -718,6 +753,7 @@ static void should_step_through_the_changed_files_in_the_queue_order_case(dd_tes
 }
 
 static const dd_test_case cases[] = {
+	{"should_offer_the_next_change_with_no_document_open", should_offer_the_next_change_with_no_document_open_case},
 	{"should_quote_open_document_edits_in_a_note", should_quote_open_document_edits_in_a_note_case},
 	{"should_write_the_prompt_for_notes", should_write_the_prompt_for_notes_case},
 	{"should_count_the_lines_a_change_adds_and_removes", should_count_the_lines_a_change_adds_and_removes_case},

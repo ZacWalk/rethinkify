@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -31,14 +31,31 @@ static void deliver(void* ctx, sys_stream stream, dd_view_u8 line)
 	if (callback != NULL) callback(lines->request->ctx, ld_string_make(line.p, line.len));
 }
 
+// Runs the program with the request's input, and hands over all it wrote at once.
+static dd_status run_whole(const rt_proc_request* request, const sys_process_options options, dd_arena* scratch,
+                           int32_t* exit_code, dd_error* error)
+{
+	dd_pack pack = dd_pack_alloc(rt_alloc());
+	const dd_block* capture = NULL;
+	const uint32_t timeout = request->timeout_ms == 0 ? SYS_WAIT_INFINITE : request->timeout_ms;
+	const dd_status status = sys_process_capture(options, dd_string_bytes(request->input), timeout, scratch, &pack,
+	                                             &capture, error);
+	if (status != DD_OK) return status;
+	*exit_code = (int32_t)sys_capture_exit_code(capture);
+	request->on_output(request->ctx, sys_capture_out(capture));
+	rt_block_free(capture);
+	return DD_OK;
+}
+
 static dd_status run(const rt_proc_request* request, dd_arena* scratch, int32_t* exit_code, dd_error* error)
 {
 	const size_t argc = request->args.len + 1;
 	dd_string* argv = dd_arena_array(scratch, argc, sizeof *argv, _Alignof(dd_string));
-	uint8_t* storage = dd_arena_alloc_uninit(scratch, RT_PROC_STORAGE, 1);
+	const bool whole = request->on_output != NULL;
+	uint8_t* storage = whole ? NULL : dd_arena_alloc_uninit(scratch, RT_PROC_STORAGE, 1);
 	dd_view_string environment = {NULL, 0};
-	const dd_status prepared = argv == NULL || storage == NULL ? DD_NO_MEMORY
-	                                                           : rt_proc_environment(scratch, &environment);
+	const dd_status prepared = argv == NULL || (!whole && storage == NULL) ? DD_NO_MEMORY
+	                                                                       : rt_proc_environment(scratch, &environment);
 	if (prepared != DD_OK)
 	{
 		if (error != NULL)
@@ -56,9 +73,10 @@ static dd_status run(const rt_proc_request* request, dd_arena* scratch, int32_t*
 	options.argv = ld_view_string_make(argv, argc);
 	options.working_dir = request->folder;
 	options.environment = environment;
-	options.async_output = true;
 	options.no_window = true;
 	options.kill_tree = true;
+	if (whole) return run_whole(request, options, scratch, exit_code, error);
+	options.async_output = true;
 
 	proc_lines lines = {request};
 	uint32_t code = 0;

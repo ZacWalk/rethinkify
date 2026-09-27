@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -102,6 +102,18 @@ static void resize_bars(rt_test_run* run, ui_window* w, int32_t width)
 	(void)ui_window_frame(w, rt_test_arena(run), &frame);
 }
 
+// Whether the bar on both sides of the title's controls drags the window.
+static bool drags_from_both_sides(ui_window* w, const rt_title_view* title)
+{
+	const ld_rectf icon = title->icon.control.bounds;
+	const ld_rectf menu = title->compact_view.control.bounds.width > 0 ? title->compact_view.control.bounds
+	                      : title->mode.control.bounds.width > 0       ? title->mode.control.bounds
+	                                                                   : title->menu.control.bounds;
+	const ld_point left = {(int32_t)(icon.x + icon.width) + 24, 24};
+	const ld_point right = {(int32_t)menu.x - 24, 24};
+	return ui_window_hit(w, left) == UI_HIT_CAPTION && ui_window_hit(w, right) == UI_HIT_CAPTION;
+}
+
 static void should_fit_the_bars_without_losing_the_active_input(rt_test_run* run)
 {
 	dd_test* t = rt_test_of(run);
@@ -144,10 +156,14 @@ static void should_fit_the_bars_without_losing_the_active_input(rt_test_run* run
 		DD_EXPECT(t, ui_set_text(&title->view, RT_TITLE_ADDRESS, dd_string_cstr("needle")) == DD_OK);
 		resize_bars(run, w, 1280);
 		DD_EXPECT(t, ui_focus(&title->view, RT_TITLE_ADDRESS));
-		DD_EXPECT(t, title->folder.control.bounds.width > 0 && title->mode.control.bounds.width > 0);
+		DD_EXPECT(t, title->up.control.bounds.width > 0 && title->mode.control.bounds.width > 0);
+		DD_EXPECT(t, title->address.control.bounds.width == 420 && drags_from_both_sides(w, title));
+		DD_EXPECT(t, status->folder.control.bounds.width > 0 && status->folder.control.bounds.x == 12);
+		resize_bars(run, w, 760);
+		DD_EXPECT(t, drags_from_both_sides(w, title));
 		resize_bars(run, w, 480);
 		DD_EXPECT(t, title->view.focus == RT_TITLE_ADDRESS && title->address.control.bounds.width > 0);
-		DD_EXPECT(t, title->folder_icon.control.bounds.width > 0 && title->back.control.bounds.width > 0);
+		DD_EXPECT(t, drags_from_both_sides(w, title) && title->back.control.bounds.width > 0);
 		DD_EXPECT(t, title->forward.control.bounds.width == 0 && title->new_version.control.bounds.width == 0);
 		DD_EXPECT(t, title->compact_view.control.bounds.width > 0 && title->menu.control.bounds.width > 0);
 		DD_EXPECT(t, title->close.control.bounds.x + title->close.control.bounds.width <= 480);
@@ -155,6 +171,7 @@ static void should_fit_the_bars_without_losing_the_active_input(rt_test_run* run
 		DD_EXPECT(t, status->message.control.bounds.width >= 200 && status->compact_mode.control.bounds.width > 0);
 		resize_bars(run, w, 380);
 		DD_EXPECT(t, title->address.control.bounds.width >= 80 && title->view.focus == RT_TITLE_ADDRESS);
+		DD_EXPECT(t, drags_from_both_sides(w, title));
 		resize_bars(run, w, 1280);
 		DD_EXPECT(t, title->view.focus == RT_TITLE_ADDRESS && title->forward.control.bounds.width > 0);
 		rt_test_expect_equal_string(run, dd_string_cstr("needle"), dd_string_cstr(title->address_text),
@@ -165,16 +182,16 @@ static void should_fit_the_bars_without_losing_the_active_input(rt_test_run* run
 		state->address.open = false;
 		rt_chrome_sync_title();
 		resize_bars(run, w, 1280);
-		const ld_rectf search = title->search.control.bounds;
-		DD_EXPECT(t, search.width > 0 && ui_window_hit(w, middle) == UI_HIT_CLIENT);
+		DD_EXPECT(t, ui_window_hit(w, middle) == UI_HIT_CLIENT && drags_from_both_sides(w, title));
+		rt_test_expect_equal_string(run, dd_string_cstr("bars.c"), dd_string_cstr(title->address_text),
+		                            dd_string_cstr("the closed box shows the document"));
 		DD_EXPECT(t, ui_window_hit(w, (ld_point){640, 2}) == UI_HIT_CAPTION);
-		const ld_rectf crumbs = title->crumbs.control.bounds;
-		DD_EXPECT(t, crumbs.width > 0 && ui_window_hit(w, (ld_point){(int32_t)crumbs.x + 8, 24}) == UI_HIT_CLIENT);
-		DD_EXPECT(t, title->crumbs.count >= 1 && (title->crumb_items[0].flags & UI_CRUMB_DIVIDER) != 0);
 		state->timeline.shown = true;
 		rt_chrome_sync_title();
 		resize_bars(run, w, 1280);
-		DD_EXPECT(t, ui_window_hit(w, middle) == UI_HIT_CAPTION);
+		DD_EXPECT(t, ui_window_hit(w, middle) == UI_HIT_CLIENT && drags_from_both_sides(w, title));
+		rt_test_expect_equal_string(run, dd_string_cstr(""), dd_string_cstr(title->address_text),
+		                            dd_string_cstr("History's closed box shows what it is for"));
 		resize_bars(run, w, 340);
 		DD_EXPECT(t, title->back.control.bounds.width == 0 && title->forward.control.bounds.width == 0);
 		DD_EXPECT(t, title->compact_view.checked && title->compact_view.control.bounds.width > 0);

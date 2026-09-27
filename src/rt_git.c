@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -14,6 +14,7 @@
 #include "rt_util.h"
 #include "rt_workspace.h"
 
+#include "libdesktop/sys/pool.h"
 #include "libdesktop/sys/program.h"
 #include "libdesktop/sys/system.h"
 
@@ -147,6 +148,15 @@ dd_status rt_git_show_arguments(const dd_string repo, const dd_string path, cons
 	spec.p[rev.len] = ':';
 	memcpy(spec.p + rev.len + 1, path.p, path.len);
 	arg_add(&a, ld_string_make(spec.p, spec.len));
+	return finish_args(&a, args);
+}
+
+dd_status rt_git_batch_arguments(const dd_string repo, dd_arena* arena, dd_slice_string* args)
+{
+	arglist a = {arena, NULL, 0, 0, DD_OK};
+	read_only_prefix(&a, repo);
+	arg_lit(&a, "cat-file");
+	arg_lit(&a, "--batch");
 	return finish_args(&a, args);
 }
 
@@ -362,6 +372,153 @@ static size_t find_byte(const dd_string s, size_t from, bool (*match)(uint8_t))
 	return s.len;
 }
 
+// ---- Files at a revision ----------------------------------------------------------------------------------------------
+
+enum
+{
+	RT_GIT_BLOBS_TIMEOUT = 60000
+};
+
+typedef struct blobs_read
+{
+	rt_git_blob* blobs;
+	size_t count;
+	dd_arena* arena;
+	dd_status status; // DD_IO until git has answered
+} blobs_read;
+
+// The bytes as text whose lines end in a line feed alone, the last one too, as git's output read a line at a time gives.
+static dd_status blob_text(dd_arena* arena, const dd_string bytes, dd_string* text)
+{
+	*text = (dd_string){0};
+	if (bytes.len == 0) return DD_OK;
+	uint8_t* out = dd_arena_alloc_uninit(arena, bytes.len + 1, 1);
+	if (out == NULL) return DD_NO_MEMORY;
+	size_t n = 0;
+	size_t at = 0;
+	while (at < bytes.len)
+	{
+		const uint8_t* lf = memchr(bytes.p + at, '\n', bytes.len - at);
+		const size_t end = lf != NULL ? (size_t)(lf - bytes.p) : bytes.len;
+		const size_t len = end > at && bytes.p[end - 1] == '\r' ? end - at - 1 : end - at;
+		if (len != 0) memcpy(out + n, bytes.p + at, len);
+		n += len;
+		out[n++] = '\n';
+		at = end + 1;
+	}
+	*text = ld_string_make(out, n);
+	return DD_OK;
+}
+
+// Reads "<object> <type> <size>", the header of an object git has. Anything else, "<name> missing" or "<object> submodule",
+// has no bytes after it.
+static bool blob_header(const dd_string line, bool* blob, size_t* size)
+{
+	const uint8_t* space = memchr(line.p, ' ', line.len);
+	if (space == NULL || !object_id(ld_string_make(line.p, (size_t)(space - line.p)))) return false;
+	const dd_string rest = ld_string_sub(line, (size_t)(space - line.p) + 1, line.len - (size_t)(space - line.p) - 1);
+	const uint8_t* next = rest.len != 0 ? memchr(rest.p, ' ', rest.len) : NULL;
+	if (next == NULL) return false;
+	const size_t type = (size_t)(next - rest.p);
+	uint64_t value = 0;
+	if (!parse_size(ld_string_sub(rest, type + 1, rest.len - type - 1), &value) || value > SIZE_MAX) return false;
+	*blob = dd_string_eq(ld_string_make(rest.p, type), dd_string_cstr("blob"));
+	*size = (size_t)value;
+	return true;
+}
+
+// Takes git's answers, which come in the order the names were asked in.
+static void blobs_output(void* ctx, const dd_view_u8 output)
+{
+	blobs_read* r = ctx;
+	r->status = DD_OK;
+	size_t at = 0;
+	for (size_t i = 0; r->status == DD_OK && i < r->count; ++i)
+	{
+		const uint8_t* lf = at < output.len ? memchr(output.p + at, '\n', output.len - at) : NULL;
+		if (lf == NULL)
+		{
+			r->status = DD_IO;
+			return;
+		}
+		const dd_string line = ld_string_make(output.p + at, (size_t)(lf - (output.p + at)));
+		at += line.len + 1;
+		bool blob = false;
+		size_t size = 0;
+		if (!blob_header(line, &blob, &size)) continue;
+		if (size >= output.len - at)
+		{
+			r->status = DD_IO;
+			return;
+		}
+		if (blob)
+		{
+			r->status = blob_text(r->arena, ld_string_make(output.p + at, size), &r->blobs[i].text);
+			r->blobs[i].found = r->status == DD_OK;
+		}
+		at += size + 1;
+	}
+}
+
+static dd_status read_blobs(const dd_string git, const dd_string repo, const dd_string rev, blobs_read* r,
+                            dd_arena* scratch)
+{
+	size_t total = 0;
+	for (size_t i = 0; i < r->count; ++i)
+	{
+		const dd_string path = r->blobs[i].path;
+		if (path.len == 0 || memchr(path.p, '\n', path.len) != NULL) return DD_INVALID_ARGUMENT;
+		total += rev.len + 1 + path.len + 1;
+	}
+	const dd_slice_u8 names = dd_arena_bytes(scratch, total);
+	if (names.p == NULL) return DD_NO_MEMORY;
+	uint8_t* p = names.p;
+	for (size_t i = 0; i < r->count; ++i)
+	{
+		const dd_string path = r->blobs[i].path;
+		memcpy(p, rev.p, rev.len);
+		p += rev.len;
+		*p++ = ':';
+		memcpy(p, path.p, path.len);
+		p += path.len;
+		*p++ = '\n';
+	}
+	dd_slice_string args = {0};
+	const dd_status built = rt_git_batch_arguments(repo, scratch, &args);
+	if (built != DD_OK) return built;
+	const rt_proc_request request = {.program = git,
+	                                 .args = ld_view_string_make(args.p, args.len),
+	                                 .folder = repo,
+	                                 .ctx = r,
+	                                 .timeout_ms = RT_GIT_BLOBS_TIMEOUT,
+	                                 .input = ld_string_make(names.p, names.len),
+	                                 .on_output = blobs_output};
+	const rt_seams* seams = rt_seams_get();
+	int32_t code = -1;
+	dd_error error = {0};
+	const dd_status status = seams->run_process(seams->ctx, &request, scratch, &code, &error);
+	if (status != DD_OK) return status;
+	return code != 0 ? DD_IO : r->status;
+}
+
+dd_status rt_git_read_blobs(const dd_string git, const dd_string repo, const dd_string rev, rt_git_blob* blobs,
+                            const size_t count, dd_arena* arena, dd_arena* scratch)
+{
+	for (size_t i = 0; i < count; ++i)
+	{
+		blobs[i].text = (dd_string){0};
+		blobs[i].found = false;
+	}
+	if (count == 0) return DD_OK;
+	if (git.len == 0) return DD_NOT_FOUND;
+	blobs_read r = {blobs, count, arena, DD_IO};
+	const dd_arena_mark mark = dd_arena_save(scratch);
+	const dd_status status = read_blobs(git, repo, rev, &r, scratch);
+	dd_arena_restore(scratch, mark);
+	for (size_t i = 0; status != DD_OK && i < count; ++i) blobs[i].found = false;
+	return status;
+}
+
 // ---- History browser ------------------------------------------------------------------------------------------------
 
 enum
@@ -559,6 +716,27 @@ static int32_t cmp_browser_entry(const void* a, const void* b, void* ctx)
 	return x->timestamp > y->timestamp ? -1 : x->timestamp < y->timestamp ? 1 : 0;
 }
 
+typedef struct timeline_reads
+{
+	browser_read* reads;
+	uint32_t limit;
+} timeline_reads;
+
+// Reads one repository's commits. The repositories are read at once: each read is its own process, arena and result.
+static void timeline_read(void* ctx, const size_t index, const uint32_t participant)
+{
+	(void)participant;
+	const timeline_reads* all = ctx;
+	browser_read* d = &all->reads[index];
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, rt_alloc(), RT_GIT_CHUNK);
+	dd_slice_string args;
+	dd_status status = rt_git_timeline_arguments(d->source->path, all->limit, &scratch, &args);
+	if (status == DD_OK) status = browser_run(d, d->source->path, args, timeline_line, &scratch);
+	d->status = status;
+	dd_arena_free(&scratch);
+}
+
 dd_status rt_git_timeline(const rt_git_reader* reader, const rt_git_source* repos, const size_t count,
                           const uint32_t limit, const dd_block** out)
 {
@@ -570,22 +748,40 @@ dd_status rt_git_timeline(const rt_git_reader* reader, const rt_git_source* repo
 	dd_arena_init_growable(&scratch, rt_alloc(), RT_GIT_CHUNK);
 	size_t succeeded = 0;
 	dd_status last_error = DD_OK;
-	for (size_t i = 0; i < count && !browser_stopped(&d); ++i)
+	browser_read* reads = dd_arena_array(&scratch, count, sizeof *reads, _Alignof(browser_read));
+	if (count != 0 && reads == NULL) d.status = DD_NO_MEMORY;
+	const size_t running = browser_stopped(&d) ? 0 : count;
+	for (size_t i = 0; i < running; ++i)
 	{
-		d.source = &repos[i];
-		const size_t before = d.entry_count;
-		dd_slice_string args;
-		d.status = rt_git_timeline_arguments(repos[i].path, limit, &scratch, &args);
-		if (d.status != DD_OK) break;
-		const dd_status status = browser_run(&d, repos[i].path, args, timeline_line, &scratch);
-		if (status == DD_OK) ++succeeded;
-		else
+		reads[i] = (browser_read){.reader = reader, .source = &repos[i]};
+		dd_arena_init_growable(&reads[i].arena, rt_alloc(), RT_GIT_CHUNK);
+	}
+	timeline_reads all = {reads, limit};
+	sys_pool_run(&rt_state()->jobs.pool, timeline_read, &all, running);
+	size_t total = 0;
+	for (size_t i = 0; i < running; ++i)
+	{
+		if (reads[i].status == DD_OK)
 		{
-			// An unborn HEAD or unavailable checkout must not hide the other repositories.
-			d.entry_count = before;
-			last_error = status;
-			if (status == DD_NO_MEMORY || status == DD_CANCELLED) d.status = status;
+			++succeeded;
+			total += reads[i].entry_count;
+			continue;
 		}
+		// An unborn HEAD or unavailable checkout must not hide the other repositories.
+		reads[i].entry_count = 0;
+		last_error = reads[i].status;
+		if (last_error == DD_NO_MEMORY || last_error == DD_CANCELLED) d.status = last_error;
+	}
+	if (d.status == DD_OK && total != 0)
+	{
+		d.entries = dd_arena_array(&d.arena, total, sizeof *d.entries, _Alignof(browser_entry));
+		if (d.entries == NULL) d.status = DD_NO_MEMORY;
+	}
+	for (size_t i = 0; d.status == DD_OK && i < running; ++i)
+	{
+		if (reads[i].entry_count == 0) continue;
+		memcpy(d.entries + d.entry_count, reads[i].entries, reads[i].entry_count * sizeof *d.entries);
+		d.entry_count += reads[i].entry_count;
 	}
 	if (succeeded == 0 && d.status == DD_OK) d.status = last_error;
 	if (!browser_stopped(&d) && d.entry_count > 1)
@@ -597,8 +793,11 @@ dd_status rt_git_timeline(const rt_git_reader* reader, const rt_git_source* repo
 		d.more = d.entry_count > limit;
 		if (d.more) d.entry_count = limit;
 	}
+	// The entries' text lies in the repositories' arenas until it is packed
+	const dd_status status = browser_finish(&d, out);
+	for (size_t i = 0; i < running; ++i) dd_arena_free(&reads[i].arena);
 	dd_arena_free(&scratch);
-	return browser_finish(&d, out);
+	return status;
 }
 
 static void changed_file_line(void* ctx, const dd_string line)

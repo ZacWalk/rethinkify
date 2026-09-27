@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -440,14 +440,16 @@ static void rt_mcp_show_search(void)
 
 static dd_string rt_mcp_keyboard(const rt_app* app)
 {
+	// History covers Code's panes, whose focus is kept for its return.
+	if (app->timeline.shown && app->flow.focus != RT_FOCUS_ADDRESS) return dd_string_cstr("history");
 	switch (app->flow.focus)
 	{
 	case RT_FOCUS_LIST:
 		if (app->flow.mode.search) return dd_string_cstr("search panel");
 		return dd_string_cstr(app->sidebar.tab == RT_TAB_REVIEW ? "review queue" : "folder browser");
 	case RT_FOCUS_ADDRESS: return dd_string_cstr("address box");
-	case RT_FOCUS_DIFF: return dd_string_cstr(app->timeline.shown ? "history" : "changes");
-	case RT_FOCUS_TEXT: return dd_string_cstr(app->timeline.shown ? "history" : "editor");
+	case RT_FOCUS_DIFF: return dd_string_cstr("changes");
+	case RT_FOCUS_TEXT: return dd_string_cstr("editor");
 	}
 	return dd_string_cstr("editor");
 }
@@ -1861,9 +1863,9 @@ static const ui_agent_app rt_mcp_app = {
 	.name = DD_STR("rethinkify"),
 	.version = DD_STR(RETHINKIFY_VERSION),
 	.instructions = DD_STR(
-		"Rethinkify is a fast native code browser and reviewer for C/C++, Rust, C#, TypeScript/JS and Python "
+		"Rethinkify is a fast, simple code browser for C/C++, Rust, C#, TypeScript/JS and Python "
 		"workspaces. Use open, document_read, document_edit, search_files, symbols, references, review, projects, "
-		"git_status and run_command to read code, find what uses it and work through the review queue."),
+		"git_status and run_command to read code, find what uses it and look through the changes an agent made."),
 	.topics = rt_mcp_topics,
 	.topic_count = sizeof rt_mcp_topics / sizeof rt_mcp_topics[0],
 	.tools = rt_mcp_tool_table,

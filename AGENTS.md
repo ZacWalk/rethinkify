@@ -1,7 +1,8 @@
 # Rethinkify
 
-Rethinkify is a native code browser with editing and review tools: C17 (`rt_`) for Windows, Linux and macOS, on libdesktop's
-views, `sys` and `web`. The workspace's shared rules are in [dd's docs](../dd/README.md).
+Rethinkify is a very fast and simple code browser, for reading code and for looking quickly through the changes an AI
+agent proposes. Weigh a feature against [that aim](docs/design.md) before adding it. It is C17 (`rt_`) for Windows,
+Linux and macOS, on libdesktop's views, `sys` and `web`. The workspace's shared rules are in [dd's docs](../dd/README.md).
 
 ## Commands
 

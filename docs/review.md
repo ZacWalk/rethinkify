@@ -1,8 +1,11 @@
 # Reviewing a change
 
-The Review queue lists the files changed since a baseline, shows what changed in each, and keeps track of what you have
-read. The baseline is HEAD, or the checkpoint where one is set. It makes no judgement of the code. How it is built, and
-how much it reads, is in [design.md](design.md#review-checkpoint-and-changes).
+To look through what an agent changed, step through the changes with the arrows in the title bar. The Review queue is for
+keeping track of what you have read, or sending notes back.
+
+The queue lists the files changed since a baseline, and shows what changed in each. The baseline is HEAD, or the
+checkpoint where one is set. It makes no judgement of the code. How it is built, and how much it reads, is in
+[design.md](design.md#review-checkpoint-and-changes).
 
 ## The queue
 
@@ -18,7 +21,8 @@ changes.
 | To | Use |
 | --- | --- |
 | Mark the file shown and go to the next one | Review > Mark Reviewed and Next |
-| Step through the changed files | `Alt+F6`, `Shift+Alt+F6` |
+| Step through the changes, from one file on to the next | The title bar's arrows, or `Alt+F5` and `Shift+Alt+F5` |
+| Step through the changed files | `Alt+F6` and `Shift+Alt+F6` |
 | Attach a note to a line of a saved file | Review > Add Note (`Ctrl+Shift+N`) |
 | Copy the notes, each with its line, as a prompt for an agent | Review > Copy as Prompt |
 

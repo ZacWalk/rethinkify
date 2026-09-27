@@ -2,7 +2,7 @@ set(CPACK_PACKAGE_NAME rethinkify)
 set(CPACK_PACKAGE_VENDOR "Zac Walker")
 set(CPACK_PACKAGE_CONTACT "Zac Walker <181544+ZacWalk@users.noreply.github.com>")
 set(CPACK_PACKAGE_HOMEPAGE_URL "https://rethinkify.com")
-set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "A native reviewer and navigator for AI-written code")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "A fast, simple code browser")
 set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
 # Written to CPack's configuration as they are here, so the quotes in the installer's NSIS code reach it
 set(CPACK_VERBATIM_VARIABLES ON)

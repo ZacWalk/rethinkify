@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -6,7 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Owner: WP3. The title bar and the status bar (app_bars.cpp) as two views: their constant definitions, the sync that
-// writes their blocks from the state, the breadcrumbs' paths, the split ratios and the message line.
+// writes their blocks from the state, the address box's path, the split ratios and the message line.
 
 #include "rt_chrome.h"
 
@@ -22,6 +22,7 @@
 #include "rt_ui.h"
 #include "rt_updates.h"
 
+#include "libdesktop/draw/text.h"
 #include "libdesktop/platform/image.h"
 #include "libdesktop/sys/log.h"
 
@@ -31,12 +32,13 @@
 
 // clang-format off
 static const ui_def title_def[] = {
-	{.kind = UI_ROW, .children = 3, .id = RT_TITLE_BAR, .height = 48, .pad_x = 8, .gap = 12,
+	{.kind = UI_ROW, .children = 4, .id = RT_TITLE_BAR, .height = 48, .pad_x = 8, .gap = 8,
 	 .state = offsetof(rt_title_view, bar), .flags = UI_CAPTION | UI_CHROME},
 	{.kind = UI_PICTURE, .id = RT_TITLE_ICON, .state = offsetof(rt_title_view, icon), .width = 32, .height = 32,
 	 .text = DD_STR("Rethinkify: Recent workspaces"), .flags = UI_NO_FOCUS | UI_TOOLTIP},
-	{.kind = UI_ROW, .children = 3, .grow = 1, .gap = 8},
-	{.kind = UI_ROW, .children = 5, .gap = 4},
+	// The padding is bar that no control covers: it drags the window however narrow the window is.
+	{.kind = UI_COLUMN, .children = 1, .grow = 1, .pad_x = 32},
+	{.kind = UI_ROW, .children = 6, .gap = 4, .align = UI_ALIGN_CENTRE},
 	{.kind = UI_BUTTON, .id = RT_TITLE_NEW_VERSION, .state = offsetof(rt_title_view, new_version), .icon = RT_ICON_LIGHTBULB,
 	 .width = 32, .height = 36, .command = RT_CMD_ID_BASE + RT_CMD_HELP_NEW_VERSION, .style = UI_BUTTON_ICON,
 	 .flags = UI_NO_FOCUS | UI_HIDDEN},
@@ -44,30 +46,23 @@ static const ui_def title_def[] = {
 	 .width = 32, .height = 36, .command = RT_CMD_ID_BASE + RT_CMD_NAV_BACK, .style = UI_BUTTON_ICON, .flags = UI_NO_FOCUS},
 	{.kind = UI_BUTTON, .id = RT_TITLE_FORWARD, .state = offsetof(rt_title_view, forward), .icon = RT_ICON_FORWARD,
 	 .width = 32, .height = 36, .command = RT_CMD_ID_BASE + RT_CMD_NAV_FORWARD, .style = UI_BUTTON_ICON, .flags = UI_NO_FOCUS},
-	{.kind = UI_BUTTON, .id = RT_TITLE_FOLDER, .state = offsetof(rt_title_view, folder), .buffer = offsetof(rt_title_view, folder_text),
-	 .capacity = sizeof(((rt_title_view*)0)->folder_text), .icon = RT_ICON_OPEN_FOLDER, .group = RT_MENU_FOLDER, .style = UI_BUTTON_MENU,
-	 .max_width = 144, .height = 36, .flags = UI_NO_FOCUS},
-	{.kind = UI_BUTTON, .id = RT_TITLE_FOLDER_ICON, .state = offsetof(rt_title_view, folder_icon),
-	 .text = DD_STR("Open Folder"), .icon = RT_ICON_OPEN_FOLDER, .group = RT_MENU_FOLDER, .style = UI_BUTTON_MENU,
-	 .width = 36, .height = 36, .flags = UI_NO_FOCUS | UI_HIDDEN | UI_TOOLTIP | UI_BUTTON_ICON_ONLY},
-	{.kind = UI_SWITCH, .children = 2, .id = RT_TITLE_ADDRESS_SWITCH, .grow = 1, .height = 36,
-	 .state = offsetof(rt_title_view, address_switch)},
-	// The breadcrumbs take what they need and collapse when they must; the search button takes the rest. In History both
-	// are hidden, and the empty bar drags the window.
-	{.kind = UI_DOCK, .children = 2, .gap = 4, .state = offsetof(rt_title_view, crumb_area)},
-	{.kind = UI_BREADCRUMB, .id = RT_TITLE_CRUMBS, .dock = UI_LEFT,
-	 .state = offsetof(rt_title_view, crumbs), .buffer = offsetof(rt_title_view, crumb_line),
-	 .capacity = sizeof(((rt_title_view*)0)->crumb_line), .extra = offsetof(rt_title_view, crumb_items), .extra_capacity = sizeof(((rt_title_view*)0)->crumb_items),
-	 .text = DD_STR("Address")},
-	{.kind = UI_BUTTON, .id = RT_TITLE_SEARCH, .dock = UI_FILL, .state = offsetof(rt_title_view, search),
-	 .text = DD_STR("Go to file"), .icon = RT_ICON_SEARCH, .height = 36,
-	 .command = RT_CMD_ID_BASE + RT_CMD_NAV_QUICK_OPEN, .style = UI_BUTTON_FLAT, .flags = UI_NO_FOCUS},
-	{.kind = UI_ROW, .children = 2, .gap = 8},
-	{.kind = UI_EDIT, .id = RT_TITLE_ADDRESS, .grow = 1, .state = offsetof(rt_title_view, address), .buffer = offsetof(rt_title_view, address_text),
-	 .capacity = sizeof(((rt_title_view*)0)->address_text), .extra = offsetof(rt_title_view, address_undo), .extra_capacity = sizeof(((rt_title_view*)0)->address_undo),
-	 .text = DD_STR("Type here"), .style = UI_EDIT_PICK},
-	{.kind = UI_LABEL, .id = RT_TITLE_HINT, .state = offsetof(rt_title_view, hint), .buffer = offsetof(rt_title_view, hint_text),
-	 .capacity = sizeof(((rt_title_view*)0)->hint_text), .style = UI_TEXT_MUTED, .flags = UI_HIDDEN},
+	{.kind = UI_BUTTON, .id = RT_TITLE_UP, .state = offsetof(rt_title_view, up), .icon = RT_ICON_PREVIOUS,
+	 .width = 32, .height = 36, .command = RT_CMD_ID_BASE + RT_CMD_NAV_PARENT, .style = UI_BUTTON_ICON, .flags = UI_NO_FOCUS},
+	{.kind = UI_EDIT, .id = RT_TITLE_ADDRESS, .width = 420, .height = 36, .grow = 1, .state = offsetof(rt_title_view, address),
+	 .buffer = offsetof(rt_title_view, address_text), .capacity = sizeof(((rt_title_view*)0)->address_text),
+	 .extra = offsetof(rt_title_view, address_undo), .extra_capacity = sizeof(((rt_title_view*)0)->address_undo),
+	 .text = DD_STR("Type to search"), .style = UI_EDIT_PICK},
+	{.kind = UI_ROW, .children = 3, .id = RT_TITLE_CHANGED_GROUP, .gap = 4, .state = offsetof(rt_title_view, changed_group)},
+	// Not icon-only buttons, which have no ground until the pointer is on them: at this width the label gives way to the
+	// arrow, and the ground and border say that it can be pressed.
+	{.kind = UI_BUTTON, .id = RT_TITLE_PREVIOUS_CHANGED, .width = 32, .height = 32, .state = offsetof(rt_title_view, previous_changed),
+	 .icon = RT_ICON_CHEVRON_LEFT, .command = RT_CMD_ID_BASE + RT_CMD_GIT_PREVIOUS_CHANGE, .style = UI_BUTTON_PUSH,
+	 .flags = UI_NO_FOCUS | UI_TOOLTIP},
+	{.kind = UI_LABEL, .id = RT_TITLE_CHANGED, .state = offsetof(rt_title_view, changed), .buffer = offsetof(rt_title_view, changed_text),
+	 .capacity = sizeof(((rt_title_view*)0)->changed_text)},
+	{.kind = UI_BUTTON, .id = RT_TITLE_NEXT_CHANGED, .width = 32, .height = 32, .state = offsetof(rt_title_view, next_changed),
+	 .icon = RT_ICON_CHEVRON_RIGHT, .command = RT_CMD_ID_BASE + RT_CMD_GIT_NEXT_CHANGE, .style = UI_BUTTON_PUSH,
+	 .flags = UI_NO_FOCUS | UI_TOOLTIP},
 	{.kind = UI_ROW, .children = 3, .gap = 4},
 	{.kind = UI_TABS, .children = 2, .id = RT_TITLE_VIEW, .state = offsetof(rt_title_view, mode), .text = DD_STR("Show"),
 	 .height = 32, .style = UI_TABS_SEGMENTED, .flags = UI_NO_FOCUS},
@@ -90,8 +85,11 @@ static const ui_def title_def[] = {
 };
 
 static const ui_def status_def[] = {
-	{.kind = UI_ROW, .children = 5, .id = RT_STATUS_BAR, .height = 36, .pad_x = 12, .gap = 8,
+	{.kind = UI_ROW, .children = 6, .id = RT_STATUS_BAR, .height = 36, .pad_x = 12, .gap = 8,
 	 .state = offsetof(rt_status_view, bar), .flags = UI_CHROME},
+	{.kind = UI_BUTTON, .id = RT_STATUS_FOLDER, .height = 24, .max_width = 200, .state = offsetof(rt_status_view, folder),
+	 .buffer = offsetof(rt_status_view, folder_text), .capacity = sizeof(((rt_status_view*)0)->folder_text),
+	 .icon = RT_ICON_OPEN_FOLDER, .group = RT_MENU_FOLDER, .style = UI_BUTTON_MENU, .flags = UI_NO_FOCUS},
 	{.kind = UI_LABEL, .id = RT_STATUS_REPOSITORY, .state = offsetof(rt_status_view, repository), .buffer = offsetof(rt_status_view, repository_text),
 	 .capacity = sizeof(((rt_status_view*)0)->repository_text), .max_width = 268, .style = UI_TEXT_MUTED, .flags = UI_HIDDEN},
 	{.kind = UI_LABEL, .id = RT_STATUS_MESSAGE, .grow = 1, .state = offsetof(rt_status_view, message), .buffer = offsetof(rt_status_view, message_text),
@@ -117,7 +115,7 @@ static const ui_def status_def[] = {
 };
 // clang-format on
 
-void rt_bar_fit(ui_view* view, float reserved, const rt_bar_part* parts, size_t count)
+float rt_bar_fit(ui_view* view, float reserved, const rt_bar_part* parts, size_t count)
 {
 	float needed = reserved;
 	for (size_t i = 0; i < count; ++i)
@@ -132,11 +130,13 @@ void rt_bar_fit(ui_view* view, float reserved, const rt_bar_part* parts, size_t 
 		ui_show(view, part->full, part->available && !compact);
 		if (part->compact != 0) ui_show(view, part->compact, compact);
 	}
+	return needed;
 }
 
 // Copies text into a buffer of cap bytes, cut to fit, ending in a zero.
 static void put_text(char* out, size_t cap, dd_string text)
 {
+	if (cap == 0) return;
 	const size_t n = text.len < cap - 1 ? text.len : cap - 1;
 	if (n > 0) memcpy(out, text.p, n);
 	out[n] = '\0';
@@ -149,98 +149,40 @@ static dd_string message_text(void)
 	return dd_string_make((const uint8_t*)chrome->message, chrome->message_length);
 }
 
-// The innermost symbol of the document that holds the line being read, from the symbol index. None for a document the
-// index does not know.
-static bool symbol_here(rt_doc* doc, dd_string* name)
+dd_string rt_chrome_place(char* out, size_t cap)
 {
-	uint32_t file = 0;
-	rt_symbol symbol;
-	const dd_string path = doc != NULL ? rt_doc_path(doc) : (dd_string){0};
-	if (path.len == 0 || !rt_index_find_file(path, &file)) return false;
-	const int32_t line = rt_docview_current_line();
-	if (line < 0 || !rt_index_enclosing(file, (uint32_t)line, &symbol)) return false;
-	*name = rt_index_name(symbol.name);
-	return name->len > 0;
-}
-
-// Appends a part of the breadcrumbs: its label, and where the path it names ends in the copy the state keeps.
-static void add_crumb(rt_chrome_state* chrome, dd_string label, size_t end, uint32_t icon)
-{
-	const size_t at = chrome->crumb_count;
-	if (at >= RT_CHROME_CRUMBS) return;
-	ui_crumb_item* item = &chrome->title.crumb_items[at];
-	memset(item, 0, sizeof *item);
-	item->key = (uint64_t)at + 1;
-	item->icon = icon;
-	item->flags = UI_CRUMB_DIVIDER;
-	put_text(item->text, sizeof item->text, label);
-	chrome->crumb_end[at] = end;
-	chrome->crumb_count = at + 1;
-}
-
-// The folders and the file below from, each a part: the text of the path after from, split at its separators.
-static void add_parts(rt_chrome_state* chrome, dd_string path, size_t from)
-{
-	size_t start = from;
-	while (start < path.len)
-	{
-		size_t end = start;
-		while (end < path.len && !rt_path_is_separator(path.p[end])) ++end;
-		if (end > start) add_crumb(chrome, dd_string_make(path.p + start, end - start), end, 0);
-		start = end + 1;
-	}
-}
-
-// The breadcrumbs: the folders below the workspace down to the document, or, for a document outside the workspace, its top
-// folder and the folders below that; then the symbol being read. The folder button beside them names the workspace.
-static void sync_crumbs(rt_chrome_state* chrome)
-{
-	rt_doc* doc = rt_docs_active(&rt_state()->docs);
+	if (cap == 0) return (dd_string){0};
 	const dd_string root = rt_flow_root();
-	const dd_string folder = rt_state()->flow.changes_folder;
-	if (folder.len != 0) doc = NULL;
-	const dd_string path = doc != NULL ? rt_doc_path(doc) : folder;
-	const dd_string source = path.len > 0 ? path : root;
-	chrome->crumb_count = 0;
-	chrome->crumb_path_length = source.len < RT_CHROME_PATH ? source.len : RT_CHROME_PATH;
-	if (chrome->crumb_path_length > 0) memcpy(chrome->crumb_path, source.p, chrome->crumb_path_length);
-	const dd_string text = dd_string_make((const uint8_t*)chrome->crumb_path, chrome->crumb_path_length);
-
-	if (root.len > 0 && (path.len == 0 || rt_path_contains(root, path)))
+	dd_string path = rt_state()->flow.changes_folder;
+	if (path.len == 0)
 	{
-		if (path.len > 0) add_parts(chrome, text, root.len);
+		const rt_doc* doc = rt_docs_active(&rt_state()->docs);
+		if (doc != NULL) path = rt_doc_path(doc);
 	}
-	else if (path.len > 0)
+	if (path.len == 0) path = root;
+	if (root.len > 0 && (rt_path_compare(root, path) == 0 || rt_path_contains(root, path)))
 	{
-		size_t first = 0;
-		while (first < text.len && !rt_path_is_separator(text.p[first])) ++first;
-		const size_t top = first < text.len ? first + 1 : text.len;
-		add_crumb(chrome, dd_string_make(text.p, first), top, RT_ICON_FOLDER);
-		add_parts(chrome, text, top);
+		const dd_string leaf = rt_path_leaf(root);
+		const size_t from = leaf.len > 0 ? (size_t)(leaf.p - root.p) : 0;
+		path = dd_string_make(path.p + from, path.len - from);
 	}
-
-	dd_string symbol = {0};
-	chrome->crumb_symbol = doc != NULL && symbol_here(doc, &symbol);
-	if (chrome->crumb_symbol) add_crumb(chrome, symbol, text.len, RT_ICON_SYMBOL);
-	chrome->crumb_document = doc != NULL && path.len > 0;
-	chrome->title.crumbs.count = (uint32_t)chrome->crumb_count;
+	if (path.len >= cap)
+	{
+		// The end of a path says the most.
+		size_t start = path.len - (cap - 1);
+		while (start < path.len && (path.p[start] & 0xC0) == 0x80) ++start;
+		path = dd_string_make(path.p + start, path.len - start);
+	}
+	put_text(out, cap, path);
+	return dd_string_make((const uint8_t*)out, path.len);
 }
 
-// A part of the breadcrumbs pressed opens its folder in the address box. The document's own part and the symbol's open
-// the symbols instead (app_bars.cpp breadcrumb_pressed).
-static void crumb_pressed(size_t index)
+// The workspace folder's name, as the status bar's button shows it: the whole path for a drive or a share.
+static dd_string folder_name(void)
 {
-	const rt_chrome_state* chrome = &rt_state()->chrome;
-	if (index >= chrome->crumb_count) return;
-	const size_t end = chrome->crumb_end[index];
-	if (chrome->crumb_document && end == chrome->crumb_path_length)
-	{
-		rt_address_open(RT_PREFIX_SYMBOL);
-	}
-	else
-	{
-		rt_address_open_folder(dd_string_make((const uint8_t*)chrome->crumb_path, end));
-	}
+	const dd_string root = rt_flow_root();
+	const dd_string leaf = root.len > 0 ? rt_path_leaf(root) : (dd_string){0};
+	return leaf.len > 0 ? leaf : root;
 }
 
 static void sync_repository(rt_status_view* v, rt_doc* doc)
@@ -253,6 +195,12 @@ static void sync_repository(rt_status_view* v, rt_doc* doc)
 	rt_repo_status status = {0};
 	(void)rt_workspace_repo_status(index, &status);
 	const dd_string detail = status.known ? status.branch : status.error;
+	// The folder button beside it has already said the name.
+	if (detail.len > 0 && dd_string_eq(repo.name, folder_name()))
+	{
+		put_text(v->repository_text, sizeof v->repository_text, detail);
+		return;
+	}
 	if (detail.len == 0) put_text(v->repository_text, sizeof v->repository_text, repo.name);
 	else
 		(void)snprintf(v->repository_text, sizeof v->repository_text, "%.*s  \xC2\xB7  %.*s", (int)repo.name.len,
@@ -276,50 +224,103 @@ void rt_chrome_init(void)
 	          (uint32_t)sizeof chrome->status, "status");
 }
 
-// Below this width the typed text needs the room that the box's hint takes; the status bar says it too.
-#define HINT_WIDTH 900.0f
+enum
+{
+	ADDRESS_WIDTH = 420, // the address box's, in title_def
+	ADDRESS_MIN = 100,   // what the box keeps while the rest of the bar gives way
+	ADDRESS_PAD = 24,    // the box's edges and padding beside its text
+	TITLE_WIDE = 1000,   // a title bar this wide says "12 of 157", a narrower one "12/157"
+};
+
+static float text_width(dd_string text)
+{
+	const float guess = (float)text.len * 7.0f;
+	draw_text_cache* cache = pf_text_cache();
+	if (cache == NULL) return guess;
+	draw_font_desc desc;
+	draw_font font = 0;
+	ld_size size = {0, 0};
+	memset(&desc, 0, sizeof desc);
+	desc.family = dd_string_cstr("sans-serif");
+	desc.size = 14.0f;
+	desc.weight = 400;
+	if (draw_font_make(cache, &desc, &font) != DD_OK ||
+	    draw_text_measure(cache, font, DRAW_TEXT_SINGLE_LINE, text, INT32_MAX, 0, &size) != DD_OK)
+		return guess;
+	return (float)size.width;
+}
+
+// Shows where the reader is in the closed box. A path wider than the room loses its first folders, never the file's name.
+static void show_place(rt_title_view* v, float room)
+{
+	if (rt_state()->address.open) return;
+	char buffer[RT_CHROME_ADDRESS];
+	char shown[RT_CHROME_ADDRESS];
+	// History's panes say which commit and file they show, so its box is empty and says what it is for.
+	dd_string text = rt_state()->timeline.shown ? (dd_string){0} : rt_chrome_place(buffer, sizeof buffer);
+	dd_string rest = text;
+	while (text_width(text) > room)
+	{
+		size_t next = 1;
+		while (next < rest.len && !rt_path_is_separator(rest.p[next])) ++next;
+		if (next >= rest.len) break;
+		rest = dd_string_make(rest.p + next, rest.len - next);
+		const int n = snprintf(shown, sizeof shown, "\xE2\x80\xA6%.*s", (int)rest.len, (const char*)rest.p);
+		if (n < 0 || (size_t)n >= sizeof shown) break;
+		text = dd_string_make((const uint8_t*)shown, (size_t)n);
+	}
+	if (!dd_string_eq(text, dd_string_cstr(v->address_text))) (void)ui_set_text(&v->view, RT_TITLE_ADDRESS, text);
+}
 
 static void fit_title(rt_title_view* v)
 {
-	const bool history = rt_state()->timeline.shown;
-	const float address = rt_state()->address.open ? 260.0f : history ? 0.0f : 200.0f;
+	const bool code = !rt_state()->timeline.shown;
+	const float width = v->view.bounds.width;
 	const float caption = (pf_capabilities() & PF_CAP_DRAWN_CAPTION) != 0 ? 124.0f : 0.0f;
-	// Padding, logo, gaps, main menu and (outside History) Back never compete with the input.
-	const float fixed = 16 + 32 + 24 + 16 + 36 + caption + (history ? 0.0f : 36.0f);
-	// Even below the normal minimum, leave a typing area. Open Folder and History also live in the main menu.
-	const float room = v->view.bounds.width - fixed - (rt_state()->address.open ? 80.0f : 0.0f);
+	// The padding, the logo, the gaps, the bar that drags the window and the menu.
+	const float fixed = 16 + 32 + 24 + 64 + 36 + caption;
+	// In the narrowest window History keeps its switch back to Code, and has no box.
+	const bool box = code || rt_state()->address.open || width - fixed >= 40.0f + (float)ADDRESS_MIN;
+	const float address = box ? (float)ADDRESS_MIN : 0.0f;
+	size_t at = 0;
+	size_t count = 0;
+	if (code) rt_queue_changed_position(&at, &count);
+	else rt_history_position(&at, &count);
+	const bool wide = width >= (float)TITLE_WIDE;
+	if (at > 0) (void)snprintf(v->changed_text, sizeof v->changed_text, wide ? "%zu of %zu" : "%zu/%zu", at, count);
+	else if (count > 0) (void)snprintf(v->changed_text, sizeof v->changed_text, wide ? "%zu changed" : "%zu", count);
+	else if (code ? rt_state()->review.block == NULL : rt_state()->timeline.running != RT_HISTORY_IDLE)
+		put_text(v->changed_text, sizeof v->changed_text, dd_string_cstr("\xE2\x80\xA6"));
+	else put_text(v->changed_text, sizeof v->changed_text, dd_string_cstr(wide ? "No changes" : "0"));
+	// In the order they give way: all of these are in the menus or on the keyboard too.
 	const rt_bar_part parts[] = {
-		{RT_TITLE_FOLDER, RT_TITLE_FOLDER_ICON, 144, 36, room >= 36},
 		{RT_TITLE_NEW_VERSION, 0, 36, 0, rt_updates_available_version().len > 0},
-		{RT_TITLE_FORWARD, 0, 36, 0, !history},
-		{RT_TITLE_VIEW, RT_TITLE_COMPACT_VIEW, 192, 40, room >= 36 + 40},
+		{RT_TITLE_VIEW, RT_TITLE_COMPACT_VIEW, 192, 40, width - fixed >= 40.0f + address},
+		{RT_TITLE_FORWARD, 0, 36, 0, code},
+		{RT_TITLE_CHANGED_GROUP, 0, 80 + (int)text_width(dd_string_cstr(v->changed_text)), 0, rt_cmd_any_git_repo()},
+		{RT_TITLE_UP, 0, 36, 0, code},
+		{RT_TITLE_BACK, 0, 36, 0, code},
 	};
-	ui_show(&v->view, RT_TITLE_BACK, !history);
-	ui_show(&v->view, RT_TITLE_CRUMBS, !history && v->crumbs.count != 0);
-	ui_show(&v->view, RT_TITLE_SEARCH, !history);
-	const dd_string cue = rt_address_cue();
-	const bool hint = cue.len > 0 && v->view.bounds.width >= HINT_WIDTH;
-	if (hint) (void)ui_set_text(&v->view, RT_TITLE_HINT, cue);
-	ui_show(&v->view, RT_TITLE_HINT, hint);
-	rt_bar_fit(&v->view, fixed + address, parts, sizeof parts / sizeof parts[0]);
+	const float needed = rt_bar_fit(&v->view, fixed + address, parts, sizeof parts / sizeof parts[0]);
+	const float room = width - (needed - address);
+	ui_show(&v->view, RT_TITLE_ADDRESS, box);
+	show_place(v, (room < (float)ADDRESS_WIDTH ? room : (float)ADDRESS_WIDTH) - (float)ADDRESS_PAD);
 }
 
 void rt_chrome_sync_title(void)
 {
-	rt_chrome_state* chrome = &rt_state()->chrome;
-	rt_title_view* v = &chrome->title;
-	const dd_string root = rt_flow_root();
-	dd_string name = root.len > 0 ? rt_path_leaf(root) : (dd_string){0};
-	if (name.len == 0) name = root.len > 0 ? root : dd_string_cstr("Open Folder");
-	put_text(v->folder_text, sizeof v->folder_text, name);
+	rt_title_view* v = &rt_state()->chrome.title;
 	const bool history = rt_state()->timeline.shown;
 	v->mode.selected = history ? RT_TITLE_HISTORY : RT_TITLE_CODE;
 	v->compact_view.checked = history ? 1u : 0u;
-	sync_crumbs(chrome);
-	v->address_switch.shown = rt_state()->address.open ? 1u : 0u;
 	if (!ui_view_shown(&v->view)) return;
 	fit_title(v);
 	ui_update(&v->view, 0);
+}
+
+static float width_up_to(float width, float most)
+{
+	return width < most ? width : most;
 }
 
 void rt_chrome_sync_status(void)
@@ -332,10 +333,13 @@ void rt_chrome_sync_status(void)
 	const bool changes = rt_changes_shown();
 	const bool document_controls = doc != NULL && !history && content != RT_VIEW_HEX;
 	const bool editing_text = document_controls && !changes && content == RT_VIEW_EDIT_TEXT;
+	const dd_string folder = folder_name();
+	put_text(v->folder_text, sizeof v->folder_text, folder.len > 0 ? folder : dd_string_cstr("Open Folder"));
 	sync_repository(v, history ? NULL : doc);
 	const dd_string hover = rt_docview_hover_text();
 	put_text(v->message_text, sizeof v->message_text, hover.len == 0 ? message_text() : hover);
-	if (history) put_text(v->message_text, sizeof v->message_text, dd_string_cstr(rt_state()->timeline.message));
+	if (history && !rt_state()->address.open)
+		put_text(v->message_text, sizeof v->message_text, dd_string_cstr(rt_state()->timeline.message));
 	if (doc != NULL)
 	{
 		const txt_location at = txt_buffer_cursor(rt_doc_buffer(doc));
@@ -355,14 +359,20 @@ void rt_chrome_sync_status(void)
 	};
 	put_text(v->changes_text, sizeof v->changes_text, dd_string_cstr(layouts[rt_changes_layout()]));
 	if (!ui_view_shown(&v->view)) return;
+	// Each button's padding, icon and arrow, and the gap after it, beside its text.
+	const float folder_width = width_up_to(72.0f + text_width(dd_string_cstr(v->folder_text)), 208.0f);
+	const float repository_width = width_up_to(8.0f + text_width(dd_string_cstr(v->repository_text)), 276.0f);
+	const float changes_width = width_up_to(48.0f + text_width(dd_string_cstr(v->changes_text)), 220.0f);
 	const rt_bar_part parts[] = {
-		{RT_STATUS_REPOSITORY, 0, 276, 0, v->repository_text[0] != '\0'},
+		{RT_STATUS_REPOSITORY, 0, (int)repository_width, 0, v->repository_text[0] != '\0'},
 		{RT_STATUS_ZOOM, 0, 88, 0, !history && zoom != 100},
 		{RT_STATUS_CURSOR, 0, 174, 0, editing_text},
 		{RT_STATUS_MODES, RT_STATUS_COMPACT_MODE, 200, 32, document_controls},
-		{RT_STATUS_CHANGES, 0, 220, 0, reading && rt_changes_layout_available()},
+		{RT_STATUS_CHANGES, 0, (int)changes_width, 0, reading && rt_changes_layout_available()},
 	};
-	rt_bar_fit(&v->view, 24 + 16 + (v->message_text[0] != '\0' ? 200.0f : 0.0f), parts, sizeof parts / sizeof parts[0]);
+	// The padding, the gaps, the folder and the message.
+	(void)rt_bar_fit(&v->view, 24 + 16 + folder_width + (v->message_text[0] != '\0' ? 200.0f : 0.0f), parts,
+	                 sizeof parts / sizeof parts[0]);
 	ui_update(&v->view, 0);
 }
 
@@ -411,13 +421,9 @@ uint32_t rt_chrome_title_fn(void* app, ui_view* view, const ui_event* e, ui_repl
 		rt_history_show(e->in.value == RT_TITLE_HISTORY);
 		return UI_DONE;
 	}
-	if (e->id == RT_TITLE_ADDRESS || e->id == RT_TITLE_CRUMBS)
+	// The keyboard leaving the bar names no control.
+	if (e->id == RT_TITLE_ADDRESS || (e->type == UI_EV_FOCUS && e->in.value == 0))
 	{
-		if (e->type == UI_EV_SELECT && e->id == RT_TITLE_CRUMBS)
-		{
-			crumb_pressed((size_t)(e->item > 0 ? e->item - 1 : 0));
-			return UI_DONE;
-		}
 		const uint32_t heard = rt_address_event(view, e, reply);
 		if (heard != UI_DEFAULT) return heard;
 	}

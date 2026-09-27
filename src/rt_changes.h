@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -67,6 +67,16 @@ typedef struct rt_changes_run
 	bool used;           // started and not yet taken
 } rt_changes_run;
 
+// The change the cursor goes to when a file's changes arrive.
+typedef enum rt_changes_landing
+{
+	RT_CHANGES_LAND_NONE, // the cursor stays where the view puts it
+	RT_CHANGES_LAND_FIRST,
+	RT_CHANGES_LAND_LAST,
+	RT_CHANGES_LAND_AFTER,  // the first change at landing_line or after it, else the last
+	RT_CHANGES_LAND_BEFORE, // the last change that begins before landing_line, else the first
+} rt_changes_landing;
+
 // The Changes state (rt_app.changes): the file, the view's flags, the newest run and the current result. Run n is kept in
 // slot n % RT_JOB_QUEUE_MAX; a slot is reused only after its take, since the job queue bounds the runs not yet taken.
 typedef struct rt_changes_state
@@ -81,11 +91,13 @@ typedef struct rt_changes_state
 	bool against_disk; // the baseline is the disk file (else HEAD or the checkpoint)
 	bool automatic;    // follows the active document, independent of the review checkpoint
 	bool timer;
-	uint64_t revision;   // buffer revision requested for the automatic comparison
-	bool pending;        // the file is not read yet: the run waits for its load
-	uint32_t generation; // the newest run started; zero when none is wanted (Changes is closed)
-	uint32_t started;    // runs accepted so far
-	rt_input model;      // shared by the source gutter and both diff layouts
+	uint64_t revision;          // buffer revision requested for the automatic comparison
+	bool pending;               // the file is not read yet: the run waits for its load
+	rt_changes_landing landing; // where the cursor goes once the shown file's changes arrive
+	int32_t landing_line;       // 0-based, of the working text
+	uint32_t generation;        // the newest run started; zero when none is wanted (Changes is closed)
+	uint32_t started;           // runs accepted so far
+	rt_input model;             // shared by the source gutter and both diff layouts
 	rt_changes_run runs[RT_JOB_QUEUE_MAX];
 } rt_changes_state;
 
@@ -119,6 +131,13 @@ dd_status rt_changes_compute(dd_arena* scratch, dd_arena* proc, const dd_block* 
 // Shows the changes of path against HEAD, the checkpoint, or the disk when against_disk (C++ show_changes and
 // show_disk_changes). A deleted file has an empty right side; otherwise the run starts when the document is read.
 dd_status rt_changes_show(dd_string path, bool against_disk);
+
+// Shows the changes of path against HEAD or the checkpoint, and puts the cursor on the change landing names as soon as they
+// are known, with the keyboard in the comparison. line (0-based) is what AFTER and BEFORE go by.
+dd_status rt_changes_show_at(dd_string path, rt_changes_landing landing, int32_t line);
+
+// True while the shown file's changes are awaited and the cursor has a change to go to.
+bool rt_changes_landing_pending(void);
 bool rt_changes_can_show_git(dd_string path);
 void rt_changes_sync_document(void);
 void rt_changes_timer(void);
@@ -144,10 +163,10 @@ bool rt_changes_layout_available(void);
 // changes.
 dd_status rt_changes_refresh(void);
 
-// Steps the diff's cursor to the next (forward) or previous change of the shown file, wrapping at either end. False when
-// Changes is not shown or the file has no change. The step to the next or previous changed file is the queue's
-// (rt_queue_step_changed_file).
-bool rt_changes_step(bool forward);
+// Steps the diff's cursor to the next (forward) or previous change of the shown file, and gives the diff the keyboard. Past
+// either end it wraps when wrap is set, else it stays and answers false, as it does when Changes is not shown or the file has
+// no change. The step across files is the queue's (rt_queue_step_change).
+bool rt_changes_step(bool forward, bool wrap);
 
 // RT_JOB_CHANGES, on the UI thread, for each delivery oldest first (rt_job_take has released the run's input). A result
 // whose generation is not the newest, or whose Changes is closed, is freed with ld_block_free; the newest becomes the

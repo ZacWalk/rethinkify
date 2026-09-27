@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -61,7 +61,7 @@ static const struct
 
 static bool is_mode(rt_address_prefix prefix)
 {
-	return prefix >= RT_PREFIX_FOLDER_PICK;
+	return prefix >= RT_PREFIX_RECENT_FOLDERS;
 }
 
 // The text a prefix opens the box with (the box holds the prefix as it is typed).
@@ -77,8 +77,8 @@ static dd_string prefix_text(rt_address_prefix prefix)
 	case RT_PREFIX_TEXT: return dd_string_cstr("%");
 	case RT_PREFIX_HELP: return dd_string_cstr("?");
 	case RT_PREFIX_FILE:
-	case RT_PREFIX_FOLDER_PICK:
 	case RT_PREFIX_RECENT_FOLDERS:
+	case RT_PREFIX_HISTORY:
 	case RT_PREFIX_ENTRY: return (dd_string){0};
 	}
 	return (dd_string){0};
@@ -125,10 +125,40 @@ static void list_rows(void)
 	if (ui_view_shown(status)) (void)pf_post(status, RT_POST_LIST_ADDRESS, status->generation, (dd_view_u8){0});
 }
 
+// Whether the box still shows the path the reader clicked into.
+static bool untouched(const rt_address_state* a)
+{
+	return a->place.len > 0 && dd_string_eq(a->text, a->place);
+}
+
+// The query's text after its prefix: the whole text for a mode, which takes no prefix, and none for a path not yet changed.
+// The path begins with the workspace's own folder, which the files are not listed under.
+static dd_string query_rest(const rt_address_state* a)
+{
+	if (untouched(a)) return (dd_string){0};
+	dd_string rest = a->text;
+	if (is_mode(a->prefix)) return rest;
+	if (rt_address_prefix_of(a->text, &rest) != RT_PREFIX_FILE || a->place.len == 0) return rest;
+	const dd_string leaf = rt_path_leaf(rt_flow_root());
+	if (leaf.len > 0 && rest.len > leaf.len && memcmp(rest.p, leaf.p, leaf.len) == 0 &&
+	    rt_path_is_separator(rest.p[leaf.len]))
+		return dd_string_make(rest.p + leaf.len + 1, rest.len - leaf.len - 1);
+	return rest;
+}
+
 void rt_address_list(void)
 {
-	const rt_title_view* title = &rt_state()->chrome.title;
+	rt_title_view* title = &rt_state()->chrome.title;
 	if (!rt_state()->address.open || !ui_view_shown(&title->view)) return;
+	if (untouched(&rt_state()->address))
+	{
+		// The press that began the session put the caret down after it: typing is to replace the whole path.
+		ui_line* line = &title->address.line;
+		line->anchor = 0;
+		line->caret = line->len;
+		line->selecting = 0;
+		ui_update(&title->view, RT_TITLE_ADDRESS);
+	}
 	const ui_action expand = {.kind = UI_DO_EXPAND,
 	                          .via = UI_VIA_KEY,
 	                          .view = title->view.index,
@@ -162,7 +192,7 @@ static void reset(rt_address_state* a)
 	dd_arena_free(&a->query);
 	a->base = dd_arena_save(&a->query);
 	a->text = (dd_string){0};
-	a->folder = (dd_string){0};
+	a->place = (dd_string){0};
 	a->subject = (dd_string){0};
 	a->placeholder = (dd_string){0};
 	a->describe = (dd_string){0};
@@ -186,9 +216,10 @@ static void return_keyboard(const rt_address_state* a)
 		rt_flow_set_focus((rt_view_focus)a->return_focus);
 		if (takes_keyboard(a->return_view)) ui_window_set_focus(w, a->return_view);
 	}
-	// What was chosen may have moved it on, and the box may have opened from a breadcrumb or from History.
+	// What was chosen may have moved it on, and the box may have opened from a press on it or from History.
 	if (takes_keyboard(ui_window_focus(w))) return;
-	if (rt_state()->flow.focus == RT_FOCUS_LIST) rt_sidebar_focus();
+	if (rt_state()->timeline.shown) rt_history_focus();
+	else if (rt_state()->flow.focus == RT_FOCUS_LIST) rt_sidebar_focus();
 	else rt_docview_focus();
 }
 
@@ -209,25 +240,18 @@ static void begin(rt_address_prefix prefix, dd_string text)
 	++a->version;
 	++a->begin;
 	rt_title_view* title = &rt_state()->chrome.title;
-	title->address_switch.shown = 1;
 	if (ui_view_shown(&title->view))
 	{
 		(void)ui_set_text(&title->view, RT_TITLE_ADDRESS, a->text);
-		ui_update(&title->view, RT_TITLE_ADDRESS_SWITCH);
 		(void)ui_focus(&title->view, RT_TITLE_ADDRESS);
 	}
 	rt_flow_set_focus(RT_FOCUS_ADDRESS);
 	rt_flow_invalidate(RT_INVALID_TITLE);
-	// The status bar says what the session is for, as the hint beside the box does while there is room.
+	// The status bar says what the session is for.
 	rt_chrome_set_message(cue_of(a));
 	// The router answers the text the box opens with, so its rows are ready when the list is asked for.
 	if (prefix != RT_PREFIX_HELP && prefix != RT_PREFIX_ENTRY)
-	{
-		const dd_string folder = prefix == RT_PREFIX_FOLDER_PICK ? a->folder : (dd_string){0};
-		dd_string rest = a->text;
-		if (!is_mode(prefix)) (void)rt_address_prefix_of(a->text, &rest);
-		(void)rt_quick_query(prefix, rest, folder, ++a->query_number);
-	}
+		(void)rt_quick_query(prefix, query_rest(a), ++a->query_number);
 	list_rows();
 }
 
@@ -257,16 +281,28 @@ void rt_address_open(rt_address_prefix prefix)
 	begin(prefix, prefix_text(prefix));
 }
 
-void rt_address_open_folder(dd_string folder)
+static void open_mode(rt_address_prefix prefix)
 {
 	rt_address_state* a = &rt_state()->address;
 	reset(a);
-	a->folder = dd_arena_string(&a->query, folder);
-	const dd_string leaf = rt_path_leaf(folder);
-	const dd_string parts[] = {dd_string_cstr("Go to a file in "), leaf};
-	a->placeholder = join_text(&a->query, parts, 2);
 	a->base = dd_arena_save(&a->query);
-	begin(RT_PREFIX_FOLDER_PICK, (dd_string){0});
+	begin(prefix, (dd_string){0});
+}
+
+// Begins a session as the keyboard enters the box: it keeps the path it shows, and the files last read are listed.
+static void begin_place(void)
+{
+	if (rt_state()->timeline.shown)
+	{
+		rt_address_open_history();
+		return;
+	}
+	rt_address_state* a = &rt_state()->address;
+	char buffer[RT_CHROME_ADDRESS];
+	reset(a);
+	a->place = dd_arena_string(&a->query, rt_chrome_place(buffer, sizeof buffer));
+	a->base = dd_arena_save(&a->query);
+	begin(RT_PREFIX_FILE, a->place);
 }
 
 void rt_address_open_find(void)
@@ -276,10 +312,12 @@ void rt_address_open_find(void)
 
 void rt_address_open_recent(void)
 {
-	rt_address_state* a = &rt_state()->address;
-	reset(a);
-	a->base = dd_arena_save(&a->query);
-	begin(RT_PREFIX_RECENT_FOLDERS, (dd_string){0});
+	open_mode(RT_PREFIX_RECENT_FOLDERS);
+}
+
+void rt_address_open_history(void)
+{
+	open_mode(RT_PREFIX_HISTORY);
 }
 
 void rt_address_open_note(dd_string subject, int32_t line)
@@ -321,7 +359,7 @@ static dd_string cue_of(const rt_address_state* a)
 	case RT_PREFIX_DOCUMENT_TEXT: return dd_string_cstr("Type text to find in the document");
 	case RT_PREFIX_TEXT: return dd_string_cstr("Type text to search for in files");
 	case RT_PREFIX_RECENT_FOLDERS: return dd_string_cstr("Open a folder opened before");
-	case RT_PREFIX_FOLDER_PICK:
+	case RT_PREFIX_HISTORY: return dd_string_cstr("Search commits by message, author, repository or hash");
 	case RT_PREFIX_ENTRY: return a->placeholder;
 	case RT_PREFIX_HELP: return dd_string_cstr("Choose what to go to");
 	case RT_PREFIX_FILE: return dd_string_cstr("Search files by name");
@@ -398,20 +436,12 @@ static void answer_rows(rt_address_state* a, ui_reply* reply)
 		choice.item = (uint64_t)i + 1;
 		choice.icon = rows[i].icon;
 		if (rows[i].kind == RT_QUICK_MESSAGE) choice.flags = UI_CHOICE_DISABLED;
-		else if (i == selected) choice.flags = UI_CHOICE_DEFAULT;
+		else if (i == selected && !untouched(a)) choice.flags = UI_CHOICE_DEFAULT;
 		(void)ui_reply_choice(reply, &choice);
 	}
 }
 
 // ---- Choosing ----------------------------------------------------------------------------------------------------------
-
-// The query's text after its prefix: the whole text for a mode, which takes no prefix.
-static dd_string query_rest(const rt_address_state* a)
-{
-	dd_string rest = a->text;
-	if (!is_mode(a->prefix)) (void)rt_address_prefix_of(a->text, &rest);
-	return rest;
-}
 
 // Selects what a range of lines and columns in the active document names, and shows it.
 static void select_in_document(int32_t line, int32_t column, int32_t length)
@@ -445,28 +475,22 @@ static void accept_entry(rt_address_state* a)
 
 static void query(rt_address_state* a, dd_string text);
 
-// What a chosen row of quick open does (rt_quick_kind). Answers whether the box stays open: a folder of a
-// breadcrumb (or its '..'), which the box takes as its text and answers again, so browsing goes on in the box.
-static bool perform(rt_address_state* a, const rt_quick_row* row)
+// What a chosen row of quick open does (rt_quick_kind).
+static void perform(rt_address_state* a, const rt_quick_row* row)
 {
 	const dd_string path = rt_quick_text(row->path);
 	const dd_string text = rt_quick_text(row->edit_text);
 	switch ((rt_quick_kind)row->kind)
 	{
-	case RT_QUICK_FOLDER_ENTRY:
-		if (row->target != 0)
-		{
-			set_box_text(a, text);
-			query(a, text);
-			return true;
-		}
-		(void)rt_flow_open_path(path, row->line, row->column);
-		break;
 	case RT_QUICK_FILE:
 	case RT_QUICK_PATH:
 	case RT_QUICK_FOLDER:
 		if ((rt_quick_kind)row->kind != RT_QUICK_FILE && row->target != 0) (void)rt_flow_set_root(path);
 		else (void)rt_flow_open_path(path, row->line, row->column);
+		break;
+	case RT_QUICK_COMMIT:
+		rt_history_select_commit(row->target);
+		a->return_view = NULL; // the arrow keys go on from the commit
 		break;
 	case RT_QUICK_OPEN_FOLDER: rt_flow_show_open_folder(); break;
 	case RT_QUICK_REPOSITORY:
@@ -484,7 +508,6 @@ static bool perform(rt_address_state* a, const rt_quick_row* row)
 	case RT_QUICK_COMMAND: // choose() runs it
 	case RT_QUICK_MESSAGE: break;
 	}
-	return false;
 }
 
 // 0 when nothing exists at path, 1 for a file, 2 for a folder.
@@ -528,6 +551,11 @@ static void commit(rt_address_state* a, dd_string typed)
 // Return, or a press: the row chosen (item, from 1), else the row quick open selected, else the typed text itself.
 static void choose(rt_address_state* a, uint64_t item, uint16_t via)
 {
+	if (item == 0 && untouched(a))
+	{
+		rt_address_close();
+		return;
+	}
 	if (a->prefix == RT_PREFIX_HELP)
 	{
 		if (item == 0 || item > sizeof help_routes / sizeof help_routes[0]) return;
@@ -548,7 +576,7 @@ static void choose(rt_address_state* a, uint64_t item, uint16_t via)
 	const size_t chosen = item != 0 ? (size_t)item - 1 : selected_row(count);
 	if (chosen >= count || rows[chosen].kind == RT_QUICK_MESSAGE)
 	{
-		commit(a, a->text);
+		commit(a, query_rest(a));
 	}
 	else if (rows[chosen].kind == RT_QUICK_COMMAND)
 	{
@@ -559,11 +587,7 @@ static void choose(rt_address_state* a, uint64_t item, uint16_t via)
 		(void)rt_cmd_choose(command, via);
 		return;
 	}
-	else if (perform(a, &rows[chosen]))
-	{
-		list_rows();
-		return;
-	}
+	else perform(a, &rows[chosen]);
 	rt_address_close();
 }
 
@@ -573,35 +597,37 @@ static void query(rt_address_state* a, dd_string text)
 	const bool cued = a->open && dd_string_eq(rt_chrome_message(), cue_of(a));
 	keep_text(a, text);
 	++a->query_number;
-	if (!is_mode(a->prefix)) a->prefix = rt_address_prefix_of(a->text, &(dd_string){0});
+	// An absolute path on Linux begins as a find does.
+	if (untouched(a)) a->prefix = RT_PREFIX_FILE;
+	else if (!is_mode(a->prefix)) a->prefix = rt_address_prefix_of(a->text, &(dd_string){0});
 	if (cued) rt_chrome_set_message(cue_of(a));
 	rt_flow_invalidate(RT_INVALID_TITLE);
 	if (a->prefix == RT_PREFIX_HELP || a->prefix == RT_PREFIX_ENTRY) return;
-	const dd_string folder = a->prefix == RT_PREFIX_FOLDER_PICK ? a->folder : (dd_string){0};
-	const dd_status status = rt_quick_query(a->prefix, query_rest(a), folder, a->query_number);
+	const dd_status status = rt_quick_query(a->prefix, query_rest(a), a->query_number);
 	if (status != DD_OK) rt_chrome_set_message(dd_status_name(status));
 }
 
 // ---- The contract ------------------------------------------------------------------------------------------------------
 
+// Ends the session; the box shows where the reader is again.
+static void end_session(rt_address_state* a)
+{
+	a->open = false;
+	// What the box was for goes with it; what a choice said stays.
+	if (dd_string_eq(rt_chrome_message(), cue_of(a))) rt_chrome_set_message((dd_string){0});
+	// The path is not left selected in a box that no longer has the keyboard.
+	ui_line* line = &rt_state()->chrome.title.address.line;
+	line->anchor = line->caret = line->len;
+	line->selecting = 0;
+	rt_flow_invalidate(RT_INVALID_TITLE);
+}
+
 void rt_address_close(void)
 {
 	rt_address_state* a = &rt_state()->address;
 	if (!a->open) return;
-	a->open = false;
-	// What the box was for goes with it; what a choice said stays.
-	if (dd_string_eq(rt_chrome_message(), cue_of(a))) rt_chrome_set_message((dd_string){0});
-	rt_title_view* title = &rt_state()->chrome.title;
-	title->address_switch.shown = 0;
-	if (ui_view_shown(&title->view)) ui_update(&title->view, RT_TITLE_ADDRESS_SWITCH);
+	end_session(a);
 	return_keyboard(a);
-	rt_flow_invalidate(RT_INVALID_TITLE);
-}
-
-dd_string rt_address_cue(void)
-{
-	const rt_address_state* a = &rt_state()->address;
-	return a->open && query_rest(a).len == 0 ? cue_of(a) : (dd_string){0};
 }
 
 void rt_address_free(void)
@@ -610,7 +636,7 @@ void rt_address_free(void)
 	dd_arena_free(&a->query);
 	a->base = dd_arena_save(&a->query);
 	a->text = (dd_string){0};
-	a->folder = (dd_string){0};
+	a->place = (dd_string){0};
 	a->subject = (dd_string){0};
 	a->placeholder = (dd_string){0};
 	a->describe = (dd_string){0};
@@ -620,12 +646,25 @@ uint32_t rt_address_event(ui_view* view, const ui_event* e, ui_reply* reply)
 {
 	(void)view;
 	rt_address_state* a = &rt_state()->address;
+	// The bar's view loses the keyboard with no session open too, which leaves nothing to do.
+	if (e->type == UI_EV_FOCUS && e->in.value == 0 && !a->open) return UI_DEFAULT;
 	ensure_arena(a);
 	switch (e->type)
 	{
+	case UI_EV_FOCUS:
+		if (e->in.value != 0)
+		{
+			if (!a->open) begin_place();
+		}
+		else if (a->open)
+		{
+			// The keyboard has gone where the reader put it, so it is not brought back.
+			end_session(a);
+			if (rt_state()->flow.focus == RT_FOCUS_ADDRESS) rt_state()->flow.focus = (rt_view_focus)a->return_focus;
+		}
+		return UI_DEFAULT;
 	case UI_EV_CHANGE:
 		if (e->item != 0) return UI_DONE; // a row, which its commit chooses
-		if (e->id == RT_TITLE_CRUMBS && !a->open) a->prefix = RT_PREFIX_FILE;
 		query(a, e->in.text);
 		return UI_DONE;
 	case UI_Q_COMPLETIONS:

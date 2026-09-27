@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -63,9 +63,6 @@ typedef struct flow_load_block
 {
 	dd_block head;
 	dd_ref path;
-	int32_t line;
-	int32_t column;
-	int32_t length;
 	uint32_t generation;
 	uint32_t flags;
 	uint64_t revision; // the document's edit revision when the read was asked for
@@ -74,9 +71,6 @@ typedef struct flow_load_block
 typedef struct flow_load_draft
 {
 	dd_string path;
-	int32_t line;
-	int32_t column;
-	int32_t length;
 	uint32_t generation;
 	uint32_t flags;
 	uint64_t revision;
@@ -601,9 +595,6 @@ static void layout_load(dd_packer* p, const void* draft_value)
 	flow_load_block* h = dd_packer_at(p, head);
 	if (h == NULL) return;
 	h->path = path;
-	h->line = in->line;
-	h->column = in->column;
-	h->length = in->length;
 	h->generation = in->generation;
 	h->flags = in->flags;
 	h->revision = in->revision;
@@ -629,7 +620,7 @@ static void load_work(void* ctx, const rt_ticket ticket)
 }
 
 // Starts a read of path through RT_JOB_LOAD. A request for a document already held by a newer one is superseded there.
-static dd_status submit_load(const dd_string path, const flow_target* target, const uint32_t flags, rt_doc* refill)
+static dd_status submit_load(const dd_string path, const uint32_t flags, rt_doc* refill)
 {
 	rt_app* app = rt_state();
 	rt_flow_state* f = &app->flow;
@@ -641,9 +632,6 @@ static dd_status submit_load(const dd_string path, const flow_target* target, co
 
 	const flow_load_draft draft = {
 		path,
-		target != NULL ? target->line : -1,
-		target != NULL ? target->column : -1,
-		target != NULL ? target->length : 0,
 		generation,
 		flags,
 		refill != NULL ? txt_buffer_revision(rt_doc_buffer(refill)) : 0,
@@ -685,7 +673,7 @@ static void verify_next(void)
 		const dd_string path = rt_doc_path(doc);
 		rt_disk_mark* mark = mark_of(path, false);
 		if (mark == NULL || !mark->verify) continue;
-		const dd_status status = submit_load(path, NULL, RT_FLOW_LOAD_VERIFY | RT_FLOW_LOAD_RELOAD, doc);
+		const dd_status status = submit_load(path, RT_FLOW_LOAD_VERIFY | RT_FLOW_LOAD_RELOAD, doc);
 		if (status == DD_LIMIT) return;
 		mark->verify = false;
 		if (status == DD_OK)
@@ -704,7 +692,7 @@ static dd_status reload_doc(rt_doc* doc, const bool discard)
 	uint32_t flags = RT_FLOW_LOAD_RELOAD;
 	if (discard) flags |= RT_FLOW_LOAD_DISCARD;
 	if (doc_modified(doc)) flags |= RT_FLOW_LOAD_WAS_MODIFIED;
-	return submit_load(rt_doc_path(doc), NULL, flags, doc);
+	return submit_load(rt_doc_path(doc), flags, doc);
 }
 
 // Whether a newer request for the same path is in flight: the older result is then stale (C++ load_generation).
@@ -812,10 +800,25 @@ static void reveal_loaded(rt_doc* doc, const flow_target* target)
 	rt_docview_reveal((int32_t)row);
 }
 
-// A read's result fills its document: for a reload, the message the bar shows; for an open, the document made active and the
-// place revealed (C++ load_doc's completion and reload_document's).
+// Reveals the place an open asked for once no newer read of its document is due. The place belongs to the document, not
+// to the open's own read, which a refresh can replace while it runs.
+static void settle_place(const size_t slot, const dd_string path, const uint32_t generation, const bool read)
+{
+	rt_flow_state* f = flow();
+	if (f->place_key == 0 || f->place_key != rt_path_key(path) || superseded(f, slot, path, generation)) return;
+	const rt_disk_mark* mark = mark_of(path, false);
+	if (mark != NULL && mark->verify) return;
+	f->place_key = 0;
+	rt_doc* doc = rt_docs_find(&rt_state()->docs, path);
+	if (!read || doc == NULL || doc_modified(doc) || f->changes_folder.len != 0) return;
+	const flow_target target = {f->place_line, f->place_column, f->place_length};
+	reveal_loaded(doc, &target);
+}
+
+// A read's result fills its document: for a reload, the message the bar shows; for an open, the document made active (C++
+// load_doc's completion and reload_document's).
 static void fill_loaded(rt_doc* doc, const dd_string path, const dd_block* result, const bool reload,
-                        const bool discard, const flow_target* target)
+                        const bool discard)
 {
 	rt_app* app = rt_state();
 	flow_reload_delta delta = {0};
@@ -866,11 +869,7 @@ static void fill_loaded(rt_doc* doc, const dd_string path, const dd_block* resul
 			}
 		}
 	}
-	else if (active && app->flow.changes_folder.len == 0)
-	{
-		activate(doc);
-		reveal_loaded(doc, target);
-	}
+	else if (active && app->flow.changes_folder.len == 0) activate(doc);
 	if (rt_changes_shown() && !app->changes.automatic && same_path(rt_changes_path(), path)) (void)rt_changes_refresh();
 	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_DOCUMENT | RT_INVALID_LISTS | RT_INVALID_STATUS);
 }
@@ -888,7 +887,6 @@ void rt_flow_job_done(const rt_ticket ticket, const dd_block* result)
 	}
 	const flow_load_block* request = (const flow_load_block*)input->block;
 	const dd_string path = dd_block_string(input->block, request->path);
-	const flow_target target = {request->line, request->column, request->length};
 	const bool reload = (request->flags & RT_FLOW_LOAD_RELOAD) != 0;
 	const bool discard = (request->flags & RT_FLOW_LOAD_DISCARD) != 0;
 	const bool was_modified = (request->flags & RT_FLOW_LOAD_WAS_MODIFIED) != 0;
@@ -931,7 +929,8 @@ void rt_flow_job_done(const rt_ticket ticket, const dd_block* result)
 		say(parts, 3);
 		rt_flow_invalidate(RT_INVALID_STATUS);
 	}
-	else if (doc != NULL) fill_loaded(doc, path, result, reload, discard, &target);
+	else if (doc != NULL) fill_loaded(doc, path, result, reload, discard);
+	settle_place(slot, path, ticket.generation, result != NULL);
 	rt_block_free(result);
 	rt_input_release(input);
 	if (verify && f->verifying == ticket.generation) f->verifying = 0;
@@ -955,6 +954,7 @@ void rt_flow_free(void)
 	f->root = (dd_string){0};
 	f->load_path = (dd_string){0};
 	f->load_doc = NULL;
+	f->place_key = 0;
 	f->verifying = 0;
 	f->pending_folder = (dd_string){0};
 	f->pending = RT_AFTER_NONE;
@@ -1014,6 +1014,7 @@ static dd_status load_doc(const dd_string path, const flow_target* target)
 	}
 
 	activate(doc);
+	app->flow.place_key = 0;
 	const rt_disk_mark* shown = mark_of(path, false);
 	if (shown != NULL && (shown->missing || shown->conflict != 0 || shown->content_conflict))
 		describe_conflict(path, shown->missing);
@@ -1022,7 +1023,15 @@ static dd_status load_doc(const dd_string path, const flow_target* target)
 		reveal_loaded(doc, target);
 		return DD_OK;
 	}
-	return submit_load(path, target, was_modified ? (uint32_t)RT_FLOW_LOAD_WAS_MODIFIED : 0u, NULL);
+	const dd_status status = submit_load(path, was_modified ? (uint32_t)RT_FLOW_LOAD_WAS_MODIFIED : 0u, NULL);
+	if (status == DD_OK && target != NULL)
+	{
+		app->flow.place_key = rt_path_key(path);
+		app->flow.place_line = target->line;
+		app->flow.place_column = target->column;
+		app->flow.place_length = target->length;
+	}
+	return status;
 }
 
 // ---- Opening ---------------------------------------------------------------------------------------------------------

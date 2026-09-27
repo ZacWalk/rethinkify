@@ -1,4 +1,4 @@
-// This file is part of Rethinkify, a native reviewer and navigator for code an AI agent writes.
+// This file is part of Rethinkify, a fast, simple code browser.
 // Copyright 2026  Zac Walker
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
@@ -42,18 +42,18 @@ enum
 // What choosing a row does.
 typedef enum rt_quick_kind
 {
-	RT_QUICK_FILE = 0,     // target: the file's index in the catalog; the line and column to go to, when given
-	RT_QUICK_PATH,         // a whole path typed: path is it; target 1 for a folder, which becomes the workspace
-	RT_QUICK_FOLDER,       // a folder: path is it; it becomes the workspace (Open Recent, recent folders)
-	RT_QUICK_FOLDER_ENTRY, // an entry of a breadcrumb's folder: edit_text is what the box shows; target 1 for a folder
-	RT_QUICK_OPEN_FOLDER,  // "Open Folder...": the folder picker
-	RT_QUICK_REPOSITORY,   // path is the repository's folder: it is shown in the Files tab
-	RT_QUICK_COMMAND,      // target: the command's index in the table (rt_cmd.h)
-	RT_QUICK_LINE,         // line and column: go to them in the active document
-	RT_QUICK_SYMBOL,       // line, column and length in the active document (a declaration or a heading)
+	RT_QUICK_FILE = 0,         // target: the file's index in the catalog; the line and column to go to, when given
+	RT_QUICK_PATH,             // a whole path typed: path is it; target 1 for a folder, which becomes the workspace
+	RT_QUICK_FOLDER,           // a folder: path is it; it becomes the workspace (Open Recent, recent folders)
+	RT_QUICK_OPEN_FOLDER,      // "Open Folder...": the folder picker
+	RT_QUICK_REPOSITORY,       // path is the repository's folder: it is shown in the Files tab
+	RT_QUICK_COMMAND,          // target: the command's index in the table (rt_cmd.h)
+	RT_QUICK_LINE,             // line and column: go to them in the active document
+	RT_QUICK_SYMBOL,           // line, column and length in the active document (a declaration or a heading)
 	RT_QUICK_WORKSPACE_SYMBOL, // path is the file; line, column and length in it
 	RT_QUICK_MATCH,            // line, column and length of a match in the active document: target is its ordinal
 	RT_QUICK_TEXT_SEARCH,      // search in files for edit_text
+	RT_QUICK_COMMIT,           // target: the commit's index among those History has read
 	RT_QUICK_MESSAGE,          // a row that only says what is the case: no action
 } rt_quick_kind;
 
@@ -65,17 +65,16 @@ typedef struct rt_quick_row
 	dd_ref right;       // right-aligned: a command's keys, a line's number
 	dd_ref path;        // the absolute path a file, folder, repository or declaration row opens; empty for others
 	dd_ref section;     // a heading the row sits under, or empty
-	dd_ref edit_text;   // what a folder's entry puts in the box, and the text a search in files is for
+	dd_ref edit_text;   // the text a search in files is for
 	dd_span spans;      // the label's matched runs, as rt_quick_span records; empty for none
 	uint32_t spans_count;
-	uint32_t kind;            // rt_quick_kind
-	uint32_t target;          // see rt_quick_kind
-	int32_t line;             // 0-based; -1 for none
-	int32_t column;           // 0-based; -1 for none
-	int32_t length;           // bytes; 0 for none
-	int32_t score;            // what the rows were ranked by
-	uint32_t icon;            // rt_icon
-	uint32_t accept_on_enter; // 1: Return accepts the row as Tab does, rather than choosing it
+	uint32_t kind;   // rt_quick_kind
+	uint32_t target; // see rt_quick_kind
+	int32_t line;    // 0-based; -1 for none
+	int32_t column;  // 0-based; -1 for none
+	int32_t length;  // bytes; 0 for none
+	int32_t score;   // what the rows were ranked by
+	uint32_t icon;   // rt_icon
 } rt_quick_row;
 
 // A run of matched bytes in a row's label, as the fuzzy matcher reports it.
@@ -99,9 +98,8 @@ dd_status rt_quick_catalog_refresh(void);
 
 // Answers a query under prefix for text, numbered query_number, at once on the UI thread, and hands the answer to the box
 // (rt_address_answer). It has no ticket: the answer is the block of this call, and the previous answer is freed here.
-// folder is the folder a folder pick lists, or the entry's file, and empty otherwise. DD_NO_MEMORY when the answer cannot
-// be packed; the previous answer stays.
-dd_status rt_quick_query(rt_address_prefix prefix, dd_string text, dd_string folder, uint32_t query_number);
+// DD_NO_MEMORY when the answer cannot be packed; the previous answer stays.
+dd_status rt_quick_query(rt_address_prefix prefix, dd_string text, uint32_t query_number);
 
 // The rows of the newest answer, in order; *count receives their number. They are valid until the next answer.
 const rt_quick_row* rt_quick_rows(size_t* count);
