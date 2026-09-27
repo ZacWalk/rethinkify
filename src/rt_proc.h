@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Purpose: running a program and reading its output, for git, vswhere, clang-format and the audit. The process is run by
+// Purpose: running a program and reading its output, for git, vswhere and clang-format. The process is run by
 // the thread that calls, which is always a job's worker or a console mode, never the window's thread. Standard output is
 // handed over a line at a time, in order, as it arrives; the call returns when the program has exited. The arguments are
 // passed as a list of UTF-8 strings: no shell is involved. Every program runs with GIT_NO_LAZY_FETCH=1 added to the

@@ -16,10 +16,10 @@
 
 #include "rt_app.h"
 #include "rt_cmake.h"
-#include "rt_deps.h"
 #include "rt_flow.h"
 #include "rt_path.h"
 #include "rt_seams.h"
+#include "rt_toml.h"
 #include "rt_util.h"
 #include "rt_workspace.h"
 
@@ -727,15 +727,13 @@ static void cargo_entry(void* ctx, const rt_toml_entry* e)
 		else if (e->array_table && eq(e->table, lit("bin"))) cargo_bin_add(r->ctx, m);
 		return;
 	}
-	if (eq(e->table, lit("package")) && eq(e->key, lit("name"))) m->name = rt_deps_toml_string(e->value);
-	else if (eq(e->table, lit("package")) && eq(e->key, lit("default-run")))
-		m->default_run = rt_deps_toml_string(e->value);
-	else if (eq(e->table, lit("workspace")) && eq(e->key, lit("exclude")))
-		rt_deps_toml_strings(e->value, cargo_exclude, r);
+	if (eq(e->table, lit("package")) && eq(e->key, lit("name"))) m->name = rt_toml_string(e->value);
+	else if (eq(e->table, lit("package")) && eq(e->key, lit("default-run"))) m->default_run = rt_toml_string(e->value);
+	else if (eq(e->table, lit("workspace")) && eq(e->key, lit("exclude"))) rt_toml_strings(e->value, cargo_exclude, r);
 	else if (e->array_table && eq(e->table, lit("bin")) && m->bin_count > 0 && eq(e->key, lit("name")))
-		m->bins[m->bin_count - 1].name = rt_deps_toml_string(e->value);
+		m->bins[m->bin_count - 1].name = rt_toml_string(e->value);
 	else if (e->array_table && eq(e->table, lit("bin")) && m->bin_count > 0 && eq(e->key, lit("path")))
-		m->bins[m->bin_count - 1].path = relative_path_text(r->ctx, rt_deps_toml_string(e->value));
+		m->bins[m->bin_count - 1].path = relative_path_text(r->ctx, rt_toml_string(e->value));
 }
 
 static pj_cargo* cargo_of(pj_context* ctx, pj_folder* f)
@@ -745,7 +743,7 @@ static pj_cargo* cargo_of(pj_context* ctx, pj_folder* f)
 		f->cargo_loaded = true;
 		memset(&f->cargo_info, 0, sizeof f->cargo_info);
 		pj_cargo_reader reader = {ctx, &f->cargo_info};
-		rt_deps_read_toml(read_small(ctx, f->cargo), cargo_entry, &reader);
+		rt_toml_read(read_small(ctx, f->cargo), cargo_entry, &reader);
 	}
 	return &f->cargo_info;
 }
@@ -836,7 +834,7 @@ static void python_entry(void* ctx, const rt_toml_entry* e)
 {
 	dd_string* name = ctx;
 	if (name->len == 0 && eq(e->key, lit("name")) && (eq(e->table, lit("project")) || eq(e->table, lit("tool.poetry"))))
-		*name = rt_deps_toml_string(e->value);
+		*name = rt_toml_string(e->value);
 }
 
 // setup(name="x", ...) where the name is written as a string.
@@ -1395,7 +1393,7 @@ static bool try_python(pj_context* ctx, pj_folder* f, rt_project* p)
 	if (f->pyproject.len > 0)
 	{
 		const dd_string text = read_small(ctx, f->pyproject);
-		rt_deps_read_toml(text, python_entry, &name);
+		rt_toml_read(text, python_entry, &name);
 		pytest = contains_ic(text, lit("pytest"));
 	}
 	if (name.len == 0 && f->setup_py.len > 0) name = setup_py_name(read_small(ctx, f->setup_py));
@@ -1587,15 +1585,12 @@ typedef struct pj_root
 {
 	dd_string path;
 	dd_string name;
-	bool is_repo;
 } pj_root;
 
 typedef struct pj_input_root
 {
 	dd_ref path;
 	dd_ref name;
-	uint32_t is_repo;
-	uint32_t reserved;
 } pj_input_root;
 
 // The detection's input, one block: the roots, the manifests the listing holds, the host and the Visual Studio state.
@@ -1637,7 +1632,6 @@ static void layout_input(dd_packer* p, const void* v)
 		memset(&r, 0, sizeof r);
 		r.path = dd_pack_string(p, d->roots[i].path);
 		r.name = dd_pack_string(p, d->roots[i].name);
-		r.is_repo = d->roots[i].is_repo ? 1u : 0u;
 		if (root_records != NULL) root_records[i] = r;
 	}
 	dd_ref* refs = dd_packer_records(p, manifests);
@@ -1660,23 +1654,10 @@ static void layout_input(dd_packer* p, const void* v)
 	h->vs_install = vs;
 }
 
-// A folder's CMake reads, as the result block keeps them.
-typedef struct pj_cmake_draft
-{
-	dd_string folder;
-	dd_string build_folder;
-	const rt_cmake_target* targets;
-	size_t target_count;
-	const dd_string* includes;
-	size_t include_count;
-} pj_cmake_draft;
-
 typedef struct pj_result_draft
 {
 	const rt_project* projects;
 	size_t project_count;
-	const pj_cmake_draft* cmakes;
-	size_t cmake_count;
 	dd_string vs_install;
 	bool vs_searched;
 } pj_result_draft;
@@ -1702,79 +1683,24 @@ static void layout_result(dd_packer* p, const void* v)
 	const pj_result_draft* d = v;
 	const dd_ref head = dd_pack_space(p, sizeof(rt_projects_block), _Alignof(rt_projects_block));
 	const dd_span projects = dd_pack_array(p, d->project_count, sizeof(rt_project_record), _Alignof(rt_project_record));
-	const dd_span cmakes = dd_pack_array(p, d->cmake_count, sizeof(rt_cmake_record), _Alignof(rt_cmake_record));
 	rt_project_record* project_records = dd_packer_records(p, projects);
 	for (size_t i = 0; i < d->project_count; ++i)
 	{
 		const rt_project_record r = pack_project(p, &d->projects[i]);
 		if (project_records != NULL) project_records[i] = r;
 	}
-	rt_cmake_record* cmake_records = dd_packer_records(p, cmakes);
-	for (size_t i = 0; i < d->cmake_count; ++i)
-	{
-		const pj_cmake_draft* c = &d->cmakes[i];
-		rt_cmake_record r;
-		memset(&r, 0, sizeof r);
-		r.folder = dd_pack_string(p, c->folder);
-		r.build_folder = dd_pack_string(p, c->build_folder);
-		r.targets = dd_pack_array(p, c->target_count, sizeof(rt_cmake_target_record), _Alignof(rt_cmake_target_record));
-		r.target_count = (uint32_t)c->target_count;
-		rt_cmake_target_record* targets = dd_packer_records(p, r.targets);
-		for (size_t t = 0; t < c->target_count; ++t)
-		{
-			const rt_cmake_target* src = &c->targets[t];
-			rt_cmake_target_record tr;
-			memset(&tr, 0, sizeof tr);
-			tr.name = dd_pack_string(p, src->name);
-			tr.type = dd_pack_string(p, src->type);
-			tr.artifact_path = dd_pack_string(p, src->artifact_path);
-			tr.config = dd_pack_string(p, src->config);
-			tr.from_dependency = src->from_dependency ? 1u : 0u;
-			if (targets != NULL) targets[t] = tr;
-		}
-		r.includes = dd_pack_array(p, c->include_count, sizeof(dd_ref), _Alignof(dd_ref));
-		r.include_count = (uint32_t)c->include_count;
-		dd_ref* includes = dd_packer_records(p, r.includes);
-		for (size_t k = 0; k < c->include_count; ++k)
-		{
-			const dd_ref ref = dd_pack_string(p, c->includes[k]);
-			if (includes != NULL) includes[k] = ref;
-		}
-		if (cmake_records != NULL) cmake_records[i] = r;
-	}
 	const dd_ref vs = dd_pack_string(p, d->vs_install);
 	rt_projects_block* h = dd_packer_at(p, head);
 	if (h == NULL) return;
 	h->project_count = (uint32_t)d->project_count;
-	h->cmake_count = (uint32_t)d->cmake_count;
 	h->projects = projects;
-	h->cmakes = cmakes;
 	h->vs_install = vs;
 	h->vs_searched = d->vs_searched ? 1u : 0u;
 }
 
-// ---- The CMake reads of a repository (rt_cmake_read inside the job) ---------------------------------------------------------------
-
-static void read_repo_cmake(pj_context* ctx, dd_string root, pj_cmake_draft* out)
-{
-	memset(out, 0, sizeof *out);
-	out->folder = root;
-	rt_cmake_project proj;
-	memset(&proj, 0, sizeof proj);
-	if (rt_cmake_read(root, ctx->arena, &proj) != DD_OK) return;
-	const rt_cmake_configure* cfg = rt_cmake_default_configure(&proj);
-	if (cfg == NULL || cfg->binary_dir.len == 0) return;
-	const rt_cmake_build* build = rt_cmake_build_for(&proj, cfg->name);
-	const dd_string configuration = build != NULL && build->configuration.len > 0 ? build->configuration
-	                                                                              : cfg->build_type;
-	out->build_folder = cfg->binary_dir;
-	(void)rt_cmake_read_targets(cfg->binary_dir, configuration, ctx->arena, &out->targets, &out->target_count);
-	(void)rt_cmake_read_includes(cfg->binary_dir, ctx->arena, &out->includes, &out->include_count);
-}
-
 // ---- The job --------------------------------------------------------------------------------------------------------------------
 
-// The detection over one input block: the projects, the repositories' CMake reads, and the Visual Studio search when a project needs
+// The detection over one input block: the projects, and the Visual Studio search when a project needs
 // its environment. Returns the packed result, or null when memory is refused.
 static const dd_block* detect_block(const dd_block* input)
 {
@@ -1797,8 +1723,7 @@ static const dd_block* detect_block(const dd_block* input)
 	                                       _Alignof(dd_string));
 	dd_string* root_names = dd_arena_array(&scratch, root_count == 0 ? 1 : root_count, sizeof(dd_string),
 	                                       _Alignof(dd_string));
-	pj_root* root_info = dd_arena_array(&scratch, root_count == 0 ? 1 : root_count, sizeof(pj_root), _Alignof(pj_root));
-	if (root_paths == NULL || root_names == NULL || root_info == NULL)
+	if (root_paths == NULL || root_names == NULL)
 	{
 		dd_arena_free(&scratch);
 		return NULL;
@@ -1807,9 +1732,6 @@ static const dd_block* detect_block(const dd_block* input)
 	{
 		root_paths[i] = copy_text(&scratch, dd_block_string(input, roots[i].path));
 		root_names[i] = copy_text(&scratch, dd_block_string(input, roots[i].name));
-		root_info[i].path = root_paths[i];
-		root_info[i].name = root_names[i];
-		root_info[i].is_repo = roots[i].is_repo != 0;
 	}
 	ctx.roots = root_paths;
 	ctx.names = root_names;
@@ -1854,22 +1776,10 @@ static const dd_block* detect_block(const dd_block* input)
 				projects[i].msvc_arch = projects[i].msvc_arch.len > 0 ? projects[i].msvc_arch : lit("x64");
 	}
 
-	pj_cmake_draft* cmakes = dd_arena_array(&scratch, root_count == 0 ? 1 : root_count, sizeof(pj_cmake_draft),
-	                                        _Alignof(pj_cmake_draft));
-	size_t cmake_count = 0;
-	for (size_t i = 0; cmakes != NULL && i < root_count; ++i)
-	{
-		if (!root_info[i].is_repo || !rt_cmake_is_project(root_info[i].path)) continue;
-		read_repo_cmake(&ctx, root_info[i].path, &cmakes[cmake_count]);
-		++cmake_count;
-	}
-
 	pj_result_draft draft;
 	memset(&draft, 0, sizeof draft);
 	draft.projects = projects;
 	draft.project_count = project_count;
-	draft.cmakes = cmakes;
-	draft.cmake_count = cmake_count;
 	draft.vs_install = vs_install;
 	draft.vs_searched = vs_searched;
 	const dd_block* result = rt_pack(layout_result, &draft, RT_PROJECTS_MAGIC, 1);
@@ -1937,7 +1847,6 @@ static const dd_block* build_input(void)
 	{
 		roots[0].path = root;
 		roots[0].name = leaf(root);
-		roots[0].is_repo = false;
 	}
 	else
 	{
@@ -1946,7 +1855,6 @@ static const dd_block* build_input(void)
 			(void)rt_workspace_repo_at(i, &repo);
 			roots[i].path = copy_text(&scratch, repo.path);
 			roots[i].name = copy_text(&scratch, repo.name);
-			roots[i].is_repo = true;
 		}
 	}
 
@@ -2030,11 +1938,6 @@ void rt_projects_job_done(rt_ticket ticket, const dd_block* result)
 	rt_flow_invalidate(RT_INVALID_LISTS);
 }
 
-const dd_block* rt_projects_newest_block(void)
-{
-	return rt_state()->projects.block;
-}
-
 size_t rt_projects_count(void)
 {
 	return rt_state()->projects.count;
@@ -2094,7 +1997,6 @@ const dd_block* rt_projects_detect_block(const rt_projects_root* roots, size_t r
 	{
 		packed[i].path = roots[i].path;
 		packed[i].name = roots[i].name;
-		packed[i].is_repo = roots[i].is_repo;
 	}
 	pj_input_draft draft;
 	memset(&draft, 0, sizeof draft);

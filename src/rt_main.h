@@ -44,10 +44,16 @@ typedef enum rt_question_id
 	RT_QUESTION_THIRD,
 } rt_question_id;
 
+enum
+{
+	RT_QUESTION_ROWS = 6,
+};
+
 // The question dialog's block: its message and up to three buttons, which the style names and shows.
 typedef struct rt_question_view
 {
 	ui_view view;
+	ui_def def[RT_QUESTION_ROWS]; // the dialog's rows, with Escape on the style's last button
 	ui_box_state column;
 	ui_label_state text;
 	char text_buffer[RT_MAIN_QUESTION_TEXT];
@@ -106,9 +112,6 @@ void rt_on_timer(uint32_t timer);
 void rt_on_job_done(rt_job_kind kind);
 
 rt_job_done_fn rt_main_job_done_of(rt_job_kind kind);
-
-// The window gained the keyboard: git's status is read again when its last run is older than five seconds (C++ activate).
-void rt_main_activated(void);
 
 // The About document's text: the name, the version and the keyboard shortcuts, as C++'s make_about_text writes them. The text
 // is a copy in arena.

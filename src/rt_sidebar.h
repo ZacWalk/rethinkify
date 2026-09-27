@@ -12,8 +12,6 @@
 
 #include "rt_base.h"
 
-#include "rt_code.h"
-
 #include "libdesktop/ui.h"
 
 #include <stdbool.h>
@@ -35,10 +33,7 @@ typedef enum rt_side_id
 	RT_SIDE_TAB_FILES,
 	RT_SIDE_TAB_SEARCH,
 	RT_SIDE_PAGES,
-	RT_SIDE_FILTER,
-	RT_SIDE_FILTER_LABEL,
-	RT_SIDE_FILTER_CLEAR,
-	RT_SIDE_FILES = RT_SIDE_FILTER_CLEAR + 2,
+	RT_SIDE_FILES,
 	RT_SIDE_QUERY,
 	RT_SIDE_SEARCH_MODE,
 	RT_SIDE_MODE_TEXT,
@@ -64,7 +59,7 @@ typedef struct rt_side_record
 {
 	uint64_t key;
 	dd_string title;
-	dd_string badge; // the trailing marks: git's counts and letter, a hit count, the findings
+	dd_string badge; // the trailing marks: git's counts and letter, a hit count
 	dd_string added;
 	dd_string removed;
 	ui_color tint;
@@ -84,10 +79,6 @@ typedef struct rt_sidebar_view
 	ui_tabs_state tabs;
 	ui_switch_state pages;
 	ui_scroll_state files_scroll;
-	ui_box_state filter_row;
-	ui_label_state filter_label;
-	char filter_text[RT_SIDE_LINE];
-	ui_button_state filter_clear;
 	ui_list_state files;
 	ui_edit_state query;
 	char query_text[RT_SIDE_QUERY_TEXT];
@@ -108,9 +99,8 @@ typedef struct rt_sidebar_state
 {
 	rt_sidebar_view view;
 	rt_sidebar_tab tab;
-	rt_code_category filter_category;
-	int32_t filter_day;     // 0 for no day filter; a day as rt_code_unix_to_day counts them
 	bool projects_expanded; // View/ProjectsExpanded
+	bool keyboard;          // one of its lists, or the search box, has the keyboard
 } rt_sidebar_state;
 
 // The rows of the sidebar's right-click menus that are its own (rt_menu.c answers RT_SECTION_SIDE with them, as
@@ -132,10 +122,6 @@ typedef enum rt_side_op
 // Runs a row of the sidebar's right-click menu on record item of the list side (an rt_side_id).
 void rt_sidebar_menu_run(rt_side_op op, uint32_t side, uint64_t item);
 
-// The path of record item of the list side, for the menu's rows; empty when it has none. Valid until the list's next
-// bind.
-dd_string rt_sidebar_record_path(uint32_t side, uint64_t item);
-
 // Sets the view's definition into its block; called once before the view is shown.
 void rt_sidebar_init(void);
 void rt_sidebar_free(void);
@@ -156,12 +142,13 @@ ui_binding rt_file_binding(rt_side_record* rows, uint32_t count);
 // The state byte of a record at a bind (UI_ITEM_*): selected, focused (the cursor) and open.
 uint8_t rt_sidebar_item_state(bool selected, bool focused, bool open);
 
+// Gives the keyboard to the list the sidebar shows, or to the search box.
+void rt_sidebar_focus(void);
+
 // Shows tab, and asks for a sync.
 void rt_sidebar_select(rt_sidebar_tab tab);
 
-// Puts the sidebar back to its start: the Files tab, no filter.
+// Puts the sidebar back to its start: the Files tab.
 void rt_sidebar_reset(void);
-// Clears the category and day filters, which belong to the workspace they were set in.
-void rt_sidebar_clear_filter(void);
 
 #endif

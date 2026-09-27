@@ -209,21 +209,6 @@ static void should_record_declaration_ranges_enclosing_scopes_and_includes(rt_te
 		(void)rt_test_expect_equal_string(run, dd_string_cstr("run"), rt_index_name_in(block, chain.p[2].name),
 		                                  dd_string_cstr("innermost scope is function"));
 	}
-
-	// Changed line 6 hits Engine and run, not stop
-	const int32_t changed[1] = {6};
-	rt_symbol_view hit = {0};
-	(void)rt_index_changed_symbols(symbols, changed, 1, rt_test_arena(run), &hit);
-	bool saw_run = false;
-	bool saw_stop = false;
-	for (size_t i = 0; i < hit.len; ++i)
-	{
-		const dd_string name = rt_index_name_in(block, hit.p[i].name);
-		if (dd_string_eq(name, dd_string_cstr("run"))) saw_run = true;
-		if (dd_string_eq(name, dd_string_cstr("stop"))) saw_stop = true;
-	}
-	(void)rt_test_expect_true(run, saw_run, dd_string_cstr("changed_symbols reports modified function"));
-	(void)rt_test_expect_true(run, !saw_stop, dd_string_cstr("changed_symbols ignores untouched sibling function"));
 	rt_block_free(block);
 }
 
@@ -275,7 +260,7 @@ static void should_index_this_repository(rt_test_run* run)
 		const char* name;
 		const char* scope;
 	} expected[] = {
-		{"rt_index_scan", ""}, {"rt_cparse_file", ""}, {"rt_lex_next", ""}, {"rt_names_id", ""}, {"rt_symbol", ""},
+		{"rt_index_scan", ""}, {"rt_cparse_file", ""}, {"rt_lang_parse", ""}, {"rt_names_id", ""}, {"rt_symbol", ""},
 	};
 	for (size_t e = 0; e < sizeof expected / sizeof expected[0]; ++e)
 	{

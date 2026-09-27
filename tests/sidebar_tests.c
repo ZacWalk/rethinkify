@@ -15,13 +15,11 @@
 
 #include <string.h>
 
-static void should_start_on_files_with_no_filter(rt_test_run* run)
+static void should_start_on_files(rt_test_run* run)
 {
 	rt_sidebar_reset();
 	const rt_sidebar_state* s = &rt_state()->sidebar;
 	rt_test_expect_true(run, s->tab == RT_TAB_FILES, dd_string_cstr("the Files tab is first"));
-	rt_test_expect_true(run, s->filter_category == RT_CODE_COUNT, dd_string_cstr("no category filter at the start"));
-	rt_test_expect_equal_i64(run, 0, s->filter_day, dd_string_cstr("no day filter at the start"));
 }
 
 static void should_select_the_tab_it_is_given(rt_test_run* run)
@@ -29,23 +27,6 @@ static void should_select_the_tab_it_is_given(rt_test_run* run)
 	rt_sidebar_reset();
 	rt_sidebar_select(RT_TAB_SEARCH);
 	rt_test_expect_true(run, rt_state()->sidebar.tab == RT_TAB_SEARCH, dd_string_cstr("the Search tab is shown"));
-	rt_sidebar_reset();
-}
-
-static void should_clear_filters_on_button_press(rt_test_run* run)
-{
-	rt_sidebar_reset();
-	rt_sidebar_state* s = &rt_state()->sidebar;
-	s->filter_category = RT_CODE_CPP_SOURCE;
-	s->filter_day = 150000;
-	ui_event ev;
-	memset(&ev, 0, sizeof ev);
-	ev.type = UI_EV_PRESS;
-	ev.id = RT_SIDE_FILTER_CLEAR;
-	rt_test_expect_equal_i64(run, UI_DONE, (int64_t)rt_sidebar_fn(NULL, &s->view.view, &ev, NULL),
-	                         dd_string_cstr("clear filter button is handled"));
-	rt_test_expect_true(run, s->filter_category == RT_CODE_COUNT, dd_string_cstr("category filter cleared"));
-	rt_test_expect_equal_i64(run, 0, s->filter_day, dd_string_cstr("day filter cleared"));
 	rt_sidebar_reset();
 }
 
@@ -151,19 +132,14 @@ static void should_resize_above_and_scroll_below_the_same_sidebar_rail(rt_test_r
 	s->view = (rt_sidebar_view){0};
 }
 
-static void should_start_on_files_with_no_filter_case(dd_test* t)
+static void should_start_on_files_case(dd_test* t)
 {
-	rt_test_case(t, should_start_on_files_with_no_filter);
+	rt_test_case(t, should_start_on_files);
 }
 
 static void should_select_the_tab_it_is_given_case(dd_test* t)
 {
 	rt_test_case(t, should_select_the_tab_it_is_given);
-}
-
-static void should_clear_filters_on_button_press_case(dd_test* t)
-{
-	rt_test_case(t, should_clear_filters_on_button_press);
 }
 
 static void should_resize_above_and_scroll_below_the_same_sidebar_rail_case(dd_test* t)
@@ -172,9 +148,8 @@ static void should_resize_above_and_scroll_below_the_same_sidebar_rail_case(dd_t
 }
 
 static const dd_test_case cases[] = {
-	{"should_start_on_files_with_no_filter", should_start_on_files_with_no_filter_case},
+	{"should_start_on_files", should_start_on_files_case},
 	{"should_select_the_tab_it_is_given", should_select_the_tab_it_is_given_case},
-	{"should_clear_filters_on_button_press", should_clear_filters_on_button_press_case},
 	{"should_resize_above_and_scroll_below_the_same_sidebar_rail",
      should_resize_above_and_scroll_below_the_same_sidebar_rail_case},
 };

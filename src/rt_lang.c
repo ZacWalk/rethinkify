@@ -18,42 +18,11 @@
 
 static const size_t lang_npos = SIZE_MAX;
 
-static bool is_id_start(const uint8_t c)
-{
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80;
-}
-
-static bool is_id_char(const uint8_t c)
-{
-	return is_id_start(c) || (c >= '0' && c <= '9');
-}
-
 static bool is_text(const dd_string s, const char* text)
 {
 	const size_t n = strlen(text);
 	return s.len == n && (n == 0 || memcmp(s.p, text, n) == 0);
 }
-
-static bool starts_with(const dd_string s, const char* prefix)
-{
-	const size_t n = strlen(prefix);
-	return s.len >= n && (n == 0 || memcmp(s.p, prefix, n) == 0);
-}
-
-static bool has_bom(const dd_string s)
-{
-	return s.len >= 3 && s.p[0] == 0xEF && s.p[1] == 0xBB && s.p[2] == 0xBF;
-}
-
-static const dd_string rust_keywords[] = {
-	DD_STR("Self"),     DD_STR("as"),    DD_STR("async"),  DD_STR("await"), DD_STR("break"),  DD_STR("const"),
-	DD_STR("continue"), DD_STR("crate"), DD_STR("dyn"),    DD_STR("else"),  DD_STR("enum"),   DD_STR("extern"),
-	DD_STR("false"),    DD_STR("fn"),    DD_STR("for"),    DD_STR("if"),    DD_STR("impl"),   DD_STR("in"),
-	DD_STR("let"),      DD_STR("loop"),  DD_STR("match"),  DD_STR("mod"),   DD_STR("move"),   DD_STR("mut"),
-	DD_STR("pub"),      DD_STR("ref"),   DD_STR("return"), DD_STR("self"),  DD_STR("static"), DD_STR("struct"),
-	DD_STR("super"),    DD_STR("trait"), DD_STR("true"),   DD_STR("type"),  DD_STR("union"),  DD_STR("unsafe"),
-	DD_STR("use"),      DD_STR("where"), DD_STR("while"),
-};
 
 static const dd_string csharp_keywords[] = {
 	DD_STR("abstract"),  DD_STR("as"),       DD_STR("async"),    DD_STR("await"),     DD_STR("base"),
@@ -93,34 +62,10 @@ static const dd_string typescript_keywords[] = {
 	DD_STR("while"),      DD_STR("yield"),
 };
 
-static const dd_string python_keywords[] = {
-	DD_STR("False"),  DD_STR("None"),     DD_STR("True"),  DD_STR("and"),    DD_STR("as"),       DD_STR("assert"),
-	DD_STR("async"),  DD_STR("await"),    DD_STR("break"), DD_STR("class"),  DD_STR("continue"), DD_STR("def"),
-	DD_STR("del"),    DD_STR("elif"),     DD_STR("else"),  DD_STR("except"), DD_STR("finally"),  DD_STR("for"),
-	DD_STR("from"),   DD_STR("global"),   DD_STR("if"),    DD_STR("import"), DD_STR("in"),       DD_STR("is"),
-	DD_STR("lambda"), DD_STR("nonlocal"), DD_STR("not"),   DD_STR("or"),     DD_STR("pass"),     DD_STR("raise"),
-	DD_STR("return"), DD_STR("try"),      DD_STR("while"), DD_STR("with"),   DD_STR("yield"),
-};
-
 static bool word_in(const dd_string word, const dd_string* words, const size_t count)
 {
 	for (size_t i = 0; i < count; ++i)
 		if (dd_string_eq(word, words[i])) return true;
-	return false;
-}
-
-static bool is_keyword(const rt_language lang, const dd_string word)
-{
-	switch (lang)
-	{
-	case RT_LANG_RUST: return word_in(word, rust_keywords, LANG_COUNT(rust_keywords));
-	case RT_LANG_CSHARP: return word_in(word, csharp_keywords, LANG_COUNT(csharp_keywords));
-	case RT_LANG_TYPESCRIPT: return word_in(word, typescript_keywords, LANG_COUNT(typescript_keywords));
-	case RT_LANG_PYTHON: return word_in(word, python_keywords, LANG_COUNT(python_keywords));
-	case RT_LANG_NONE:
-	case RT_LANG_CPP:
-	case RT_LANG_COUNT: return false;
-	}
 	return false;
 }
 
@@ -167,17 +112,18 @@ static dd_string list_text(const lang_list* list)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The byte scanner: tokens for the declaration parsers, and the body skipper with its metrics
+// The tokens the parsers read
 // ---------------------------------------------------------------------------------------------------------------------
 
-enum
+typedef enum lang_kind
 {
 	LT_END,
-	LT_IDENT,
+	LT_WORD,
 	LT_STRING,
 	LT_PUNCT,
+	LT_HOLE,
 	LT_OTHER,
-};
+} lang_kind;
 
 typedef struct lang_tok
 {
@@ -185,496 +131,89 @@ typedef struct lang_tok
 	uint32_t offset;
 	uint32_t line;
 	uint32_t col;
-	uint8_t kind;
+	lang_kind kind;
+	bool first;         // the first token of its line
+	bool directive;     // on the line of a preprocessor directive
+	bool continued;     // the rest of a string that began on an earlier line
+	bool after_comment; // a comment lies between it and the token before
 } lang_tok;
 
-typedef struct clike
+static lang_kind kind_of(const txt_token* t)
 {
-	dd_string src;
-	rt_language lang;
-	size_t pos;
-	size_t line_start;
-	uint32_t line;
-} clike;
-
-static void clike_init(clike* s, const dd_string src, const rt_language lang)
-{
-	memset(s, 0, sizeof *s);
-	s->src = src;
-	s->lang = lang;
-	if (has_bom(src)) s->pos = 3;
+	if (t->kind == TXT_TOKEN_WORD) return LT_WORD;
+	if (t->kind == TXT_TOKEN_STRING) return LT_STRING;
+	if (t->kind == TXT_TOKEN_PUNCT) return LT_PUNCT;
+	if (t->kind == TXT_TOKEN_HOLE) return LT_HOLE;
+	return LT_OTHER;
 }
 
-static lang_tok tok_of(const dd_string text, const uint32_t offset, const uint32_t line, const uint32_t col,
-                       const uint8_t kind)
+// The next token that is no comment; LT_END after the last.
+static lang_tok lang_next(txt_lexer* lex)
 {
-	lang_tok t;
-	t.text = text;
-	t.offset = offset;
-	t.line = line;
-	t.col = col;
-	t.kind = kind;
-	return t;
+	lang_tok out;
+	txt_token t;
+	memset(&out, 0, sizeof out);
+	while (txt_lex_next(lex, &t))
+	{
+		if (t.kind == TXT_TOKEN_COMMENT)
+		{
+			out.after_comment = true;
+			continue;
+		}
+		out.text = txt_token_text(lex->text, &t);
+		out.offset = (uint32_t)t.offset;
+		out.line = t.line;
+		out.col = t.column;
+		out.kind = kind_of(&t);
+		out.first = t.first_on_line;
+		out.directive = t.in_directive;
+		out.continued = t.continued;
+		return out;
+	}
+	out.offset = (uint32_t)lex->text.len;
+	out.line = lex->line;
+	return out;
 }
 
-static void clike_line_comment(clike* s)
+static bool is_punct(const lang_tok* t, const char* text)
 {
-	const uint8_t* nl = memchr(s->src.p + s->pos, '\n', s->src.len - s->pos);
-	s->pos = nl != NULL ? (size_t)(nl - s->src.p) : s->src.len;
+	return t->kind == LT_PUNCT && is_text(t->text, text);
 }
 
-static void clike_block_comment(clike* s, const bool nested)
+static bool is_word(const lang_tok* t, const char* text)
 {
-	const uint8_t* d = s->src.p;
-	const size_t n = s->src.len;
+	return t->kind == LT_WORD && is_text(t->text, text);
+}
+
+// Skips the braced body whose '{' has just been read, and returns the token that closes it.
+static lang_tok skip_body(txt_lexer* lex)
+{
 	int32_t depth = 1;
-	s->pos += 2;
-	while (s->pos < n && depth > 0)
+	for (;;)
 	{
-		if (d[s->pos] == '\n')
-		{
-			++s->pos;
-			++s->line;
-			s->line_start = s->pos;
-		}
-		else if (nested && d[s->pos] == '/' && s->pos + 1 < n && d[s->pos + 1] == '*')
-		{
-			++depth;
-			s->pos += 2;
-		}
-		else if (d[s->pos] == '*' && s->pos + 1 < n && d[s->pos + 1] == '/')
-		{
-			--depth;
-			s->pos += 2;
-		}
-		else ++s->pos;
+		const lang_tok t = lang_next(lex);
+		if (t.kind == LT_END) return t;
+		if (is_punct(&t, "{")) ++depth;
+		else if (is_punct(&t, "}") && --depth == 0) return t;
 	}
 }
 
-static void clike_quoted(clike* s, const uint8_t quote, const bool multiline)
+// The length of the mark before a name that is not part of it: C#'s @class, Rust's r#type and JavaScript's #field.
+static size_t mark_of(const dd_string word)
 {
-	const uint8_t* d = s->src.p;
-	const size_t n = s->src.len;
-	++s->pos;
-	while (s->pos < n)
-	{
-		const uint8_t c = d[s->pos];
-		if (c == '\\' && s->pos + 1 < n)
-		{
-			if (d[s->pos + 1] == '\n')
-			{
-				++s->line;
-				s->line_start = s->pos + 2;
-			}
-			s->pos += 2;
-			continue;
-		}
-		if (c == quote)
-		{
-			++s->pos;
-			return;
-		}
-		if (c == '\n')
-		{
-			if (!multiline) return;
-			++s->line;
-			s->line_start = s->pos + 1;
-		}
-		++s->pos;
-	}
+	if (word.len > 1 && (word.p[0] == '@' || word.p[0] == '#')) return 1;
+	return word.len > 2 && word.p[0] == 'r' && word.p[1] == '#' ? 2 : 0;
 }
 
-// Skips a string literal, a character or a template at pos, of the language's kinds; false when none starts there.
-static bool clike_string(clike* s)
+// A string's text between its quotes, or nothing when it is only part of one.
+static dd_string unquoted(const dd_string s)
 {
-	const uint8_t* d = s->src.p;
-	const size_t n = s->src.len;
-	const uint8_t c = d[s->pos];
-
-	if (s->lang == RT_LANG_RUST)
-	{
-		size_t p = s->pos;
-		if (c == 'b' && p + 1 < n && d[p + 1] == 'r') ++p;
-		if (p < n && d[p] == 'r')
-		{
-			size_t q = p + 1;
-			size_t hashes = 0;
-			while (q < n && d[q] == '#')
-			{
-				++hashes;
-				++q;
-			}
-			if (q < n && d[q] == '"')
-			{
-				s->pos = q + 1;
-				while (s->pos < n)
-				{
-					if (d[s->pos] == '\n')
-					{
-						++s->pos;
-						++s->line;
-						s->line_start = s->pos;
-						continue;
-					}
-					if (d[s->pos] == '"')
-					{
-						size_t h = 0;
-						while (s->pos + 1 + h < n && h < hashes && d[s->pos + 1 + h] == '#') ++h;
-						if (h == hashes)
-						{
-							s->pos += 1 + hashes;
-							return true;
-						}
-					}
-					++s->pos;
-				}
-				return true;
-			}
-		}
-		if (c == 'b' && s->pos + 1 < n && d[s->pos + 1] == '"')
-		{
-			++s->pos;
-			clike_quoted(s, '"', true);
-			return true;
-		}
-		if (c == '\'')
-		{
-			if (s->pos + 2 < n && d[s->pos + 1] == '\\')
-			{
-				clike_quoted(s, '\'', false);
-				return true;
-			}
-			if (s->pos + 2 < n && d[s->pos + 2] == '\'')
-			{
-				s->pos += 3;
-				return true;
-			}
-			return false;
-		}
-	}
-
-	if (s->lang == RT_LANG_CSHARP)
-	{
-		if ((c == '@' && s->pos + 1 < n && d[s->pos + 1] == '"') ||
-		    ((c == '$' || c == '@') && s->pos + 2 < n && (d[s->pos + 1] == '@' || d[s->pos + 1] == '$') &&
-		     d[s->pos + 2] == '"'))
-		{
-			s->pos += d[s->pos + 1] == '"' ? 2 : 3;
-			while (s->pos < n)
-			{
-				if (d[s->pos] == '\n')
-				{
-					++s->pos;
-					++s->line;
-					s->line_start = s->pos;
-				}
-				else if (d[s->pos] == '"')
-				{
-					if (s->pos + 1 < n && d[s->pos + 1] == '"') s->pos += 2;
-					else
-					{
-						++s->pos;
-						return true;
-					}
-				}
-				else ++s->pos;
-			}
-			return true;
-		}
-		if (c == '"' && s->pos + 2 < n && d[s->pos + 1] == '"' && d[s->pos + 2] == '"')
-		{
-			s->pos += 3;
-			while (s->pos < n)
-			{
-				if (d[s->pos] == '\n')
-				{
-					++s->pos;
-					++s->line;
-					s->line_start = s->pos;
-				}
-				else if (d[s->pos] == '"' && s->pos + 2 < n && d[s->pos + 1] == '"' && d[s->pos + 2] == '"')
-				{
-					s->pos += 3;
-					return true;
-				}
-				else ++s->pos;
-			}
-			return true;
-		}
-		if (c == '$' && s->pos + 1 < n && d[s->pos + 1] == '"')
-		{
-			++s->pos;
-			clike_quoted(s, '"', false);
-			return true;
-		}
-	}
-
-	if (s->lang == RT_LANG_TYPESCRIPT && c == '`')
-	{
-		clike_quoted(s, '`', true);
-		return true;
-	}
-
-	if (c == '"' || c == '\'')
-	{
-		clike_quoted(s, c, s->lang == RT_LANG_RUST);
-		return true;
-	}
-	return false;
-}
-
-static rt_block_metrics metrics_of(const uint32_t line, const uint32_t complexity, const uint32_t max_nesting)
-{
-	rt_block_metrics m;
-	m.end_line = line;
-	m.complexity = complexity > UINT16_MAX ? UINT16_MAX : (uint16_t)complexity;
-	m.max_nesting = max_nesting > UINT8_MAX ? UINT8_MAX : (uint8_t)max_nesting;
-	return m;
-}
-
-static lang_tok clike_next(clike* s)
-{
-	const uint8_t* d = s->src.p;
-	const size_t n = s->src.len;
-	while (s->pos < n)
-	{
-		const uint8_t c = d[s->pos];
-		if (c == '\n')
-		{
-			++s->pos;
-			++s->line;
-			s->line_start = s->pos;
-			continue;
-		}
-		if (c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f')
-		{
-			++s->pos;
-			continue;
-		}
-		if (c == '/' && s->pos + 1 < n)
-		{
-			if (d[s->pos + 1] == '/')
-			{
-				clike_line_comment(s);
-				continue;
-			}
-			if (d[s->pos + 1] == '*')
-			{
-				clike_block_comment(s, s->lang == RT_LANG_RUST);
-				continue;
-			}
-		}
-		if (s->lang == RT_LANG_CSHARP && c == '#' && s->pos == s->line_start)
-		{
-			clike_line_comment(s);
-			continue;
-		}
-
-		const size_t off = s->pos;
-		const uint32_t ln = s->line;
-		const uint32_t col = (uint32_t)(s->pos - s->line_start);
-		if (clike_string(s)) return tok_of(ld_string_make(d + off, s->pos - off), (uint32_t)off, ln, col, LT_STRING);
-		if (is_id_start(c))
-		{
-			++s->pos;
-			while (s->pos < n && is_id_char(d[s->pos])) ++s->pos;
-			return tok_of(ld_string_make(d + off, s->pos - off), (uint32_t)off, ln, col, LT_IDENT);
-		}
-		if (c >= '0' && c <= '9')
-		{
-			++s->pos;
-			while (s->pos < n && (is_id_char(d[s->pos]) || d[s->pos] == '.')) ++s->pos;
-			return tok_of(ld_string_make(d + off, s->pos - off), (uint32_t)off, ln, col, LT_OTHER);
-		}
-		if (c == ':' && s->pos + 1 < n && d[s->pos + 1] == ':')
-		{
-			s->pos += 2;
-			return tok_of(dd_string_cstr("::"), (uint32_t)off, ln, col, LT_PUNCT);
-		}
-		if (c == '=' && s->pos + 1 < n && d[s->pos + 1] == '>')
-		{
-			s->pos += 2;
-			return tok_of(dd_string_cstr("=>"), (uint32_t)off, ln, col, LT_PUNCT);
-		}
-		if (c == '-' && s->pos + 1 < n && d[s->pos + 1] == '>')
-		{
-			s->pos += 2;
-			return tok_of(dd_string_cstr("->"), (uint32_t)off, ln, col, LT_PUNCT);
-		}
-		++s->pos;
-		return tok_of(ld_string_make(d + off, 1), (uint32_t)off, ln, col, LT_PUNCT);
-	}
-	return tok_of(ld_string_make(NULL, 0), (uint32_t)s->pos, s->line, (uint32_t)(s->pos - s->line_start), LT_END);
-}
-
-// Skips the braced body whose '{' has just been read, through its '}'. Each identifier of the body of two bytes or more goes to
-// on_ident; the metrics are the body's closing line, its Cognitive Complexity and its deepest nesting.
-static rt_block_metrics clike_skip_body(clike* s, const rt_ident_fn on_ident, void* ctx)
-{
-	const uint8_t* d = s->src.p;
-	const size_t n = s->src.len;
-	int32_t depth = 1;
-	int32_t paren_depth = 0;
-	uint32_t ctrl_depth = 0;
-	uint64_t ctrl_mask = 0;
-	bool expect_ctrl_brace = false;
-	uint32_t complexity = 0;
-	uint32_t max_nesting = 0;
-	bool after_else = false;
-	uint8_t last_logic_op = 0;
-
-	while (s->pos < n)
-	{
-		const uint8_t c = d[s->pos];
-		if (c == '\n')
-		{
-			++s->pos;
-			++s->line;
-			s->line_start = s->pos;
-			continue;
-		}
-		if (c == ' ' || c == '\t' || c == '\r')
-		{
-			++s->pos;
-			continue;
-		}
-		if (c == '{')
-		{
-			if (expect_ctrl_brace && depth < 64)
-			{
-				ctrl_mask |= UINT64_C(1) << depth;
-				++ctrl_depth;
-				if (ctrl_depth > max_nesting) max_nesting = ctrl_depth;
-			}
-			expect_ctrl_brace = false;
-			++depth;
-			after_else = false;
-			last_logic_op = 0;
-			++s->pos;
-			continue;
-		}
-		if (c == '}')
-		{
-			expect_ctrl_brace = false;
-			after_else = false;
-			last_logic_op = 0;
-			++s->pos;
-			--depth;
-			if (depth == 0) return metrics_of(s->line, complexity, max_nesting);
-			if (depth > 0 && depth < 64 && (ctrl_mask & (UINT64_C(1) << depth)) != 0)
-			{
-				ctrl_mask &= ~(UINT64_C(1) << depth);
-				if (ctrl_depth > 0) --ctrl_depth;
-			}
-			continue;
-		}
-		if (c == '/' && s->pos + 1 < n)
-		{
-			if (d[s->pos + 1] == '/')
-			{
-				clike_line_comment(s);
-				continue;
-			}
-			if (d[s->pos + 1] == '*')
-			{
-				clike_block_comment(s, s->lang == RT_LANG_RUST);
-				continue;
-			}
-		}
-		if (clike_string(s)) continue;
-		if ((c == '&' || c == '|') && s->pos + 1 < n && d[s->pos + 1] == c)
-		{
-			if (last_logic_op != c)
-			{
-				++complexity;
-				last_logic_op = c;
-			}
-			s->pos += 2;
-			continue;
-		}
-		if (c == '?' && s->lang != RT_LANG_RUST &&
-		    !(s->pos + 1 < n && (d[s->pos + 1] == '.' || d[s->pos + 1] == '?' || d[s->pos + 1] == '[')))
-		{
-			complexity += 1u + ctrl_depth;
-			if (ctrl_depth + 1u > max_nesting) max_nesting = ctrl_depth + 1u;
-			last_logic_op = 0;
-			++s->pos;
-			continue;
-		}
-		if (c == '(')
-		{
-			++paren_depth;
-			++s->pos;
-			continue;
-		}
-		if (c == ';')
-		{
-			last_logic_op = 0;
-			after_else = false;
-			if (paren_depth == 0) expect_ctrl_brace = false;
-			++s->pos;
-			continue;
-		}
-		if (c == ')')
-		{
-			if (paren_depth > 0) --paren_depth;
-			last_logic_op = 0;
-			after_else = false;
-			++s->pos;
-			continue;
-		}
-		if (c == ',')
-		{
-			last_logic_op = 0;
-			after_else = false;
-			++s->pos;
-			continue;
-		}
-		if (is_id_start(c))
-		{
-			const size_t s0 = s->pos++;
-			while (s->pos < n && is_id_char(d[s->pos])) ++s->pos;
-			const dd_string id = ld_string_make(d + s0, s->pos - s0);
-			if (id.len >= 2 && id.len <= 7)
-			{
-				if (is_text(id, "if"))
-				{
-					complexity += after_else ? 1u : 1u + ctrl_depth;
-					if (!after_else && ctrl_depth + 1u > max_nesting) max_nesting = ctrl_depth + 1u;
-					after_else = false;
-					expect_ctrl_brace = true;
-					last_logic_op = 0;
-					continue;
-				}
-				if (is_text(id, "else"))
-				{
-					after_else = true;
-					expect_ctrl_brace = true;
-					last_logic_op = 0;
-					continue;
-				}
-				if (is_text(id, "for") || is_text(id, "foreach") || is_text(id, "while") || is_text(id, "loop") ||
-				    is_text(id, "match") || is_text(id, "switch") || is_text(id, "catch"))
-				{
-					complexity += 1u + ctrl_depth;
-					if (ctrl_depth + 1u > max_nesting) max_nesting = ctrl_depth + 1u;
-					after_else = false;
-					expect_ctrl_brace = true;
-					last_logic_op = 0;
-					continue;
-				}
-			}
-			after_else = false;
-			if (on_ident != NULL && id.len >= 2) on_ident(ctx, id);
-			continue;
-		}
-		++s->pos;
-	}
-	return metrics_of(s->line, complexity, max_nesting);
+	if (s.len < 2 || s.p[0] != s.p[s.len - 1]) return ld_string_make(NULL, 0);
+	return ld_string_sub(s, 1, s.len - 2);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The parse: its symbols, includes and scopes, and their names
+// The symbols, and the scopes they are in
 // ---------------------------------------------------------------------------------------------------------------------
 
 typedef struct lang_scope
@@ -682,7 +221,7 @@ typedef struct lang_scope
 	uint32_t name; // the scope's name, its offset in the context's pool
 	uint32_t len;
 	size_t sym;     // the symbol the scope declares, or lang_npos
-	int32_t indent; // Python: the indentation of the line that opened it
+	int32_t indent; // Python: the indentation of the line that opened it; TypeScript: what the scope holds
 } lang_scope;
 
 typedef struct lang_ctx
@@ -690,9 +229,6 @@ typedef struct lang_ctx
 	dd_arena* scratch;
 	rt_names* names;
 	uint32_t file;
-	rt_ident_fn on_ident;
-	void* ident_ctx;
-	rt_language lang;
 	lang_list symbols;  // rt_symbol
 	lang_list includes; // rt_include
 	lang_list scopes;   // lang_scope
@@ -711,31 +247,20 @@ static lang_scope* scope_at(lang_ctx* c, const size_t i)
 	return (lang_scope*)c->scopes.p + i;
 }
 
-// The identifiers the caller wants: two bytes or more, and no keyword of the language.
-static void ctx_feed(lang_ctx* c, const dd_string id)
-{
-	if (c->on_ident == NULL || id.len < 2 || is_keyword(c->lang, id)) return;
-	c->on_ident(c->ident_ctx, id);
-}
-
-static void feed_cb(void* ctx, const dd_string id)
-{
-	ctx_feed((lang_ctx*)ctx, id);
-}
-
 static size_t emit(lang_ctx* c, const dd_string scope, const dd_string name, const rt_symbol_kind kind,
                    const lang_tok tok, const bool is_def)
 {
-	if (name.len == 0) return lang_npos;
+	const size_t mark = mark_of(name);
+	if (name.len == mark) return lang_npos;
 	rt_symbol s;
 	memset(&s, 0, sizeof s);
-	s.name = rt_names_id(c->names, name);
+	s.name = rt_names_id(c->names, ld_string_sub(name, mark, name.len - mark));
 	s.scope = rt_names_id(c->names, scope);
 	s.file = c->file;
-	s.offset = tok.offset;
+	s.offset = tok.offset + (uint32_t)mark;
 	s.line = tok.line;
 	s.end_line = tok.line;
-	s.column = tok.col > UINT16_MAX ? UINT16_MAX : (uint16_t)tok.col;
+	s.column = tok.col + mark > UINT16_MAX ? UINT16_MAX : (uint16_t)(tok.col + mark);
 	s.kind = (uint8_t)kind;
 	s.flags = is_def ? (uint8_t)RT_SYMBOL_DEFINITION : 0;
 	if (!list_push(c->scratch, &c->symbols, sizeof s, &s))
@@ -769,8 +294,10 @@ static size_t emit_in(lang_ctx* c, const dd_string prefix, const char* sep, cons
 	return emit(c, scope, name, kind, tok, is_def);
 }
 
-static void scope_push(lang_ctx* c, const dd_string name, const size_t sym, const int32_t indent)
+static void scope_push(lang_ctx* c, const dd_string text, const size_t sym, const int32_t indent)
 {
+	const size_t mark = mark_of(text);
+	const dd_string name = ld_string_sub(text, mark, text.len - mark);
 	lang_scope s;
 	s.name = (uint32_t)c->pool.len;
 	s.len = (uint32_t)name.len;
@@ -794,27 +321,19 @@ static void include_push(lang_ctx* c, const dd_string name, const uint32_t line,
 	if (!list_push(c->scratch, &c->includes, sizeof inc, &inc)) c->failed = true;
 }
 
-// A symbol's body: its closing line, and with metrics its complexity and nesting.
-static void set_body(lang_ctx* c, const size_t idx, const rt_block_metrics bm, const bool metrics)
+// The line a symbol's body or statement ends on.
+static void set_end(lang_ctx* c, const size_t idx, const uint32_t line)
 {
 	if (idx >= c->symbols.len / sizeof(rt_symbol)) return;
 	rt_symbol* s = sym_at(c, idx);
-	s->end_line = s->line > bm.end_line ? s->line : bm.end_line;
-	if (!metrics) return;
-	s->complexity = bm.complexity;
-	s->max_nesting = bm.max_nesting;
+	s->end_line = s->line > line ? s->line : line;
 }
 
 // A brace that closes a scope at line: the scope's symbol ends there.
 static void close_brace(lang_ctx* c, const uint32_t line)
 {
 	if (c->scopes.len == 0) return;
-	const size_t idx = scope_at(c, c->scopes.len / sizeof(lang_scope) - 1)->sym;
-	if (idx < c->symbols.len / sizeof(rt_symbol))
-	{
-		rt_symbol* s = sym_at(c, idx);
-		s->end_line = s->line > line ? s->line : line;
-	}
+	set_end(c, scope_at(c, c->scopes.len / sizeof(lang_scope) - 1)->sym, line);
 	scope_pop(c);
 }
 
@@ -835,12 +354,15 @@ static void close_open(lang_ctx* c, const uint32_t eof_line)
 
 typedef struct rust_state
 {
-	clike sc;
+	txt_lexer lex;
 	rt_symbol_kind pending;
 	bool in_impl;
 	bool in_use;
+	bool in_extern;
 	bool expect_name;
-	bool saw_for_in_impl;
+	bool saw_where; // the bounds of an impl, which name no target
+	bool saw_as;    // the name a use renames its path to
+	bool saw_assign;
 	lang_tok name_tok;
 	dd_string impl_target;
 	lang_list use_path;
@@ -855,146 +377,140 @@ static void rust_reset(rust_state* s)
 	s->pending = RT_SYM_UNKNOWN;
 	s->in_impl = false;
 	s->in_use = false;
+	s->in_extern = false;
 	s->expect_name = false;
-	s->saw_for_in_impl = false;
+	s->saw_where = false;
+	s->saw_as = false;
+	s->saw_assign = false;
 	memset(&s->name_tok, 0, sizeof s->name_tok);
 	s->impl_target = ld_string_make(NULL, 0);
 	s->use_path.len = 0;
 	s->angle = 0;
 }
 
+static size_t rust_emit(lang_ctx* c, const rust_state* s, const bool is_def)
+{
+	if (is_text(s->name_tok.text, "_")) return lang_npos;
+	return emit_in(c, ld_string_make(NULL, 0), "::", s->name_tok.text, s->pending, s->name_tok, is_def);
+}
+
+static void rust_use(lang_ctx* c, rust_state* s)
+{
+	dd_string path = list_text(&s->use_path);
+	if (path.len >= 2 && path.p[path.len - 1] == ':') path.len -= 2;
+	if (path.len != 0) include_push(c, path, s->use_line, false);
+}
+
+static void rust_open(lang_ctx* c, rust_state* s)
+{
+	if (s->in_use) rust_use(c, s);
+	else if (s->in_impl)
+	{
+		scope_push(c, s->impl_target, lang_npos, 0);
+		rust_reset(s);
+		return;
+	}
+	else if (s->pending == RT_SYM_MODULE || s->pending == RT_SYM_TRAIT)
+	{
+		const size_t idx = rust_emit(c, s, true);
+		scope_push(c, s->name_tok.text, idx, 0);
+		rust_reset(s);
+		return;
+	}
+	else if (s->pending == RT_SYM_VARIABLE || s->pending == RT_SYM_TYPE_ALIAS)
+	{
+		// A value, whose item goes on to its semicolon.
+		(void)skip_body(&s->lex);
+		return;
+	}
+	else if (s->pending != RT_SYM_UNKNOWN)
+	{
+		const size_t idx = rust_emit(c, s, true);
+		set_end(c, idx, skip_body(&s->lex).line);
+		rust_reset(s);
+		return;
+	}
+	else if (s->in_extern)
+	{
+		scope_push(c, ld_string_make(NULL, 0), lang_npos, 0);
+		rust_reset(s);
+		return;
+	}
+	(void)skip_body(&s->lex);
+	rust_reset(s);
+}
+
+static void rust_semicolon(lang_ctx* c, rust_state* s, const uint32_t line)
+{
+	if (s->in_use) rust_use(c, s);
+	else if (s->pending == RT_SYM_MODULE && s->name_tok.text.len != 0)
+	{
+		rust_emit(c, s, false);
+		include_push(c, s->name_tok.text, s->name_tok.line, true);
+	}
+	else if (s->pending != RT_SYM_UNKNOWN)
+	{
+		const bool is_def = s->pending != RT_SYM_FUNCTION;
+		set_end(c, rust_emit(c, s, is_def), line);
+	}
+	rust_reset(s);
+}
+
 static void rust_punct(lang_ctx* c, rust_state* s, const lang_tok t)
 {
 	const dd_string p = t.text;
-	if (is_text(p, "("))
-	{
-		++s->paren;
-		return;
-	}
-	if (is_text(p, ")"))
-	{
-		if (s->paren > 0) --s->paren;
-		return;
-	}
-	if (is_text(p, "["))
-	{
-		++s->bracket;
-		return;
-	}
-	if (is_text(p, "]"))
-	{
-		if (s->bracket > 0) --s->bracket;
-		return;
-	}
-	if (s->paren > 0 || s->bracket > 0) return;
-	if (is_text(p, "<") && (s->in_impl || s->pending != RT_SYM_UNKNOWN))
-	{
-		++s->angle;
-		return;
-	}
-	if (is_text(p, ">") && s->angle > 0)
-	{
-		--s->angle;
-		return;
-	}
-	if (s->angle > 0) return;
-	if (is_text(p, "::"))
-	{
-		if (s->in_use && s->use_path.len != 0 && !list_append(c->scratch, &s->use_path, dd_string_cstr("::")))
-			c->failed = true;
-		return;
-	}
-	if (is_text(p, "!")) return;
-	if (is_text(p, "{"))
-	{
-		if (s->in_use)
-		{
-			size_t len = s->use_path.len;
-			if (len >= 2 && s->use_path.p[len - 1] == ':' && s->use_path.p[len - 2] == ':') len -= 2;
-			if (len != 0) include_push(c, ld_string_make(s->use_path.p, len), s->use_line, false);
-			(void)clike_skip_body(&s->sc, feed_cb, c);
-			rust_reset(s);
-			return;
-		}
-		if (s->in_impl)
-		{
-			scope_push(c, s->impl_target, lang_npos, 0);
-			rust_reset(s);
-			return;
-		}
-		if (s->pending == RT_SYM_FUNCTION)
-		{
-			const size_t idx = emit_in(c, ld_string_make(NULL, 0), "::", s->name_tok.text, RT_SYM_FUNCTION, s->name_tok,
-			                           true);
-			set_body(c, idx, clike_skip_body(&s->sc, feed_cb, c), true);
-			rust_reset(s);
-			return;
-		}
-		if (s->pending == RT_SYM_MODULE || s->pending == RT_SYM_STRUCT || s->pending == RT_SYM_ENUM ||
-		    s->pending == RT_SYM_TRAIT || s->pending == RT_SYM_UNION)
-		{
-			const size_t idx = emit_in(c, ld_string_make(NULL, 0), "::", s->name_tok.text, s->pending, s->name_tok,
-			                           true);
-			if (s->pending == RT_SYM_MODULE || s->pending == RT_SYM_TRAIT) scope_push(c, s->name_tok.text, idx, 0);
-			else set_body(c, idx, clike_skip_body(&s->sc, feed_cb, c), false);
-			rust_reset(s);
-			return;
-		}
-		if (s->pending == RT_SYM_MACRO)
-		{
-			const size_t idx = emit_in(c, ld_string_make(NULL, 0), "::", s->name_tok.text, RT_SYM_MACRO, s->name_tok,
-			                           true);
-			set_body(c, idx, clike_skip_body(&s->sc, feed_cb, c), false);
-			rust_reset(s);
-			return;
-		}
-		(void)clike_skip_body(&s->sc, feed_cb, c);
-		rust_reset(s);
-		return;
-	}
-	if (is_text(p, "}"))
+	if (is_text(p, "(")) ++s->paren;
+	else if (is_text(p, ")")) s->paren -= s->paren > 0;
+	else if (is_text(p, "[")) ++s->bracket;
+	else if (is_text(p, "]")) s->bracket -= s->bracket > 0;
+	else if (s->paren > 0 || s->bracket > 0) return;
+	else if (is_text(p, "}"))
 	{
 		close_brace(c, t.line);
 		rust_reset(s);
-		return;
 	}
-	if (is_text(p, ";"))
-	{
-		if (s->in_use && s->use_path.len != 0) include_push(c, list_text(&s->use_path), s->use_line, false);
-		else if (s->pending == RT_SYM_MODULE && s->name_tok.text.len != 0)
-		{
-			emit_in(c, ld_string_make(NULL, 0), "::", s->name_tok.text, RT_SYM_MODULE, s->name_tok, false);
-			include_push(c, s->name_tok.text, s->name_tok.line, true);
-		}
-		else if (s->pending != RT_SYM_UNKNOWN && s->name_tok.text.len != 0)
-		{
-			const bool is_def = s->pending == RT_SYM_STRUCT || s->pending == RT_SYM_TYPE_ALIAS ||
-			                    s->pending == RT_SYM_VARIABLE;
-			emit_in(c, ld_string_make(NULL, 0), "::", s->name_tok.text, s->pending, s->name_tok, is_def);
-		}
-		rust_reset(s);
-	}
+	else if (is_text(p, ";")) rust_semicolon(c, s, t.line);
+	else if (is_text(p, "{") && s->angle > 0) (void)skip_body(&s->lex);
+	else if (is_text(p, "{")) rust_open(c, s);
+	else if (is_text(p, "<") && !s->saw_assign && (s->in_impl || s->pending != RT_SYM_UNKNOWN)) ++s->angle;
+	else if (is_text(p, ">") && s->angle > 0) --s->angle;
+	else if (s->angle > 0) return;
+	else if (is_text(p, "=")) s->saw_assign = true;
+	else if (is_text(p, "::") && s->in_use && s->use_path.len != 0 && !list_append(c->scratch, &s->use_path, p))
+		c->failed = true;
+}
+
+static bool rust_expect(rust_state* s, const lang_tok t, const char* word, const rt_symbol_kind kind)
+{
+	if (!is_text(t.text, word)) return false;
+	s->pending = kind;
+	s->expect_name = true;
+	return true;
 }
 
 static void rust_word(lang_ctx* c, rust_state* s, const lang_tok t)
 {
 	if (s->in_use)
 	{
-		if (is_text(t.text, "as")) return;
-		if (!list_append(c->scratch, &s->use_path, t.text)) c->failed = true;
+		if (is_text(t.text, "as")) s->saw_as = true;
+		else if (!s->saw_as && !list_append(c->scratch, &s->use_path, t.text)) c->failed = true;
 		return;
 	}
 	if (s->in_impl)
 	{
-		if (is_text(t.text, "for"))
-		{
-			s->saw_for_in_impl = true;
-			s->impl_target = ld_string_make(NULL, 0);
-			return;
-		}
-		if (is_text(t.text, "where")) return;
-		if (!is_keyword(RT_LANG_RUST, t.text)) s->impl_target = t.text;
+		static const dd_string no_target[] = {DD_STR("const"), DD_STR("dyn"),  DD_STR("mut"),  DD_STR("unsafe"),
+		                                      DD_STR("crate"), DD_STR("self"), DD_STR("super")};
+		if (is_text(t.text, "for")) s->impl_target = ld_string_make(NULL, 0);
+		else if (is_text(t.text, "where")) s->saw_where = true;
+		else if (!s->saw_where && !word_in(t.text, no_target, LANG_COUNT(no_target))) s->impl_target = t.text;
 		return;
+	}
+	if (s->expect_name && s->pending == RT_SYM_VARIABLE)
+	{
+		// `static mut X`, and `const` before a function: `const unsafe extern "C" fn f`.
+		if (is_text(t.text, "mut") || is_text(t.text, "unsafe") || is_text(t.text, "async") ||
+		    is_text(t.text, "extern") || rust_expect(s, t, "fn", RT_SYM_FUNCTION))
+			return;
 	}
 	if (s->expect_name)
 	{
@@ -1002,65 +518,19 @@ static void rust_word(lang_ctx* c, rust_state* s, const lang_tok t)
 		s->expect_name = false;
 		return;
 	}
-	if (is_text(t.text, "fn"))
-	{
-		s->pending = RT_SYM_FUNCTION;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "struct"))
-	{
-		s->pending = RT_SYM_STRUCT;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "enum"))
-	{
-		s->pending = RT_SYM_ENUM;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "trait"))
-	{
-		s->pending = RT_SYM_TRAIT;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "union"))
-	{
-		s->pending = RT_SYM_UNION;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "mod"))
-	{
-		s->pending = RT_SYM_MODULE;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "type"))
-	{
-		s->pending = RT_SYM_TYPE_ALIAS;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "const") || is_text(t.text, "static"))
-	{
-		if (s->pending == RT_SYM_UNKNOWN)
-		{
-			s->pending = RT_SYM_VARIABLE;
-			s->expect_name = true;
-		}
-	}
-	else if (is_text(t.text, "impl"))
-	{
-		s->in_impl = true;
-		s->saw_for_in_impl = false;
-		s->impl_target = ld_string_make(NULL, 0);
-	}
+	if (s->pending != RT_SYM_UNKNOWN) return;
+	if (rust_expect(s, t, "fn", RT_SYM_FUNCTION) || rust_expect(s, t, "struct", RT_SYM_STRUCT) ||
+	    rust_expect(s, t, "enum", RT_SYM_ENUM) || rust_expect(s, t, "trait", RT_SYM_TRAIT) ||
+	    rust_expect(s, t, "union", RT_SYM_UNION) || rust_expect(s, t, "mod", RT_SYM_MODULE) ||
+	    rust_expect(s, t, "type", RT_SYM_TYPE_ALIAS) || rust_expect(s, t, "const", RT_SYM_VARIABLE) ||
+	    rust_expect(s, t, "static", RT_SYM_VARIABLE) || rust_expect(s, t, "macro_rules", RT_SYM_MACRO))
+		return;
+	if (is_text(t.text, "impl")) s->in_impl = true;
+	else if (is_text(t.text, "extern")) s->in_extern = true;
 	else if (is_text(t.text, "use"))
 	{
 		s->in_use = true;
-		s->use_path.len = 0;
 		s->use_line = t.line;
-	}
-	else if (is_text(t.text, "macro_rules"))
-	{
-		s->pending = RT_SYM_MACRO;
-		s->expect_name = true;
 	}
 }
 
@@ -1068,29 +538,20 @@ static void parse_rust(lang_ctx* c, const dd_string text)
 {
 	rust_state s;
 	memset(&s, 0, sizeof s);
-	clike_init(&s.sc, text, RT_LANG_RUST);
-	s.pending = RT_SYM_UNKNOWN;
-	for (lang_tok t = clike_next(&s.sc); t.kind != LT_END && !c->failed; t = clike_next(&s.sc))
+	txt_lex_init(&s.lex, TXT_LANG_RUST, 0, text);
+	for (lang_tok t = lang_next(&s.lex); t.kind != LT_END && !c->failed; t = lang_next(&s.lex))
 	{
-		if (t.kind == LT_IDENT) ctx_feed(c, t.text);
-		if (t.kind == LT_PUNCT)
-		{
-			rust_punct(c, &s, t);
-			continue;
-		}
-		if (s.paren > 0 || s.bracket > 0 || s.angle > 0 || t.kind != LT_IDENT) continue;
-		rust_word(c, &s, t);
+		if (t.kind == LT_PUNCT) rust_punct(c, &s, t);
+		else if (t.kind == LT_WORD && s.paren == 0 && s.bracket == 0 && s.angle == 0) rust_word(c, &s, t);
 	}
-	close_open(c, s.sc.line);
+	close_open(c, s.lex.line);
 }
-
 // ---------------------------------------------------------------------------------------------------------------------
 // C#
 // ---------------------------------------------------------------------------------------------------------------------
 
 typedef struct csharp_state
 {
-	clike sc;
 	rt_symbol_kind tag_kind;
 	bool expect_tag;
 	bool in_using;
@@ -1102,7 +563,6 @@ typedef struct csharp_state
 	lang_tok tag_tok;
 	lang_list ns_accum;
 	lang_list using_accum;
-	lang_list file_namespace;
 	uint32_t using_line;
 	lang_tok last_ident;
 	lang_tok method_tok;
@@ -1112,177 +572,293 @@ typedef struct csharp_state
 	int32_t ident_count;
 } csharp_state;
 
+// An open #if. Its alternatives each start from what stood before it, so that braces split between them close once.
+typedef struct csharp_branch
+{
+	bool body;     // it opened inside a body that is being skipped
+	bool settled;  // the branches still to come are dead
+	int32_t depth; // the body's braces when it opened
+	size_t scopes; // the length of the scopes list, and the innermost of them
+	lang_scope top;
+	csharp_state state;
+} csharp_branch;
+
+typedef struct csharp_parser
+{
+	txt_lexer lex;
+	csharp_state s;
+	lang_list file_namespace;
+	lang_list branches; // csharp_branch
+	lang_kind before;   // the kind of the token before the current one
+	bool before_static; // and whether it was a using's modifier
+} csharp_parser;
+
+typedef enum csharp_directive
+{
+	DIRECTIVE_OTHER,
+	DIRECTIVE_IF,
+	DIRECTIVE_IF_FALSE,
+	DIRECTIVE_ELSE,
+	DIRECTIVE_ENDIF,
+} csharp_directive;
+
+// Reads the name after a directive's '#', and the condition of an #if as far as the word false.
+static csharp_directive csharp_read_directive(txt_lexer* lex)
+{
+	txt_lexer ahead = *lex;
+	lang_tok t = lang_next(&ahead);
+	if (t.kind != LT_WORD || !t.directive || t.first) return DIRECTIVE_OTHER;
+	*lex = ahead;
+	if (is_text(t.text, "endif")) return DIRECTIVE_ENDIF;
+	if (is_text(t.text, "else") || is_text(t.text, "elif")) return DIRECTIVE_ELSE;
+	if (!is_text(t.text, "if")) return DIRECTIVE_OTHER;
+	t = lang_next(&ahead);
+	return is_word(&t, "false") ? DIRECTIVE_IF_FALSE : DIRECTIVE_IF;
+}
+
+static bool is_directive(const lang_tok* t)
+{
+	return t->directive && t->first && is_text(t->text, "#");
+}
+
+// Skips a dead branch: to its #endif, or with stop_at_else to the alternative before it. Returns which ended it.
+static csharp_directive csharp_skip_branch(txt_lexer* lex, const bool stop_at_else)
+{
+	uint32_t depth = 0;
+	for (;;)
+	{
+		const lang_tok t = lang_next(lex);
+		if (t.kind == LT_END) return DIRECTIVE_ENDIF;
+		if (!is_directive(&t)) continue;
+		const csharp_directive d = csharp_read_directive(lex);
+		if (d == DIRECTIVE_IF || d == DIRECTIVE_IF_FALSE) ++depth;
+		else if (d == DIRECTIVE_ELSE && depth == 0 && stop_at_else) return d;
+		else if (d == DIRECTIVE_ENDIF && depth-- == 0) return d;
+	}
+}
+
+static csharp_branch* csharp_branch_top(csharp_parser* p)
+{
+	return p->branches.len == 0 ? NULL : (csharp_branch*)(void*)(p->branches.p + p->branches.len) - 1;
+}
+
+// Follows the directive t starts. depth is the open braces of the body being skipped, or NULL outside one.
+static void csharp_conditional(lang_ctx* c, csharp_parser* p, int32_t* depth)
+{
+	csharp_directive d = csharp_read_directive(&p->lex);
+	csharp_branch* top = csharp_branch_top(p);
+	if (d == DIRECTIVE_IF || d == DIRECTIVE_IF_FALSE)
+	{
+		csharp_branch b;
+		const size_t scopes = c->scopes.len / sizeof(lang_scope);
+		memset(&b, 0, sizeof b);
+		if (d == DIRECTIVE_IF_FALSE)
+		{
+			if (csharp_skip_branch(&p->lex, true) == DIRECTIVE_ENDIF) return;
+			b.settled = true;
+		}
+		b.body = depth != NULL;
+		b.depth = depth != NULL ? *depth : 0;
+		b.scopes = c->scopes.len;
+		if (scopes != 0) b.top = *scope_at(c, scopes - 1);
+		b.state = p->s;
+		if (!list_push(c->scratch, &p->branches, sizeof b, &b)) c->failed = true;
+		return;
+	}
+	if (top == NULL || d == DIRECTIVE_OTHER) return;
+	if (d == DIRECTIVE_ELSE)
+	{
+		// An alternative to a body's own header, or to its end, has been read already.
+		if (!top->settled && top->body == (depth != NULL))
+		{
+			if (depth != NULL)
+			{
+				*depth = top->depth;
+				return;
+			}
+			c->scopes.len = top->scopes;
+			if (top->scopes != 0) *scope_at(c, top->scopes / sizeof(lang_scope) - 1) = top->top;
+			p->s = top->state;
+			return;
+		}
+		(void)csharp_skip_branch(&p->lex, false);
+	}
+	p->branches.len -= sizeof(csharp_branch);
+}
+
+// Skips the braced body whose '{' has just been read, and returns the line that closes it.
+static uint32_t csharp_skip_body(lang_ctx* c, csharp_parser* p)
+{
+	int32_t depth = 1;
+	while (!c->failed)
+	{
+		const lang_tok t = lang_next(&p->lex);
+		if (t.kind == LT_END) return t.line;
+		if (is_directive(&t)) csharp_conditional(c, p, &depth);
+		else if (t.directive) continue;
+		else if (is_punct(&t, "{")) ++depth;
+		else if (is_punct(&t, "}") && --depth == 0) return t.line;
+	}
+	return 0;
+}
+
 static void csharp_reset(csharp_state* s)
 {
-	s->tag_kind = RT_SYM_UNKNOWN;
-	s->expect_tag = false;
-	s->in_using = false;
-	s->in_base_or_where = false;
-	s->saw_assign = false;
-	s->saw_arrow = false;
-	s->is_method = false;
-	s->is_delegate = false;
-	memset(&s->tag_tok, 0, sizeof s->tag_tok);
-	s->ns_accum.len = 0;
-	s->using_accum.len = 0;
-	memset(&s->last_ident, 0, sizeof s->last_ident);
-	memset(&s->method_tok, 0, sizeof s->method_tok);
-	s->angle = 0;
-	s->ident_count = 0;
+	const int32_t paren = s->paren;
+	const int32_t bracket = s->bracket;
+	lang_list ns = s->ns_accum;
+	lang_list path = s->using_accum;
+	ns.len = 0;
+	path.len = 0;
+	memset(s, 0, sizeof *s);
+	s->paren = paren;
+	s->bracket = bracket;
+	s->ns_accum = ns;
+	s->using_accum = path;
 }
 
-static size_t csharp_emit(lang_ctx* c, const csharp_state* s, const dd_string name, const rt_symbol_kind kind,
+static size_t csharp_emit(lang_ctx* c, const csharp_parser* p, const dd_string name, const rt_symbol_kind kind,
                           const lang_tok tok, const bool is_def)
 {
-	return emit_in(c, list_text(&s->file_namespace), ".", name, kind, tok, is_def);
+	return emit_in(c, list_text(&p->file_namespace), ".", name, kind, tok, is_def);
 }
 
-static void csharp_open(lang_ctx* c, csharp_state* s)
+static void csharp_open(lang_ctx* c, csharp_parser* p)
 {
+	csharp_state* s = &p->s;
+	size_t idx = lang_npos;
+	if (s->saw_assign || s->saw_arrow)
+	{
+		// Part of a value, whose member goes on to its semicolon.
+		(void)csharp_skip_body(c, p);
+		return;
+	}
 	if (s->tag_kind == RT_SYM_NAMESPACE)
 	{
 		const dd_string name = list_text(&s->ns_accum);
-		const size_t idx = csharp_emit(c, s, name, RT_SYM_NAMESPACE, s->tag_tok, true);
+		idx = csharp_emit(c, p, name, RT_SYM_NAMESPACE, s->tag_tok, true);
 		scope_push(c, name, idx, 0);
 		csharp_reset(s);
 		return;
 	}
-	if (s->tag_kind == RT_SYM_CLASS || s->tag_kind == RT_SYM_STRUCT || s->tag_kind == RT_SYM_INTERFACE ||
-	    s->tag_kind == RT_SYM_ENUM)
+	if (s->tag_kind != RT_SYM_UNKNOWN)
 	{
-		const size_t idx = csharp_emit(c, s, s->tag_tok.text, s->tag_kind, s->tag_tok, true);
-		if (s->tag_kind == RT_SYM_ENUM) set_body(c, idx, clike_skip_body(&s->sc, feed_cb, c), false);
-		else scope_push(c, s->tag_tok.text, idx, 0);
-		csharp_reset(s);
-		return;
+		idx = csharp_emit(c, p, s->tag_tok.text, s->tag_kind, s->tag_tok, true);
+		if (s->tag_kind != RT_SYM_ENUM)
+		{
+			scope_push(c, s->tag_tok.text, idx, 0);
+			csharp_reset(s);
+			return;
+		}
 	}
-	if (s->is_method && s->method_tok.text.len != 0)
+	else if (s->is_method) idx = csharp_emit(c, p, s->method_tok.text, RT_SYM_FUNCTION, s->method_tok, true);
+	else if (s->ident_count >= 1 && c->scopes.len != 0)
+		idx = csharp_emit(c, p, s->last_ident.text, RT_SYM_PROPERTY, s->last_ident, true);
+	csharp_reset(s);
+	set_end(c, idx, csharp_skip_body(c, p));
+}
+
+static void csharp_semicolon(lang_ctx* c, csharp_parser* p, const uint32_t line)
+{
+	csharp_state* s = &p->s;
+	size_t idx = lang_npos;
+	if (s->tag_kind == RT_SYM_NAMESPACE)
 	{
-		const size_t idx = csharp_emit(c, s, s->method_tok.text, RT_SYM_FUNCTION, s->method_tok, true);
-		set_body(c, idx, clike_skip_body(&s->sc, feed_cb, c), true);
-		csharp_reset(s);
-		return;
+		csharp_emit(c, p, list_text(&s->ns_accum), RT_SYM_NAMESPACE, s->tag_tok, true);
+		p->file_namespace.len = 0;
+		if (!list_append(c->scratch, &p->file_namespace, list_text(&s->ns_accum))) c->failed = true;
 	}
-	if (!s->saw_assign && !s->saw_arrow && s->last_ident.text.len != 0 && s->ident_count >= 1 && c->scopes.len != 0)
+	else if (s->in_using)
 	{
-		const size_t idx = csharp_emit(c, s, s->last_ident.text, RT_SYM_PROPERTY, s->last_ident, true);
-		set_body(c, idx, clike_skip_body(&s->sc, feed_cb, c), true);
-		csharp_reset(s);
-		return;
+		if (s->using_accum.len != 0) include_push(c, list_text(&s->using_accum), s->using_line, false);
 	}
-	(void)clike_skip_body(&s->sc, feed_cb, c);
+	else if (s->tag_kind != RT_SYM_UNKNOWN) idx = csharp_emit(c, p, s->tag_tok.text, s->tag_kind, s->tag_tok, true);
+	else if (s->is_delegate) idx = csharp_emit(c, p, s->method_tok.text, RT_SYM_DELEGATE, s->method_tok, true);
+	else if (s->is_method)
+	{
+		// Outside a type, a name and its parentheses are a call among the top-level statements.
+		if (c->scopes.len != 0 || s->saw_arrow)
+			idx = csharp_emit(c, p, s->method_tok.text, RT_SYM_FUNCTION, s->method_tok, s->saw_arrow);
+	}
+	else if (s->saw_arrow) idx = csharp_emit(c, p, s->last_ident.text, RT_SYM_PROPERTY, s->last_ident, true);
+	set_end(c, idx, line);
 	csharp_reset(s);
 }
 
-static void csharp_semicolon(lang_ctx* c, csharp_state* s)
+static void csharp_punct(lang_ctx* c, csharp_parser* parser, const lang_tok t)
 {
-	if (s->tag_kind == RT_SYM_NAMESPACE && s->ns_accum.len != 0)
-	{
-		csharp_emit(c, s, list_text(&s->ns_accum), RT_SYM_NAMESPACE, s->tag_tok, true);
-		s->file_namespace.len = 0;
-		if (!list_append(c->scratch, &s->file_namespace, list_text(&s->ns_accum))) c->failed = true;
-	}
-	else if (s->in_using && s->using_accum.len != 0) include_push(c, list_text(&s->using_accum), s->using_line, false);
-	else if (s->tag_kind != RT_SYM_UNKNOWN && s->tag_tok.text.len != 0)
-		csharp_emit(c, s, s->tag_tok.text, s->tag_kind, s->tag_tok, true);
-	else if (s->is_delegate && s->method_tok.text.len != 0)
-		csharp_emit(c, s, s->method_tok.text, RT_SYM_DELEGATE, s->method_tok, true);
-	else if (s->is_method && s->method_tok.text.len != 0)
-		csharp_emit(c, s, s->method_tok.text, RT_SYM_FUNCTION, s->method_tok, s->saw_arrow);
-	else if (s->saw_arrow && s->last_ident.text.len != 0)
-		csharp_emit(c, s, s->last_ident.text, RT_SYM_PROPERTY, s->last_ident, true);
-	csharp_reset(s);
-}
-
-static void csharp_punct(lang_ctx* c, csharp_state* s, const lang_tok t)
-{
+	csharp_state* s = &parser->s;
 	const dd_string p = t.text;
 	if (is_text(p, "("))
 	{
 		if (s->paren == 0 && s->bracket == 0 && s->angle == 0 && !s->saw_assign && !s->saw_arrow &&
-		    !s->in_base_or_where && s->tag_kind == RT_SYM_UNKNOWN && s->last_ident.text.len != 0)
+		    !s->in_base_or_where && s->tag_kind == RT_SYM_UNKNOWN && !s->is_method && s->last_ident.text.len != 0)
 		{
 			s->is_method = true;
 			s->method_tok = s->last_ident;
 		}
 		++s->paren;
-		return;
 	}
-	if (is_text(p, ")"))
-	{
-		if (s->paren > 0) --s->paren;
-		return;
-	}
-	if (is_text(p, "["))
-	{
-		++s->bracket;
-		return;
-	}
-	if (is_text(p, "]"))
-	{
-		if (s->bracket > 0) --s->bracket;
-		return;
-	}
-	if (s->paren > 0 || s->bracket > 0) return;
-	if (is_text(p, "<") && !s->saw_assign && !s->saw_arrow)
-	{
-		++s->angle;
-		return;
-	}
-	if (is_text(p, ">") && s->angle > 0)
-	{
-		--s->angle;
-		return;
-	}
-	if (s->angle > 0) return;
-	if (is_text(p, "."))
-	{
-		if (s->tag_kind == RT_SYM_NAMESPACE && s->ns_accum.len != 0)
-		{
-			if (!list_append(c->scratch, &s->ns_accum, dd_string_cstr("."))) c->failed = true;
-		}
-		else if (s->in_using && s->using_accum.len != 0)
-		{
-			if (!list_append(c->scratch, &s->using_accum, dd_string_cstr("."))) c->failed = true;
-		}
-		return;
-	}
-	if (is_text(p, "=>"))
-	{
-		s->saw_arrow = true;
-		return;
-	}
-	if (is_text(p, "="))
-	{
-		s->saw_assign = true;
-		return;
-	}
-	if (is_text(p, ":"))
-	{
-		s->in_base_or_where = true;
-		return;
-	}
-	if (is_text(p, "{"))
-	{
-		csharp_open(c, s);
-		return;
-	}
-	if (is_text(p, "}"))
+	else if (is_text(p, ")")) s->paren -= s->paren > 0;
+	else if (is_text(p, "[")) ++s->bracket;
+	else if (is_text(p, "]")) s->bracket -= s->bracket > 0;
+	else if (s->paren > 0 || s->bracket > 0) return;
+	else if (is_text(p, "{")) csharp_open(c, parser);
+	else if (is_text(p, "}"))
 	{
 		close_brace(c, t.line);
 		csharp_reset(s);
-		return;
 	}
-	if (is_text(p, ";")) csharp_semicolon(c, s);
+	else if (is_text(p, ";")) csharp_semicolon(c, parser, t.line);
+	else if (is_text(p, "<") && !s->saw_assign && !s->saw_arrow) ++s->angle;
+	else if (is_text(p, ">") && s->angle > 0) --s->angle;
+	else if (s->angle > 0) return;
+	else if (is_text(p, "."))
+	{
+		lang_list* path = s->in_using ? &s->using_accum : &s->ns_accum;
+		if (path->len != 0 && !list_append(c->scratch, path, p)) c->failed = true;
+	}
+	else if (is_text(p, "=>")) s->saw_arrow = true;
+	else if (is_text(p, "="))
+	{
+		if (s->in_using) s->using_accum.len = 0; // the name before it is an alias of the path after it
+		else s->saw_assign = true;
+	}
+	else if (is_text(p, ":")) s->in_base_or_where = true;
 }
 
-static void csharp_word(lang_ctx* c, csharp_state* s, const lang_tok t)
+// `operator` and what it defines, up to its parameters: the name of the member.
+static lang_tok csharp_operator(csharp_parser* p, lang_tok t)
 {
+	for (txt_lexer ahead = p->lex;; p->lex = ahead)
+	{
+		const lang_tok next = lang_next(&ahead);
+		if (next.kind == LT_END || is_punct(&next, "(") || is_punct(&next, "{") || is_punct(&next, ";")) return t;
+		t.text.len = next.offset + next.text.len - t.offset;
+	}
+}
+
+static bool csharp_expect(csharp_state* s, const lang_tok t, const char* word, const rt_symbol_kind kind)
+{
+	if (!is_text(t.text, word)) return false;
+	s->tag_kind = kind;
+	s->expect_tag = kind != RT_SYM_NAMESPACE;
+	return true;
+}
+
+static void csharp_word(lang_ctx* c, csharp_parser* p, const lang_tok t)
+{
+	csharp_state* s = &p->s;
 	if (s->in_using)
 	{
-		if (is_text(t.text, "static") || is_text(t.text, "global")) return;
-		if (!s->saw_assign && !list_append(c->scratch, &s->using_accum, t.text)) c->failed = true;
-		return;
+		if (is_text(t.text, "static") || is_text(t.text, "global") || is_text(t.text, "unsafe")) return;
+		if (p->before != LT_WORD || p->before_static)
+		{
+			if (!list_append(c->scratch, &s->using_accum, t.text)) c->failed = true;
+			return;
+		}
+		// Two names in a row declare a local that is disposed of, among the top-level statements.
+		s->in_using = false;
 	}
 	if (s->tag_kind == RT_SYM_NAMESPACE)
 	{
@@ -1292,101 +868,76 @@ static void csharp_word(lang_ctx* c, csharp_state* s, const lang_tok t)
 	}
 	if (s->expect_tag)
 	{
-		if (is_text(t.text, "class"))
-		{
-			s->tag_kind = RT_SYM_CLASS;
-			return;
-		}
-		if (is_text(t.text, "struct"))
-		{
-			s->tag_kind = RT_SYM_STRUCT;
-			return;
-		}
+		if (csharp_expect(s, t, "class", RT_SYM_CLASS) || csharp_expect(s, t, "struct", RT_SYM_STRUCT)) return;
 		s->tag_tok = t;
 		s->expect_tag = false;
 		return;
 	}
 	if (s->in_base_or_where || s->saw_assign || s->saw_arrow) return;
 
-	if (is_text(t.text, "namespace"))
-	{
-		s->tag_kind = RT_SYM_NAMESPACE;
-		s->ns_accum.len = 0;
-	}
-	else if (is_text(t.text, "using") && s->ident_count == 0 && !s->is_method)
+	if (csharp_expect(s, t, "namespace", RT_SYM_NAMESPACE) || csharp_expect(s, t, "class", RT_SYM_CLASS) ||
+	    csharp_expect(s, t, "struct", RT_SYM_STRUCT) || csharp_expect(s, t, "record", RT_SYM_STRUCT) ||
+	    csharp_expect(s, t, "interface", RT_SYM_INTERFACE) || csharp_expect(s, t, "enum", RT_SYM_ENUM))
+		return;
+	if (is_text(t.text, "using") && s->ident_count == 0 && !s->is_method)
 	{
 		s->in_using = true;
-		s->using_accum.len = 0;
 		s->using_line = t.line;
-	}
-	else if (is_text(t.text, "class"))
-	{
-		s->tag_kind = RT_SYM_CLASS;
-		s->expect_tag = true;
-	}
-	else if (is_text(t.text, "struct") || is_text(t.text, "record"))
-	{
-		s->tag_kind = RT_SYM_STRUCT;
-		s->expect_tag = true;
-	}
-	else if (is_text(t.text, "interface"))
-	{
-		s->tag_kind = RT_SYM_INTERFACE;
-		s->expect_tag = true;
-	}
-	else if (is_text(t.text, "enum"))
-	{
-		s->tag_kind = RT_SYM_ENUM;
-		s->expect_tag = true;
 	}
 	else if (is_text(t.text, "delegate")) s->is_delegate = true;
 	else if (is_text(t.text, "where")) s->in_base_or_where = true;
-	else if (!is_keyword(RT_LANG_CSHARP, t.text))
+	else if (is_text(t.text, "operator") || is_text(t.text, "this") ||
+	         !word_in(t.text, csharp_keywords, LANG_COUNT(csharp_keywords)))
 	{
-		s->last_ident = t;
+		s->last_ident = is_text(t.text, "operator") ? csharp_operator(p, t) : t;
 		++s->ident_count;
 	}
 }
 
 static void parse_csharp(lang_ctx* c, const dd_string text)
 {
-	csharp_state s;
-	memset(&s, 0, sizeof s);
-	clike_init(&s.sc, text, RT_LANG_CSHARP);
-	s.tag_kind = RT_SYM_UNKNOWN;
-	for (lang_tok t = clike_next(&s.sc); t.kind != LT_END && !c->failed; t = clike_next(&s.sc))
+	csharp_parser p;
+	memset(&p, 0, sizeof p);
+	txt_lex_init(&p.lex, TXT_LANG_CSHARP, 0, text);
+	for (lang_tok t = lang_next(&p.lex); t.kind != LT_END && !c->failed; t = lang_next(&p.lex))
 	{
-		if (t.kind == LT_IDENT) ctx_feed(c, t.text);
-		if (t.kind == LT_PUNCT)
-		{
-			csharp_punct(c, &s, t);
-			continue;
-		}
-		if (s.paren > 0 || s.bracket > 0 || s.angle > 0 || t.kind != LT_IDENT) continue;
-		csharp_word(c, &s, t);
+		const csharp_state* s = &p.s;
+		if (is_directive(&t)) csharp_conditional(c, &p, NULL);
+		if (t.directive) continue;
+		if (t.kind == LT_PUNCT) csharp_punct(c, &p, t);
+		else if (t.kind == LT_WORD && s->paren == 0 && s->bracket == 0 && s->angle == 0) csharp_word(c, &p, t);
+		p.before = t.kind;
+		p.before_static = is_text(t.text, "using") || is_text(t.text, "static") || is_text(t.text, "unsafe");
 	}
-	close_open(c, s.sc.line);
+	close_open(c, p.lex.line);
 }
-
 // ---------------------------------------------------------------------------------------------------------------------
 // TypeScript and JavaScript
 // ---------------------------------------------------------------------------------------------------------------------
 
+// What a scope holds, in its indent: a namespace's declarations, or members.
+enum
+{
+	TS_NAMESPACE = 0,
+	TS_CLASS,
+	TS_INTERFACE,
+};
+
 typedef struct ts_state
 {
-	clike sc;
+	txt_lexer lex;
 	rt_symbol_kind kind;
 	bool expect_name;
-	bool in_import;
-	bool saw_from;
-	bool expect_require_lparen;
-	bool in_require;
+	bool in_import; // or an export from another module
 	bool is_method;
+	bool is_field;
 	bool saw_assign;
+	bool saw_function; // the value is a function
 	lang_tok name_tok;
 	lang_tok last_ident;
-	int32_t paren;
-	int32_t bracket;
+	lang_tok before; // the token before the current one
+	bool as_const;   // which was the const of `as const`
+	int32_t paren;   // open parentheses, brackets and template holes
 	int32_t angle;
 } ts_state;
 
@@ -1395,234 +946,326 @@ static void ts_reset(ts_state* s)
 	s->kind = RT_SYM_UNKNOWN;
 	s->expect_name = false;
 	s->in_import = false;
-	s->saw_from = false;
-	s->expect_require_lparen = false;
-	s->in_require = false;
 	s->is_method = false;
+	s->is_field = false;
 	s->saw_assign = false;
+	s->saw_function = false;
 	memset(&s->name_tok, 0, sizeof s->name_tok);
 	memset(&s->last_ident, 0, sizeof s->last_ident);
 	s->angle = 0;
 }
 
-static size_t ts_emit(lang_ctx* c, const dd_string name, const rt_symbol_kind kind, const lang_tok tok,
-                      const bool is_def)
+static size_t ts_emit(lang_ctx* c, const ts_state* s, const rt_symbol_kind kind, const bool is_def)
 {
-	return emit_in(c, ld_string_make(NULL, 0), ".", name, kind, tok, is_def);
+	return emit_in(c, ld_string_make(NULL, 0), ".", s->name_tok.text, kind, s->name_tok, is_def);
+}
+
+static int32_t ts_scope(lang_ctx* c)
+{
+	const size_t scopes = c->scopes.len / sizeof(lang_scope);
+	return scopes == 0 ? TS_NAMESPACE : scope_at(c, scopes - 1)->indent;
+}
+
+static lang_tok ts_peek(const ts_state* s)
+{
+	txt_lexer ahead = s->lex;
+	return lang_next(&ahead);
+}
+
+// The end of a statement that opened no body: its semicolon, or what stands for one.
+static void ts_finish(lang_ctx* c, ts_state* s)
+{
+	size_t idx = lang_npos;
+	if (s->kind == RT_SYM_TYPE_ALIAS) idx = ts_emit(c, s, RT_SYM_TYPE_ALIAS, true);
+	else if (s->kind == RT_SYM_VARIABLE) idx = ts_emit(c, s, s->saw_function ? RT_SYM_FUNCTION : RT_SYM_VARIABLE, true);
+	else if (s->is_field && s->saw_function) idx = ts_emit(c, s, RT_SYM_FUNCTION, true);
+	else if (s->kind == RT_SYM_FUNCTION || s->is_method) idx = ts_emit(c, s, RT_SYM_FUNCTION, false);
+	set_end(c, idx, s->before.line);
+	ts_reset(s);
+}
+
+// Whether a value or a type can end with the token before, so that a word on a new line starts a statement.
+static bool ts_ends_operand(const ts_state* s)
+{
+	static const char* const ends[] = {")", "]", "}", ">", "!", "++", "--"};
+	static const dd_string values[] = {
+		DD_STR("this"),   DD_STR("true"), DD_STR("false"),   DD_STR("null"), DD_STR("undefined"), DD_STR("string"),
+		DD_STR("number"), DD_STR("any"),  DD_STR("boolean"), DD_STR("void"), DD_STR("unknown"),   DD_STR("super"),
+	};
+	const lang_tok* t = &s->before;
+	if (t->kind == LT_STRING || t->kind == LT_OTHER || s->as_const) return true;
+	if (t->kind == LT_WORD)
+		return !word_in(t->text, typescript_keywords, LANG_COUNT(typescript_keywords)) ||
+		       word_in(t->text, values, LANG_COUNT(values));
+	for (size_t i = 0; i < LANG_COUNT(ends); ++i)
+		if (is_punct(t, ends[i])) return true;
+	return false;
+}
+
+// Whether t, the first token of its line, ends the statement before it as a semicolon would.
+static bool ts_starts_statement(lang_ctx* c, const ts_state* s, const lang_tok* t)
+{
+	static const dd_string goes_on[] = {DD_STR("as"), DD_STR("satisfies"), DD_STR("in"), DD_STR("instanceof"),
+	                                    DD_STR("extends")};
+	static const dd_string goes_on_outside[] = {DD_STR("from"), DD_STR("of"), DD_STR("is"), DD_STR("implements")};
+	if (!t->first || t->continued || s->paren > 0 || s->angle > 0 || !ts_ends_operand(s)) return false;
+	if (t->kind == LT_STRING || is_punct(t, "@")) return true;
+	return t->kind == LT_WORD && !word_in(t->text, goes_on, LANG_COUNT(goes_on)) &&
+	       (ts_scope(c) != TS_NAMESPACE || !word_in(t->text, goes_on_outside, LANG_COUNT(goes_on_outside)));
+}
+
+// Skips the braces of a value or a type. The statement goes on after them.
+static void ts_skip(ts_state* s)
+{
+	s->before = skip_body(&s->lex);
 }
 
 static void ts_open(lang_ctx* c, ts_state* s)
 {
-	if (s->in_import)
+	const lang_tok* before = &s->before;
+	const bool type = is_punct(before, ":") || is_punct(before, "|") || is_punct(before, "&") || is_punct(before, "=>");
+	if (s->in_import || s->is_field || s->kind == RT_SYM_VARIABLE || s->kind == RT_SYM_TYPE_ALIAS) ts_skip(s);
+	else if (s->kind == RT_SYM_CLASS || s->kind == RT_SYM_INTERFACE || s->kind == RT_SYM_NAMESPACE)
 	{
-		(void)clike_skip_body(&s->sc, feed_cb, c);
-		return;
-	}
-	if (s->kind == RT_SYM_CLASS || s->kind == RT_SYM_INTERFACE || s->kind == RT_SYM_NAMESPACE)
-	{
-		const size_t idx = ts_emit(c, s->name_tok.text, s->kind, s->name_tok, true);
-		scope_push(c, s->name_tok.text, idx, 0);
+		const size_t idx = ts_emit(c, s, s->kind, true);
+		scope_push(c, s->name_tok.text, idx,
+		           s->kind == RT_SYM_CLASS       ? TS_CLASS
+		           : s->kind == RT_SYM_INTERFACE ? TS_INTERFACE
+		                                         : TS_NAMESPACE);
 		ts_reset(s);
-		return;
 	}
-	if (s->kind == RT_SYM_ENUM || s->kind == RT_SYM_FUNCTION || s->is_method)
+	else if (type && (s->kind == RT_SYM_FUNCTION || s->is_method)) ts_skip(s);
+	else if (s->kind == RT_SYM_UNKNOWN && !s->is_method && is_word(before, "global"))
 	{
-		const rt_symbol_kind k = s->is_method ? RT_SYM_FUNCTION : s->kind;
-		const size_t idx = ts_emit(c, s->name_tok.text, k, s->name_tok, true);
-		set_body(c, idx, clike_skip_body(&s->sc, feed_cb, c), k == RT_SYM_FUNCTION);
+		scope_push(c, ld_string_make(NULL, 0), lang_npos, TS_NAMESPACE);
 		ts_reset(s);
-		return;
 	}
-	if (s->kind == RT_SYM_VARIABLE && s->name_tok.text.len != 0 && s->saw_assign)
+	else
 	{
-		const size_t idx = ts_emit(c, s->name_tok.text, RT_SYM_FUNCTION, s->name_tok, true);
-		set_body(c, idx, clike_skip_body(&s->sc, feed_cb, c), true);
+		size_t idx = lang_npos;
+		if (s->kind == RT_SYM_ENUM || s->kind == RT_SYM_FUNCTION) idx = ts_emit(c, s, s->kind, true);
+		else if (s->is_method) idx = ts_emit(c, s, RT_SYM_FUNCTION, true);
+		ts_skip(s);
+		set_end(c, idx, s->before.line);
 		ts_reset(s);
-		return;
 	}
-	(void)clike_skip_body(&s->sc, feed_cb, c);
-	ts_reset(s);
+}
+
+// A comma between the variables of one statement. One among the type arguments of a value is not.
+static bool ts_next_variable(const ts_state* s)
+{
+	txt_lexer ahead = s->lex;
+	if (!s->saw_assign) return true;
+	if (lang_next(&ahead).kind != LT_WORD) return false;
+	const lang_tok t = lang_next(&ahead);
+	return is_punct(&t, "=") || is_punct(&t, ":") || is_punct(&t, ";");
+}
+
+// Skips the name and the arguments of a decorator, whose '@' has just been read.
+static void ts_decorator(ts_state* s)
+{
+	txt_lexer ahead = s->lex;
+	int32_t depth = 0;
+	bool named = false;
+	for (lang_tok t = lang_next(&ahead); t.kind != LT_END; t = lang_next(&ahead))
+	{
+		if (depth == 0 && t.kind == LT_WORD ? named : depth == 0 && !is_punct(&t, ".") && !is_punct(&t, "(")) return;
+		named = t.kind == LT_WORD;
+		if (is_punct(&t, "(")) ++depth;
+		s->lex = ahead;
+		s->before = t;
+		if (is_punct(&t, ")") && --depth == 0) return;
+	}
 }
 
 static void ts_punct(lang_ctx* c, ts_state* s, const lang_tok t)
 {
 	const dd_string p = t.text;
-	if (is_text(p, "("))
+	const int32_t scope = ts_scope(c);
+	const bool bare = s->kind == RT_SYM_UNKNOWN && !s->is_method && !s->is_field;
+	if (is_text(p, "(") || is_text(p, "["))
 	{
-		if (s->expect_require_lparen)
-		{
-			s->expect_require_lparen = false;
-			s->in_require = true;
-		}
-		else if (s->paren == 0 && s->bracket == 0 && s->angle == 0 && !s->saw_assign && c->scopes.len != 0 &&
-		         s->kind == RT_SYM_UNKNOWN && s->last_ident.text.len != 0)
+		if (s->paren++ > 0 || s->angle > 0) return;
+		if (scope == TS_NAMESPACE || !bare) s->expect_name = false;
+		else if (is_text(p, "[")) memset(&s->last_ident, 0, sizeof s->last_ident); // a member with a computed name
+		else if (s->last_ident.text.len != 0 && !(scope == TS_INTERFACE && is_text(s->last_ident.text, "new")))
 		{
 			s->is_method = true;
 			s->name_tok = s->last_ident;
 		}
-		++s->paren;
 		return;
 	}
-	s->expect_require_lparen = false;
-	if (is_text(p, ")"))
+	if (is_text(p, ")") || is_text(p, "]"))
 	{
-		if (s->paren > 0) --s->paren;
-		s->in_require = false;
+		s->paren -= s->paren > 0;
 		return;
 	}
-	if (is_text(p, "["))
+	if (s->paren > 0) return;
+	if (is_text(p, "{") && s->angle > 0) ts_skip(s);
+	else if (is_text(p, "{")) ts_open(c, s);
+	else if (is_text(p, "}"))
 	{
-		++s->bracket;
-		return;
-	}
-	if (is_text(p, "]"))
-	{
-		if (s->bracket > 0) --s->bracket;
-		return;
-	}
-	if (s->paren > 0 || s->bracket > 0) return;
-	if (is_text(p, "<") && s->kind != RT_SYM_UNKNOWN)
-	{
-		++s->angle;
-		return;
-	}
-	if (is_text(p, ">") && s->angle > 0)
-	{
-		--s->angle;
-		return;
-	}
-	if (s->angle > 0) return;
-	if (is_text(p, "="))
-	{
-		s->saw_assign = true;
-		return;
-	}
-	if (is_text(p, "{"))
-	{
-		ts_open(c, s);
-		return;
-	}
-	if (is_text(p, "}"))
-	{
+		ts_finish(c, s);
 		close_brace(c, t.line);
-		ts_reset(s);
-		return;
 	}
-	if (is_text(p, ";"))
+	else if (is_text(p, ";")) ts_finish(c, s);
+	else if (is_text(p, "<") && ((!s->saw_assign && (scope != TS_NAMESPACE || !bare)) || is_punct(&s->before, "=")))
+		++s->angle;
+	else if (is_text(p, ">") && s->angle > 0) --s->angle;
+	else if (s->angle > 0 || is_text(p, "*")) return;
+	else if (is_text(p, "@")) ts_decorator(s);
+	else if (is_text(p, "=>")) s->saw_function = s->saw_function || s->saw_assign;
+	else if (is_text(p, ","))
 	{
-		if (s->kind == RT_SYM_TYPE_ALIAS && s->name_tok.text.len != 0)
-			ts_emit(c, s->name_tok.text, RT_SYM_TYPE_ALIAS, s->name_tok, true);
-		else if ((s->kind == RT_SYM_FUNCTION || s->is_method) && s->name_tok.text.len != 0)
-			ts_emit(c, s->name_tok.text, RT_SYM_FUNCTION, s->name_tok, false);
-		ts_reset(s);
+		if (s->kind == RT_SYM_VARIABLE && ts_next_variable(s))
+		{
+			ts_finish(c, s);
+			s->kind = RT_SYM_VARIABLE;
+			s->expect_name = true;
+		}
+		else if (scope != TS_NAMESPACE && (s->is_field || s->is_method)) ts_finish(c, s);
+	}
+	else
+	{
+		s->expect_name = false;
+		if (scope != TS_NAMESPACE && bare && (is_text(p, ":") || is_text(p, "=")))
+		{
+			s->is_field = true;
+			s->name_tok = s->last_ident;
+		}
+		if (is_text(p, "=")) s->saw_assign = true;
 	}
 }
 
+// A string: the module of an import, or the name of an ambient one.
 static void ts_string(lang_ctx* c, ts_state* s, const lang_tok t)
 {
-	if (s->in_require && t.text.len >= 2)
+	const dd_string inner = unquoted(t.text);
+	if (s->in_import)
 	{
-		const dd_string inner = ld_string_sub(t.text, 1, t.text.len - 2);
-		if (inner.len != 0) include_push(c, inner, t.line, false);
-		s->in_require = false;
-	}
-	else if (s->in_import && (s->saw_from || s->last_ident.text.len == 0) && t.text.len >= 2)
-	{
-		const dd_string inner = ld_string_sub(t.text, 1, t.text.len - 2);
 		if (inner.len != 0) include_push(c, inner, t.line, false);
 		ts_reset(s);
 	}
+	else if (s->expect_name && s->kind == RT_SYM_NAMESPACE)
+	{
+		s->name_tok = t;
+		s->name_tok.text = inner;
+		++s->name_tok.offset;
+		++s->name_tok.col;
+		s->expect_name = false;
+	}
+	else memset(&s->last_ident, 0, sizeof s->last_ident);
+}
+
+// `require('./a')` and `import('./a')`, wherever they stand outside a body.
+static bool ts_module_call(lang_ctx* c, const ts_state* s, const lang_tok t)
+{
+	txt_lexer ahead = s->lex;
+	if (!is_text(t.text, "require") && !is_text(t.text, "import")) return false;
+	const lang_tok paren = lang_next(&ahead);
+	if (!is_punct(&paren, "(")) return false;
+	const lang_tok module = lang_next(&ahead);
+	const dd_string inner = module.kind == LT_STRING ? unquoted(module.text) : ld_string_make(NULL, 0);
+	if (inner.len != 0) include_push(c, inner, module.line, false);
+	return true;
+}
+
+// A word that starts a declaration, whose name comes next. Some are names themselves, unless a name follows them.
+static bool ts_declaration(ts_state* s, const lang_tok t)
+{
+	static const struct
+	{
+		dd_string word;
+		rt_symbol_kind kind;
+		bool contextual;
+	} starts[] = {
+		{DD_STR("function"), RT_SYM_FUNCTION, false}, {DD_STR("class"), RT_SYM_CLASS, false},
+		{DD_STR("enum"), RT_SYM_ENUM, true},          {DD_STR("interface"), RT_SYM_INTERFACE, true},
+		{DD_STR("type"), RT_SYM_TYPE_ALIAS, true},    {DD_STR("namespace"), RT_SYM_NAMESPACE, true},
+		{DD_STR("module"), RT_SYM_NAMESPACE, true},   {DD_STR("const"), RT_SYM_VARIABLE, false},
+		{DD_STR("let"), RT_SYM_VARIABLE, false},      {DD_STR("var"), RT_SYM_VARIABLE, false},
+	};
+	for (size_t i = 0; i < LANG_COUNT(starts); ++i)
+	{
+		if (!dd_string_eq(t.text, starts[i].word)) continue;
+		if (starts[i].contextual)
+		{
+			const lang_tok next = ts_peek(s);
+			if (next.kind != LT_WORD && !(next.kind == LT_STRING && is_text(t.text, "module"))) return false;
+		}
+		s->kind = starts[i].kind;
+		s->expect_name = true;
+		return true;
+	}
+	return false;
+}
+
+// The word after export, or after `export type`, is followed by names from another module: `export { a } from './a'`.
+static bool ts_reexports(const ts_state* s)
+{
+	txt_lexer ahead = s->lex;
+	lang_tok t = lang_next(&ahead);
+	if (is_word(&t, "type")) t = lang_next(&ahead);
+	return is_punct(&t, "{") || is_punct(&t, "*");
 }
 
 static void ts_word(lang_ctx* c, ts_state* s, const lang_tok t)
 {
-	if (s->in_import)
-	{
-		if (is_text(t.text, "from")) s->saw_from = true;
-		return;
-	}
+	const bool member = is_punct(&s->before, ".") || is_punct(&s->before, "?.");
+	if (s->in_import) return;
 	if (s->expect_name)
 	{
-		s->name_tok = t;
-		s->expect_name = false;
-		return;
-	}
-	if (is_text(t.text, "require"))
-	{
-		s->expect_require_lparen = true;
-		return;
-	}
-	s->expect_require_lparen = false;
-
-	if (is_text(t.text, "import"))
-	{
-		s->in_import = true;
-		s->saw_from = false;
-	}
-	else if (is_text(t.text, "function"))
-	{
-		s->kind = RT_SYM_FUNCTION;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "class"))
-	{
-		s->kind = RT_SYM_CLASS;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "interface"))
-	{
-		s->kind = RT_SYM_INTERFACE;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "enum"))
-	{
-		s->kind = RT_SYM_ENUM;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "type"))
-	{
-		s->kind = RT_SYM_TYPE_ALIAS;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "namespace") || is_text(t.text, "module"))
-	{
-		s->kind = RT_SYM_NAMESPACE;
-		s->expect_name = true;
-	}
-	else if (is_text(t.text, "const") || is_text(t.text, "let"))
-	{
-		if (c->scopes.len == 0)
+		if (s->kind == RT_SYM_VARIABLE && is_text(t.text, "enum") && ts_peek(s).kind == LT_WORD)
 		{
-			s->kind = RT_SYM_VARIABLE;
-			s->expect_name = true;
+			s->kind = RT_SYM_ENUM;
+			return;
 		}
+		s->expect_name = false;
+		if (!is_text(t.text, "extends") && !is_text(t.text, "implements")) s->name_tok = t;
+		return;
 	}
-	else if (!is_keyword(RT_LANG_TYPESCRIPT, t.text)) s->last_ident = t;
+	if (s->kind == RT_SYM_NAMESPACE && member)
+	{
+		s->name_tok.text.len = t.offset + t.text.len - s->name_tok.offset;
+		return;
+	}
+	if (s->saw_assign && !member && is_text(t.text, "function")) s->saw_function = true;
+	if (s->kind == RT_SYM_VARIABLE && is_punct(&s->before, "=") && is_text(t.text, "class")) s->kind = RT_SYM_CLASS;
+	if (s->kind != RT_SYM_UNKNOWN || s->is_field || s->is_method) return;
+	if (ts_scope(c) != TS_NAMESPACE)
+	{
+		s->last_ident = t;
+		return;
+	}
+	if (member || s->as_const) return;
+	if (is_text(t.text, "import") || (is_text(t.text, "export") && ts_reexports(s)))
+	{
+		const lang_tok next = ts_peek(s);
+		s->in_import = !is_punct(&next, ".");
+	}
+	else (void)ts_declaration(s, t);
 }
 
-static void parse_typescript(lang_ctx* c, const dd_string text)
+static void parse_typescript(lang_ctx* c, const dd_string text, const txt_language language)
 {
 	ts_state s;
 	memset(&s, 0, sizeof s);
-	clike_init(&s.sc, text, RT_LANG_TYPESCRIPT);
 	s.kind = RT_SYM_UNKNOWN;
-	for (lang_tok t = clike_next(&s.sc); t.kind != LT_END && !c->failed; t = clike_next(&s.sc))
+	txt_lex_init(&s.lex, language, 0, text);
+	for (lang_tok t = lang_next(&s.lex); t.kind != LT_END && !c->failed; t = lang_next(&s.lex))
 	{
-		if (t.kind == LT_IDENT) ctx_feed(c, t.text);
-		if (t.kind == LT_STRING)
-		{
-			ts_string(c, &s, t);
-			continue;
-		}
-		if (t.kind == LT_PUNCT)
-		{
-			ts_punct(c, &s, t);
-			continue;
-		}
-		if (s.paren > 0 || s.bracket > 0 || s.angle > 0 || t.kind != LT_IDENT) continue;
-		ts_word(c, &s, t);
+		if (ts_starts_statement(c, &s, &t)) ts_finish(c, &s);
+		s.as_const = is_word(&t, "const") && is_word(&s.before, "as");
+		const uint32_t offset = s.before.offset;
+		const bool nested = s.paren > 0 || s.angle > 0;
+		if (t.kind == LT_PUNCT) ts_punct(c, &s, t);
+		else if (t.kind == LT_HOLE) s.paren += is_text(t.text, "}") ? -(s.paren > 0) : 1;
+		else if (t.kind == LT_STRING && !nested) ts_string(c, &s, t);
+		else if (t.kind == LT_WORD && !ts_module_call(c, &s, t) && !nested) ts_word(c, &s, t);
+		if (s.before.offset == offset) s.before = t; // unless braces or a decorator were skipped
 	}
-	close_open(c, s.sc.line);
+	ts_finish(c, &s);
+	close_open(c, s.lex.line);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1632,179 +1275,94 @@ static void parse_typescript(lang_ctx* c, const dd_string text)
 static void python_close(lang_ctx* c, const int32_t indent, const uint32_t end_line)
 {
 	while (c->scopes.len != 0 && scope_at(c, c->scopes.len / sizeof(lang_scope) - 1)->indent >= indent)
+		close_brace(c, end_line);
+}
+
+// Whether the line before t's ends in a backslash, which joins the two.
+static bool python_joined(const dd_string text, const lang_tok* t)
+{
+	size_t i = t->offset - t->col;
+	if (i == 0 || t->after_comment) return false;
+	--i;
+	if (i > 0 && text.p[i - 1] == '\r') --i;
+	return i > 0 && text.p[i - 1] == '\\';
+}
+
+static int32_t python_indent(const dd_string text, const lang_tok* t)
+{
+	int32_t indent = 0;
+	for (size_t i = t->offset - t->col; i < t->offset; ++i) indent += text.p[i] == '\t' ? 4 : 1;
+	return indent;
+}
+
+// The modules of an import or a from: their dotted names, without the dots that lead a relative one.
+static void python_import(lang_ctx* c, txt_lexer ahead, const uint32_t line, const bool from)
+{
+	dd_string path = {0};
+	lang_kind before = LT_PUNCT;
+	bool renamed = false;
+	for (lang_tok t = lang_next(&ahead);; t = lang_next(&ahead))
 	{
-		const size_t idx = scope_at(c, c->scopes.len / sizeof(lang_scope) - 1)->sym;
-		if (idx < c->symbols.len / sizeof(rt_symbol))
+		const bool dot = is_punct(&t, ".");
+		if (t.kind != LT_END && !t.first && (dot || is_punct(&t, "..."))) before = LT_PUNCT;
+		else if (t.kind == LT_WORD && !t.first && before == LT_PUNCT && !renamed &&
+		         !(from && is_text(t.text, "import")))
 		{
-			rt_symbol* s = sym_at(c, idx);
-			s->end_line = s->line > end_line ? s->line : end_line;
+			if (path.len == 0) path = t.text;
+			else path.len = (size_t)(t.text.p + t.text.len - path.p);
+			before = LT_WORD;
 		}
-		scope_pop(c);
+		else if (t.kind == LT_WORD && !t.first && !from) renamed = true;
+		else
+		{
+			if (path.len != 0) include_push(c, path, line, false);
+			if (from || t.first || !is_punct(&t, ",")) return;
+			path.len = 0;
+			before = LT_PUNCT;
+			renamed = false;
+		}
 	}
 }
 
-static void python_complexity(lang_ctx* c, const size_t fn, const uint32_t delta, const uint32_t level)
+static void python_line(lang_ctx* c, const txt_lexer* lex, lang_tok t, const int32_t indent)
 {
-	rt_symbol* s = sym_at(c, fn);
-	const uint32_t next = (uint32_t)s->complexity + delta;
-	s->complexity = next > UINT16_MAX ? UINT16_MAX : (uint16_t)next;
-	if (level > s->max_nesting) s->max_nesting = level > UINT8_MAX ? UINT8_MAX : (uint8_t)level;
-}
-
-// A line that opens with a class or def: its symbol, and its scope, whose name is its own.
-static void python_definition(lang_ctx* c, const dd_string rest, const bool is_cls, const size_t kw_len,
-                              const size_t column, const uint32_t offset, const uint32_t line_no, const int32_t indent)
-{
-	size_t ne = kw_len;
-	while (ne < rest.len && is_id_char(rest.p[ne])) ++ne;
-	if (ne == kw_len) return;
-
-	const dd_string name = ld_string_sub(rest, kw_len, ne - kw_len);
-	const dd_string scope = join_scopes(c, ld_string_make(NULL, 0), ".");
-	rt_symbol s;
-	memset(&s, 0, sizeof s);
-	s.name = rt_names_id(c->names, name);
-	s.scope = rt_names_id(c->names, scope);
-	s.file = c->file;
-	s.offset = offset;
-	s.line = line_no;
-	s.end_line = line_no;
-	s.column = column > UINT16_MAX ? UINT16_MAX : (uint16_t)column;
-	s.kind = (uint8_t)(is_cls ? RT_SYM_CLASS : RT_SYM_FUNCTION);
-	s.flags = (uint8_t)RT_SYMBOL_DEFINITION;
-	if (!list_push(c->scratch, &c->symbols, sizeof s, &s))
+	txt_lexer ahead = *lex;
+	if (is_text(t.text, "import") || is_text(t.text, "from"))
 	{
-		c->failed = true;
+		python_import(c, ahead, t.line, is_text(t.text, "from"));
 		return;
 	}
-	scope_push(c, name, c->symbols.len / sizeof(rt_symbol) - 1, indent);
-}
-
-// A line of code that is no definition: its imports, or the complexity a statement adds to the function it is in.
-static void python_statement(lang_ctx* c, const dd_string rest, const int32_t indent, const uint32_t last_code_line,
-                             const uint32_t line_no)
-{
-	if (starts_with(rest, "import ") || starts_with(rest, "from "))
-	{
-		const size_t off = starts_with(rest, "import ") ? 7 : 5;
-		size_t s0 = off;
-		size_t s1;
-		while (s0 < rest.len && (rest.p[s0] == ' ' || rest.p[s0] == '\t' || rest.p[s0] == '.')) ++s0;
-		s1 = s0;
-		while (s1 < rest.len && (is_id_char(rest.p[s1]) || rest.p[s1] == '.')) ++s1;
-		if (s1 > s0) include_push(c, ld_string_sub(rest, s0, s1 - s0), line_no, false);
-		return;
-	}
-
-	python_close(c, indent, last_code_line);
-	if (c->scopes.len == 0) return;
-	const lang_scope* top = scope_at(c, c->scopes.len / sizeof(lang_scope) - 1);
-	const size_t fn = top->sym;
-	if (fn >= c->symbols.len / sizeof(rt_symbol) || sym_at(c, fn)->kind != RT_SYM_FUNCTION) return;
-	const int32_t relative = indent - top->indent - 4 > 0 ? indent - top->indent - 4 : 0;
-	const uint32_t nest = (uint32_t)(relative / 4);
-	if (starts_with(rest, "elif ")) python_complexity(c, fn, 1, nest + 1);
-	else if (starts_with(rest, "if ") || starts_with(rest, "for ") || starts_with(rest, "while ") ||
-	         starts_with(rest, "except") || starts_with(rest, "match "))
-		python_complexity(c, fn, 1 + nest, nest + 1);
+	if (is_text(t.text, "async")) t = lang_next(&ahead);
+	const bool is_class = is_word(&t, "class");
+	if (!is_class && !is_word(&t, "def")) return;
+	const lang_tok name = lang_next(&ahead);
+	if (name.kind != LT_WORD) return;
+	const size_t idx = emit_in(c, ld_string_make(NULL, 0), ".", name.text, is_class ? RT_SYM_CLASS : RT_SYM_FUNCTION,
+	                           name, true);
+	scope_push(c, name.text, idx, indent);
 }
 
 static void parse_python(lang_ctx* c, const dd_string text)
 {
-	const size_t n = text.len;
-	size_t pos = has_bom(text) ? 3 : 0;
-	uint32_t line_no = 0;
-	uint32_t last_code_line = 0;
-	uint8_t in_triple = 0;
-
-	while (pos < n && !c->failed)
+	txt_lexer lex;
+	int32_t depth = 0;
+	uint32_t last_line = 0;
+	txt_lex_init(&lex, TXT_LANG_PYTHON, 0, text);
+	for (lang_tok t = lang_next(&lex); t.kind != LT_END && !c->failed; t = lang_next(&lex))
 	{
-		const size_t line_start = pos;
-		const uint8_t* nl = memchr(text.p + pos, '\n', n - pos);
-		const size_t line_end = nl != NULL ? (size_t)(nl - text.p) : n;
-		const dd_string raw = ld_string_make(text.p + line_start, line_end - line_start);
-		bool code_on_line = false;
-		int32_t indent = 0;
-		size_t i = 0;
-		size_t j;
-
-		pos = line_end < n ? line_end + 1 : n;
-		if (in_triple == 0)
+		if (t.first && !t.continued && depth == 0 && !python_joined(text, &t))
 		{
-			while (i < raw.len && (raw.p[i] == ' ' || raw.p[i] == '\t'))
-			{
-				indent += raw.p[i] == '\t' ? 4 : 1;
-				++i;
-			}
+			const int32_t indent = python_indent(text, &t);
+			python_close(c, indent, last_line);
+			if (t.kind == LT_WORD) python_line(c, &lex, t, indent);
 		}
-		const size_t first_non_space = i;
-
-		for (j = i; j < raw.len;)
-		{
-			const uint8_t ch = raw.p[j];
-			if (in_triple != 0)
-			{
-				if (ch == in_triple && j + 2 < raw.len && raw.p[j + 1] == in_triple && raw.p[j + 2] == in_triple)
-				{
-					in_triple = 0;
-					j += 3;
-				}
-				else ++j;
-				continue;
-			}
-			if (ch == '#') break;
-			if ((ch == '"' || ch == '\'') && j + 2 < raw.len && raw.p[j + 1] == ch && raw.p[j + 2] == ch)
-			{
-				in_triple = ch;
-				j += 3;
-				continue;
-			}
-			if (ch == '"' || ch == '\'')
-			{
-				++j;
-				while (j < raw.len)
-				{
-					if (raw.p[j] == '\\' && j + 1 < raw.len) j += 2;
-					else if (raw.p[j] == ch)
-					{
-						++j;
-						break;
-					}
-					else ++j;
-				}
-				code_on_line = true;
-				continue;
-			}
-			if (is_id_start(ch))
-			{
-				const size_t s0 = j++;
-				while (j < raw.len && is_id_char(raw.p[j])) ++j;
-				ctx_feed(c, ld_string_sub(raw, s0, j - s0));
-				code_on_line = true;
-				continue;
-			}
-			if (ch != ' ' && ch != '\t' && ch != '\r') code_on_line = true;
-			++j;
-		}
-
-		if (code_on_line && in_triple == 0)
-		{
-			const dd_string rest = ld_string_sub(raw, first_non_space, raw.len - first_non_space);
-			if (starts_with(rest, "class ") || starts_with(rest, "def ") || starts_with(rest, "async def "))
-			{
-				const bool is_cls = starts_with(rest, "class ");
-				size_t kw_len = is_cls ? 6 : (starts_with(rest, "async def ") ? 10 : 4);
-				python_close(c, indent, last_code_line);
-				while (kw_len < rest.len && (rest.p[kw_len] == ' ' || rest.p[kw_len] == '\t')) ++kw_len;
-				python_definition(c, rest, is_cls, kw_len, first_non_space + kw_len,
-				                  (uint32_t)(line_start + first_non_space + kw_len), line_no, indent);
-			}
-			else python_statement(c, rest, indent, last_code_line, line_no);
-			last_code_line = line_no;
-		}
-		++line_no;
+		last_line = t.line;
+		if (t.kind != LT_PUNCT && t.kind != LT_HOLE) continue;
+		const uint8_t last = t.text.p[t.text.len - 1];
+		if (last == '(' || last == '[' || last == '{') ++depth;
+		else if (last == ')' || last == ']' || last == '}') depth -= depth > 0;
 	}
-	python_close(c, -1, last_code_line);
+	python_close(c, -1, last_line);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1834,116 +1392,66 @@ static dd_status copy_out(lang_ctx* c, dd_arena* store, rt_parsed_file* out)
 	return DD_OK;
 }
 
-dd_status rt_lang_parse(rt_language lang, dd_string text, uint32_t file, rt_names* names, rt_ident_fn on_ident,
-                        void* ident_ctx, dd_arena* scratch, dd_arena* store, rt_parsed_file* out)
+dd_status rt_lang_parse(txt_language language, dd_string text, uint32_t file, rt_names* names, dd_arena* scratch,
+                        dd_arena* store, rt_parsed_file* out)
 {
 	lang_ctx c;
-	*out = (rt_parsed_file){0};
-	if (lang != RT_LANG_RUST && lang != RT_LANG_CSHARP && lang != RT_LANG_TYPESCRIPT && lang != RT_LANG_PYTHON)
-		return DD_INVALID_ARGUMENT;
-
 	memset(&c, 0, sizeof c);
 	c.scratch = scratch;
 	c.names = names;
 	c.file = file;
-	c.on_ident = on_ident;
-	c.ident_ctx = ident_ctx;
-	c.lang = lang;
-	switch (lang)
-	{
-	case RT_LANG_RUST: parse_rust(&c, text); break;
-	case RT_LANG_CSHARP: parse_csharp(&c, text); break;
-	case RT_LANG_TYPESCRIPT: parse_typescript(&c, text); break;
-	case RT_LANG_PYTHON: parse_python(&c, text); break;
-	case RT_LANG_NONE:
-	case RT_LANG_CPP:
-	case RT_LANG_COUNT: break;
-	}
+	if (language == TXT_LANG_RUST) parse_rust(&c, text);
+	else if (language == TXT_LANG_CSHARP) parse_csharp(&c, text);
+	else if (language == TXT_LANG_TYPESCRIPT || language == TXT_LANG_JAVASCRIPT) parse_typescript(&c, text, language);
+	else if (language == TXT_LANG_PYTHON) parse_python(&c, text);
+	else
+		return rt_cparse_file(text, language == TXT_LANG_C ? TXT_LANG_C : TXT_LANG_CPP, file, names, scratch, store,
+		                      out);
+	*out = (rt_parsed_file){0};
 	if (c.failed || names->failed) return DD_NO_MEMORY;
 	return copy_out(&c, store, out);
 }
 
-static void scan_python(const dd_string text, const rt_lang_ident_fn on_ident, void* ctx)
+void rt_lang_names_begin(rt_lang_names* names, const txt_language language, const dd_string text)
 {
-	const size_t n = text.len;
-	size_t pos = has_bom(text) ? 3 : 0;
-	uint32_t line = 0;
-	uint8_t in_triple = 0;
-
-	while (pos < n)
-	{
-		const size_t ls = pos;
-		const uint8_t* nl = memchr(text.p + pos, '\n', n - pos);
-		const size_t le = nl != NULL ? (size_t)(nl - text.p) : n;
-		const dd_string raw = ld_string_make(text.p + ls, le - ls);
-		pos = le < n ? le + 1 : n;
-		for (size_t j = 0; j < raw.len;)
-		{
-			const uint8_t ch = raw.p[j];
-			if (in_triple != 0)
-			{
-				if (ch == in_triple && j + 2 < raw.len && raw.p[j + 1] == in_triple && raw.p[j + 2] == in_triple)
-				{
-					in_triple = 0;
-					j += 3;
-				}
-				else ++j;
-				continue;
-			}
-			if (ch == '#') break;
-			if ((ch == '"' || ch == '\'') && j + 2 < raw.len && raw.p[j + 1] == ch && raw.p[j + 2] == ch)
-			{
-				in_triple = ch;
-				j += 3;
-				continue;
-			}
-			if (ch == '"' || ch == '\'')
-			{
-				++j;
-				while (j < raw.len)
-				{
-					if (raw.p[j] == '\\' && j + 1 < raw.len) j += 2;
-					else if (raw.p[j] == ch)
-					{
-						++j;
-						break;
-					}
-					else ++j;
-				}
-				continue;
-			}
-			if (is_id_start(ch))
-			{
-				const size_t s0 = j++;
-				while (j < raw.len && is_id_char(raw.p[j])) ++j;
-				on_ident(ctx, ld_string_sub(raw, s0, j - s0), (uint32_t)(ls + s0), line, (uint32_t)s0);
-				continue;
-			}
-			++j;
-		}
-		++line;
-	}
+	memset(names, 0, sizeof *names);
+	txt_lex_init(&names->lex, language, 0, text);
 }
 
-void rt_lang_scan_identifiers(rt_language lang, dd_string text, rt_lang_ident_fn on_ident, void* ctx)
+static void drop_front(txt_token* token, const size_t count)
 {
-	if (lang == RT_LANG_CPP)
+	token->offset += count;
+	token->length -= count;
+	token->column += (uint32_t)count;
+}
+
+// The next name of a tag, whose text is as `<Menu.Item` or `</Menu.Item`. What is left of it stays in names.
+static bool tag_name(rt_lang_names* names, txt_token* out)
+{
+	txt_token* tag = &names->tag;
+	const uint8_t* p = names->lex.text.p;
+	while (tag->length != 0 && memchr("</.>", p[tag->offset], 4) != NULL) drop_front(tag, 1);
+	if (tag->length == 0) return false;
+	*out = *tag;
+	const uint8_t* dot = memchr(p + tag->offset, '.', tag->length);
+	if (dot != NULL) out->length = (size_t)(dot - (p + tag->offset));
+	drop_front(tag, out->length);
+	return true;
+}
+
+bool rt_lang_names_next(rt_lang_names* names, txt_token* out)
+{
+	if (tag_name(names, out)) return true;
+	while (txt_lex_next(&names->lex, out))
 	{
-		rt_lexer lexer;
-		rt_token tok;
-		rt_lex_init(&lexer, text);
-		while (rt_lex_next(&lexer, &tok))
-			if (tok.kind == RT_TOK_IDENTIFIER)
-				on_ident(ctx, rt_token_text(text, &tok), tok.offset, tok.line, tok.column);
-		return;
+		if (out->kind == TXT_TOKEN_TAG)
+		{
+			names->tag = *out;
+			if (tag_name(names, out)) return true;
+		}
+		if (out->kind != TXT_TOKEN_WORD && out->kind != TXT_TOKEN_KEY) continue;
+		drop_front(out, mark_of(txt_token_text(names->lex.text, out)));
+		return true;
 	}
-	if (lang == RT_LANG_PYTHON)
-	{
-		scan_python(text, on_ident, ctx);
-		return;
-	}
-	clike sc;
-	clike_init(&sc, text, lang);
-	for (lang_tok t = clike_next(&sc); t.kind != LT_END; t = clike_next(&sc))
-		if (t.kind == LT_IDENT) on_ident(ctx, t.text, t.offset, t.line, t.col);
+	return false;
 }

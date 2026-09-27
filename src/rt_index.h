@@ -63,16 +63,14 @@ typedef struct rt_symbol
 	uint32_t name; // the name's id: an index into the name table (rt_index_name)
 	uint32_t
 		scope; // the names-table id of the qualified scope text ("outer::inner"; "a.b" in C#, TypeScript, Python); zero for none
-	uint32_t file;       // the file's id in the file table (rt_index_file_path)
-	uint32_t offset;     // byte offset of the declared name in the file
-	uint32_t line;       // 0-based
-	uint32_t end_line;   // 0-based, inclusive
-	uint16_t column;     // byte column of the name
-	uint16_t complexity; // Cognitive Complexity of a function body; zero otherwise
-	uint8_t kind;        // rt_symbol_kind
-	uint8_t flags;       // RT_SYMBOL_*
-	uint8_t max_nesting; // the deepest nesting of a function body
-	uint8_t pad;
+	uint32_t file;     // the file's id in the file table (rt_index_file_path)
+	uint32_t offset;   // byte offset of the declared name in the file
+	uint32_t line;     // 0-based
+	uint32_t end_line; // 0-based, inclusive
+	uint16_t column;   // byte column of the name
+	uint8_t kind;      // rt_symbol_kind
+	uint8_t flags;     // RT_SYMBOL_*
+	uint8_t pad[4];
 } rt_symbol;
 _Static_assert(sizeof(rt_symbol) == 32, "rt_symbol is 32 bytes (rethinkify-design.md section 2.3)");
 
@@ -279,8 +277,6 @@ typedef struct rt_sources_head
 dd_status rt_names_init(rt_names* names, dd_arena* arena);
 // The id of text, interned on first sight; 0 for the empty text, and 0 with names->failed set when memory is refused.
 uint32_t rt_names_id(rt_names* names, dd_string text);
-// The id of text when it is interned, else 0.
-uint32_t rt_names_find(const rt_names* names, dd_string text);
 // The text of id; empty for 0 and for an id out of range.
 dd_string rt_names_text(const rt_names* names, uint32_t id);
 
@@ -368,7 +364,7 @@ rt_symbol_view rt_index_in_file(uint32_t file);
 // The #include directives of file, in line order.
 rt_include_view rt_index_includes(uint32_t file);
 
-// The innermost symbol of file that contains line; false when none does.
+// The innermost symbol of file that contains line, a function written on one line included; false when none does.
 bool rt_index_enclosing(uint32_t file, uint32_t line, rt_symbol* out);
 
 // The text of an id as a callback of a table's context: rt_names_text with the table as names. For rt_resolve_draft.
@@ -384,15 +380,11 @@ size_t rt_index_frozen_count(void);
 // Empty for a block without one.
 dd_view_u8 rt_index_resolve_bytes(const dd_block* index);
 
-// The symbols of a file's list in line order, and the chain of scopes around a line (outermost first, as C++ enclosing_symbols) and the
-// symbols a set of changed lines touch (as C++ changed_symbols), over any list of symbols. Each writes into scratch.
+// The symbols of a file's list in line order, and the chain of scopes around a line (outermost first, as C++ enclosing_symbols), over
+// any list of symbols. It writes into scratch.
 dd_status rt_index_enclosing_chain(rt_symbol_view symbols, uint32_t line, dd_arena* scratch, rt_symbol_view* out);
-dd_status rt_index_changed_symbols(rt_symbol_view symbols, const int32_t* lines, size_t count, dd_arena* scratch,
-                                   rt_symbol_view* out);
 // The app-level readers of the same answers for one file, overlay-aware as rt_index_in_file. The chain's innermost symbol is its last.
 dd_status rt_index_enclosing_all(uint32_t file, uint32_t line, dd_arena* scratch, rt_symbol_view* out);
-dd_status rt_index_changed(uint32_t file, const int32_t* lines, size_t count, dd_arena* scratch, rt_symbol_view* out);
-
 // Internal to WP7. Builds the index of sources on pool (null, or fewer than RT_INDEX_PARALLEL_MIN files: the caller alone) with
 // builder's workers, which stay for the next build. The block is the caller's to free with rt_block_free.
 dd_status rt_index_build_block(rt_source_view sources, sys_pool* pool, rt_index_builder* builder, const dd_block** out);

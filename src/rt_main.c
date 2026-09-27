@@ -14,8 +14,6 @@
 
 #include "rt_app.h"
 #include "rt_cli.h"
-#include "rt_explore_view.h"
-#include "rt_explore_wire.h"
 #include "rt_path.h"
 #include "rt_queue.h"
 #include "rt_sys.h"
@@ -256,9 +254,7 @@ static void settings_defaults(rt_settings* s)
 	s->diff_ratio = 0.5;
 	s->inline_diff = true;
 	s->diff_markers = true;
-	s->sidebar_overview = false;
 	s->projects_expanded = true;
-	s->check_dependencies_online = false;
 	s->send_crash_reports = true;
 	s->word_wrap = true;
 	s->navigate = true;
@@ -278,8 +274,8 @@ static dd_status load_settings(rt_app* app)
 	return rt_session_init(&app->session);
 }
 
-// The view state the settings give at start, as C++'s load_settings sets it. Word wrap and Navigate are read from the settings
-// by the views, so only the sidebar's state and the Navigate mode are set here.
+// The view state the settings give at start, as C++'s load_settings sets it. Word wrap and Read are read from the settings
+// by the views, so only the sidebar's state and Read or Edit are set here.
 static void settings_to_state(rt_app* app)
 {
 	app->sidebar.projects_expanded = app->settings.projects_expanded;
@@ -439,19 +435,6 @@ dd_status rt_start(void* ctx, const pf_start* start)
 	return DD_OK;
 }
 
-// The monotonic clock, in milliseconds.
-static uint64_t now_ms(void)
-{
-	return sys_monotonic_ns() / UINT64_C(1000000);
-}
-
-void rt_main_activated(void)
-{
-	rt_shell_state* shell = &rt_state()->shell;
-	const uint64_t now = now_ms();
-	if (now - shell->git_refreshed_ms <= (uint64_t)RT_MAIN_GIT_STALE_MS) return;
-	if (rt_workspace_status() == DD_OK) shell->git_refreshed_ms = now;
-}
 // The place as Windows keeps one: the restore rectangle in the workspace's coordinates, with the show command. A store that
 // refuses the bytes keeps the place it had.
 static void save_windows_placement(sys_settings* settings, const pf_placement* placement)
@@ -575,21 +558,15 @@ static void free_module_memory(rt_app* app)
 	rt_search_free();
 	rt_tree_free();
 	rt_workspace_reset();
-	rt_git_reset();
-	dd_arena_free(&app->history.text);
-	app->history.git = (dd_string){0};
-	app->history.located = false;
+	dd_arena_free(&app->git.text);
+	app->git.path = (dd_string){0};
+	app->git.located = false;
 	rt_block_free(app->projects.block);
 	app->projects.block = NULL;
 	app->projects.count = 0;
 	dd_arena_free(&app->cmake.cache);
 	app->cmake.vs_install = (dd_string){0};
 	app->cmake.vs_searched = false;
-	dd_arena_free(&app->deps.verdicts);
-	app->deps.cached = NULL;
-	app->deps.pending = NULL;
-	app->deps.spare = NULL;
-	app->deps.verdict_count = 0;
 	dd_arena_free(&app->disk.expanded_text);
 	app->disk.expanded = NULL;
 	app->disk.expanded_count = 0;
@@ -633,10 +610,7 @@ void rt_stop(void* ctx)
 	dd_arena_free(&app->updates.messages);
 	if (!rt_input_is_free(&app->edit.format_input)) rt_input_release(&app->edit.format_input);
 	dd_arena_free(&app->edit.scratch);
-	rt_explore_free();
-	rt_explore_view_free();
 	rt_sidebar_free();
-	rt_explore_wire_free();
 	rt_cparse_free();
 	rt_index_stop();
 	rt_rindex_stop();
@@ -662,7 +636,6 @@ void rt_on_timer(const uint32_t timer)
 		break;
 	case RT_ACT_SHELL_TIMER_REVIEW: rt_review_timer(); break;
 	case RT_ACT_SHELL_TIMER_CHANGES: rt_changes_timer(); break;
-	case RT_ACT_SHELL_TIMER_EXPLORE: rt_explore_timer(); break;
 	default: break;
 	}
 }
@@ -677,19 +650,14 @@ rt_job_done_fn rt_main_job_done_of(const rt_job_kind kind)
 	case RT_JOB_INDEX: return rt_index_job_done;
 	case RT_JOB_REVERSE: return rt_rindex_job_done;
 	case RT_JOB_SEARCH: return rt_search_job_done;
-	case RT_JOB_QUICK: return rt_quick_job_done;
 	case RT_JOB_LOAD: return rt_flow_job_done;
 	case RT_JOB_SYMBOLS: return rt_cparse_job_done;
 	case RT_JOB_GIT: return rt_workspace_job_done;
-	case RT_JOB_TRENDS: return rt_trends_job_done;
-	case RT_JOB_EXPLORE: return rt_explore_job_done;
 	case RT_JOB_REVIEW: return rt_review_job_done;
 	case RT_JOB_CHANGES: return rt_changes_job_done;
 	case RT_JOB_DISK: return rt_disk_job_done;
 	case RT_JOB_PROJECTS: return rt_projects_job_done;
-	case RT_JOB_DEPENDENCIES: return rt_deps_job_done;
 	case RT_JOB_UPDATES: return rt_updates_job_done;
-	case RT_JOB_HISTORY: return rt_git_job_done;
 	case RT_JOB_TIMELINE: return rt_history_job_done;
 	case RT_JOB_CHECKPOINT: return rt_review_checkpoint_job_done;
 	case RT_JOB_FORMAT: return rt_edit_format_done;
@@ -712,7 +680,7 @@ void rt_on_job_done(const rt_job_kind kind)
 }
 
 // The About document's text, as C++'s make_about_text writes it: each command that has a key, in the table's order, with its
-// keys and its description.
+// keys and its name as the menus write it. A key the system does not name, a browser button, is left out.
 dd_status rt_main_about_text(dd_arena* arena, dd_string* out)
 {
 	const dd_slice_u8 storage = dd_arena_bytes(arena, RT_MAIN_ABOUT_BYTES);
@@ -720,11 +688,10 @@ dd_status rt_main_about_text(dd_arena* arena, dd_string* out)
 	ld_string_buf b = ld_string_buf_make(storage);
 	ld_string_buf_add(&b, dd_string_cstr("# Rethinkify\n\nVersion "));
 	ld_string_buf_add(&b, dd_string_cstr(RETHINKIFY_VERSION));
-	ld_string_buf_add(
-		&b,
-		dd_string_cstr("\n\n*Rethinkify \xE2\x80\x94 a fast native polyglot code navigator, Change Observatory, diff "
-	                   "reviewer and editor by Zac Walker ([rethinkify.com](https://rethinkify.com))*\n\n"
-	                   "## Keyboard Shortcuts\n\n"));
+	ld_string_buf_add(&b,
+	                  dd_string_cstr("\n\n*Rethinkify \xE2\x80\x94 a fast native code browser, diff "
+	                                 "reviewer and editor by Zac Walker ([rethinkify.com](https://rethinkify.com))*\n\n"
+	                                 "## Keyboard Shortcuts\n\n"));
 	size_t count = 0;
 	const ui_command* table = rt_cmd_table(&count);
 	uint8_t key[64];
@@ -732,6 +699,9 @@ dd_status rt_main_about_text(dd_arena* arena, dd_string* out)
 	{
 		const ui_command* command = &table[i];
 		if (command->keys[0] == 0) continue;
+		uint8_t plain[96];
+		dd_string name = ui_mnemonic_parse(command->text, dd_slice_u8_make(plain, sizeof plain)).text;
+		if (name.len > 3 && memcmp(name.p + name.len - 3, "...", 3) == 0) name.len -= 3;
 		ld_string_buf_add(&b, dd_string_cstr("- **"));
 		if (command->chord != 0)
 		{
@@ -741,11 +711,13 @@ dd_status rt_main_about_text(dd_arena* arena, dd_string* out)
 		ld_string_buf_add(&b, ui_key_text(command->keys[0], dd_slice_u8_make(key, sizeof key)));
 		for (size_t k = 1; k < UI_COMMAND_KEYS && command->keys[k] != 0; ++k)
 		{
+			const dd_string other = ui_key_text(command->keys[k], dd_slice_u8_make(key, sizeof key));
+			if (other.len == 0) continue;
 			ld_string_buf_add(&b, dd_string_cstr(" or "));
-			ld_string_buf_add(&b, ui_key_text(command->keys[k], dd_slice_u8_make(key, sizeof key)));
+			ld_string_buf_add(&b, other);
 		}
 		ld_string_buf_add(&b, dd_string_cstr("** "));
-		ld_string_buf_add(&b, command->tooltip);
+		ld_string_buf_add(&b, name);
 		ld_string_buf_add(&b, dd_string_cstr("\n"));
 	}
 	ld_string_buf_add(&b, dd_string_cstr("\n*Hold Shift with navigation keys to extend selection.*\n"));
@@ -778,7 +750,7 @@ static const ui_def question_def[] = {
 	{.kind = UI_BUTTON, .id = RT_QUESTION_SECOND, .width = 88, .state = offsetof(rt_question_view, second),
 	 .buffer = offsetof(rt_question_view, second_text), .capacity = sizeof(((rt_question_view*)0)->second_text)},
 	{.kind = UI_BUTTON, .id = RT_QUESTION_THIRD, .width = 88, .state = offsetof(rt_question_view, third),
-	 .buffer = offsetof(rt_question_view, third_text), .capacity = sizeof(((rt_question_view*)0)->third_text), .flags = UI_CANCEL},
+	 .buffer = offsetof(rt_question_view, third_text), .capacity = sizeof(((rt_question_view*)0)->third_text)},
 };
 // clang-format on
 
@@ -865,14 +837,19 @@ bool rt_main_ask(const dd_string text, const rt_ask style, const rt_answer_fn an
 	if (shell->question_open || window == NULL) return false;
 	rt_question_view* q = &shell->question;
 	memset(q, 0, sizeof *q);
-	q->view.def = question_def;
-	q->view.count = (uint32_t)(sizeof question_def / sizeof question_def[0]);
+	_Static_assert(sizeof question_def == sizeof q->def, "the dialog's own rows hold every row");
+	memcpy(q->def, question_def, sizeof q->def);
+	q->view.def = q->def;
+	q->view.count = RT_QUESTION_ROWS;
 	q->view.size = (uint32_t)sizeof *q;
 	q->view.name = dd_string_cstr("question");
 	put_text(q->text_buffer, sizeof q->text_buffer, text);
 	const question_buttons b = buttons_of(style);
 	char* const texts[3] = {q->first_text, q->second_text, q->third_text};
 	for (size_t i = 0; i < b.count; ++i) put_text(texts[i], RT_MAIN_BUTTON_TEXT, dd_string_cstr(b.names[i]));
+	// Escape presses the style's last button, which gives its cancel.
+	for (size_t i = 0; i < RT_QUESTION_ROWS; ++i)
+		if (q->def[i].id == RT_QUESTION_FIRST + b.count - 1) q->def[i].flags |= UI_CANCEL;
 	shell->question_open = true;
 	shell->question_answered = false;
 	shell->question_style = style;

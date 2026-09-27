@@ -379,14 +379,6 @@ dd_status rt_diff_side_by_side(dd_arena* arena, dd_string before, dd_string afte
 	return rt_diff_side_by_side_max(arena, before, after, RT_DIFF_MAX_EDITS, out);
 }
 
-dd_status rt_diff_side_by_side_keys(dd_arena* arena, dd_view_u32 before, dd_view_u32 after, rt_diff_rows* out)
-{
-	if (before.len > RT_DIFF_LINES_MAX || after.len > RT_DIFF_LINES_MAX) return DD_LIMIT;
-	const diff_side a = {before.p, NULL, before.len};
-	const diff_side b = {after.p, NULL, after.len};
-	return rows_of(arena, a, b, RT_DIFF_MAX_EDITS, out);
-}
-
 static bool is_continuation(uint8_t c)
 {
 	return (c & 0xC0) == 0x80;

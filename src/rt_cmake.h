@@ -123,9 +123,6 @@ const rt_cmake_test* rt_cmake_test_for(const rt_cmake_project* project, dd_strin
 const rt_cmake_target* rt_cmake_default_run_target(const rt_cmake_target* targets, size_t count,
                                                    dd_string project_name);
 
-// Whether a folder holds a CMake project: a CMakePresets.json, a CMakeUserPresets.json or a CMakeLists.txt beside it.
-bool rt_cmake_is_project(dd_string folder);
-
 // Writes the empty codemodel-v2 query under binary_dir, making binary_dir's folders as they are missing, so the configure that
 // follows writes its File API replies (ensure_file_api_query). It is written only where it is missing. False when a folder
 // cannot be made.
@@ -174,48 +171,11 @@ dd_status rt_cmake_vswhere(dd_arena* arena, dd_string* path);
 // process runs through the run_process seam, on the calling thread (a worker).
 dd_status rt_cmake_find_vs(dd_arena* arena, dd_string* install);
 
-// Finds an executable on PATH, in the usual folders of its system and in Visual Studio (find_tool). Writes its path into arena;
-// empty when none is found.
-dd_status rt_cmake_find_tool(dd_string name, dd_arena* arena, dd_string* path);
-
 // The shared JSON reads of this package, over txt_json: a member's value (the last member of that name, as the C++ reader keeps
 // it), TXT_JSON_NONE for none; a string's text or empty; a boolean or the fallback; and the count and kinds the readers test.
 txt_json_node rt_json_member(const txt_json* doc, txt_json_node object, dd_string key);
 dd_string rt_json_text(const txt_json* doc, txt_json_node node);
 bool rt_json_bool(const txt_json* doc, txt_json_node node, bool fallback);
-int64_t rt_json_integer(const txt_json* doc, txt_json_node node, int64_t fallback);
 bool rt_json_is(const txt_json* doc, txt_json_node node, txt_json_kind kind);
-// The members of an object, one per key: the position of a key's first member and its value the last one's.
-size_t rt_json_member_count(const txt_json* doc, txt_json_node object);
-txt_json_node rt_json_member_at(const txt_json* doc, txt_json_node object, size_t index, dd_string* key);
-
-// The packed CMake reads of the repositories, kept in the projects block (rt_projects_newest_block): one record per repository whose
-// folder holds a CMake project. Its refs are resolved against the block.
-typedef struct rt_cmake_target_record
-{
-	dd_ref name;
-	dd_ref type;
-	dd_ref artifact_path;
-	dd_ref config;
-	uint32_t from_dependency;
-	uint32_t reserved;
-} rt_cmake_target_record;
-
-typedef struct rt_cmake_record
-{
-	dd_ref folder;
-	dd_ref build_folder; // the default configure preset's binary folder; empty for none
-	dd_span targets;     // rt_cmake_target_record[target_count]
-	dd_span includes;    // dd_ref[include_count], each a folder
-	uint32_t target_count;
-	uint32_t include_count;
-} rt_cmake_record;
-
-// The repository records of a projects block, and their targets and includes. The pointers lie in the block.
-size_t rt_cmake_record_count(const dd_block* projects);
-const rt_cmake_record* rt_cmake_record_at(const dd_block* projects, size_t index);
-const rt_cmake_target_record* rt_cmake_record_targets(const dd_block* projects, const rt_cmake_record* record,
-                                                      size_t* count);
-dd_ref rt_cmake_record_include(const dd_block* projects, const rt_cmake_record* record, size_t index);
 
 #endif

@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// The agent's table: the twelve tools in source order, their tiers and annotations, the arguments their schemas require and
+// The agent's table: its tools in source order, their tiers and annotations, the arguments their schemas require and
 // bound, the refusal a modal root brings, and the names its help gives.
 
 #include "rt_mcp.h"
@@ -37,9 +37,6 @@ static const rt_mcp_expected_tool rt_mcp_expected[] = {
 	{"git_status", UI_AGENT_TIER_READ, UI_AGENT_TOOL_READ_ONLY | UI_AGENT_TOOL_NEEDS_WINDOW},
 	{"review", UI_AGENT_TIER_READ, UI_AGENT_TOOL_NEEDS_WINDOW},
 	{"projects", UI_AGENT_TIER_READ, UI_AGENT_TOOL_READ_ONLY | UI_AGENT_TOOL_IDEMPOTENT | UI_AGENT_TOOL_NEEDS_WINDOW},
-	{"explore_info", UI_AGENT_TIER_READ, UI_AGENT_TOOL_READ_ONLY | UI_AGENT_TOOL_NEEDS_WINDOW},
-	{"change_briefing", UI_AGENT_TIER_READ, UI_AGENT_TOOL_NEEDS_WINDOW},
-	{"code_quality", UI_AGENT_TIER_READ, UI_AGENT_TOOL_READ_ONLY | UI_AGENT_TOOL_NEEDS_WINDOW},
 };
 
 static bool rt_mcp_test_contains(dd_string text, const char* needle)
@@ -62,11 +59,12 @@ static const ui_agent_tool* rt_mcp_test_tool(const ui_agent_tool* tools, size_t 
 	return NULL;
 }
 
-static void should_offer_the_twelve_app_tools_in_source_order(rt_test_run* run)
+static void should_offer_the_app_tools_in_source_order(rt_test_run* run)
 {
 	size_t count = 0;
 	const ui_agent_tool* tools = rt_mcp_tools(&count);
-	if (!rt_test_expect_equal_size(run, 12, count, dd_string_cstr("the table offers twelve tools"))) return;
+	if (!rt_test_expect_equal_size(run, sizeof rt_mcp_expected / sizeof rt_mcp_expected[0], count,
+	                               dd_string_cstr("the table offers the expected tools"))) return;
 	for (size_t i = 0; i < count; ++i)
 	{
 		if (!rt_test_expect_equal_string(
@@ -215,8 +213,8 @@ static const char* const rt_mcp_generic_tools[] = {
 	"log_read",    "job_wait",    "job_cancel", "resize_window", "window_command",
 };
 
-// The words of an answer the descriptions name: document_read's read_only flag and review's needs_eyes group.
-static const char* const rt_mcp_answer_words[] = {"read_only", "needs_eyes"};
+// The words of an answer the descriptions name: document_read's read_only flag and review's to_review group.
+static const char* const rt_mcp_answer_words[] = {"read_only", "to_review"};
 
 static bool rt_mcp_test_word_byte(uint8_t c)
 {
@@ -308,9 +306,9 @@ static void should_name_only_the_tools_and_commands_the_session_offers(rt_test_r
 	rt_test_expect_true(run, named != 0, dd_string_cstr("the help names the tools it offers"));
 }
 
-static void should_offer_the_twelve_app_tools_in_source_order_case(dd_test* t)
+static void should_offer_the_app_tools_in_source_order_case(dd_test* t)
 {
-	rt_test_case(t, should_offer_the_twelve_app_tools_in_source_order);
+	rt_test_case(t, should_offer_the_app_tools_in_source_order);
 }
 
 static void should_give_each_tool_its_tier_and_annotations_case(dd_test* t)
@@ -339,7 +337,7 @@ static void should_name_only_the_tools_and_commands_the_session_offers_case(dd_t
 }
 
 static const dd_test_case cases[] = {
-	{"should_offer_the_twelve_app_tools_in_source_order", should_offer_the_twelve_app_tools_in_source_order_case},
+	{"should_offer_the_app_tools_in_source_order", should_offer_the_app_tools_in_source_order_case},
 	{"should_give_each_tool_its_tier_and_annotations", should_give_each_tool_its_tier_and_annotations_case},
 	{"should_require_the_arguments_its_schema_names", should_require_the_arguments_its_schema_names_case},
 	{"should_bound_the_arguments_as_its_schema_does", should_bound_the_arguments_as_its_schema_does_case},

@@ -74,7 +74,7 @@ typedef struct rt_projects_state
 } rt_projects_state;
 
 // The projects block (RPRJ): the newest detection's result, one packed block. Its records are packed in it, and its refs resolve
-// against it. The CMake records of the repositories are kept in it too (rt_cmake_record_*).
+// against it.
 #define RT_PROJECTS_MAGIC 0x4A525052u
 
 typedef struct rt_project_record
@@ -95,12 +95,9 @@ typedef struct rt_projects_block
 {
 	dd_block block;
 	uint32_t project_count;
-	uint32_t cmake_count;
-	dd_span projects;     // rt_project_record[project_count]
-	dd_span cmakes;       // rt_cmake_record[cmake_count]
-	dd_ref vs_install;    // the Visual Studio installation the search found; empty for none
 	uint32_t vs_searched; // the search ran in this job or an earlier one
-	uint32_t reserved;
+	dd_span projects;     // rt_project_record[project_count]
+	dd_ref vs_install;    // the Visual Studio installation the search found; empty for none
 } rt_projects_block;
 
 // Starts RT_JOB_PROJECTS: detects the projects of the workspace from its repositories and listing, and reads their CMake
@@ -146,10 +143,6 @@ int32_t rt_projects_of_path(dd_string path);
 // The name of a kind as the menus and the projects view show it: "dd", "just", "make", "CMake", "Cargo", ".NET", "Node" or
 // "Python" (projects::kind_name). Static text.
 dd_string rt_projects_kind_name(rt_project_kind kind);
-
-// The projects block of the newest detection, which holds the CMake records (rt_cmake_record_*). Null until one has arrived.
-// UI thread only; the block lives until the next detection replaces it.
-const dd_block* rt_projects_newest_block(void);
 
 // The /projects console report of folder, built in arena: the same detection, run synchronously on the calling thread over the
 // folder's own listing, with the lines the C++ program prints. Nothing runs and nothing is written.

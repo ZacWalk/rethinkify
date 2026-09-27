@@ -83,11 +83,6 @@ dd_status rt_diff_side_by_side(dd_arena* arena, dd_string before, dd_string afte
 dd_status rt_diff_side_by_side_max(dd_arena* arena, dd_string before, dd_string after, size_t max_edits,
                                    rt_diff_rows* out);
 
-// The side-by-side model of two sequences of line ids, in arena: the rows rt_diff_side_by_side gives for lines whose
-// texts are the ids' texts, the same order, kinds and indices, with RT_DIFF_MAX_EDITS. Two entries are the same line
-// exactly when their ids are equal (review_signals.cpp interns each line's text to an id and diffs the ids).
-dd_status rt_diff_side_by_side_keys(dd_arena* arena, dd_view_u32 before, dd_view_u32 after, rt_diff_rows* out);
-
 // The most edits Myers' algorithm looks for (diff.h's max_edits). Beyond it the rows show every line of before as removed
 // and every line of after as added, which is what the C++ program does.
 enum

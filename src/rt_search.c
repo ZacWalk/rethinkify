@@ -20,6 +20,7 @@
 #include "rt_workspace.h"
 
 #include "rt_ui.h"
+#include "libdesktop/sys/atomic.h"
 #include "libdesktop/sys/time.h"
 #include "libdesktop/text/buffer.h"
 #include "libdesktop/text/compare.h"
@@ -28,6 +29,8 @@
 #include <string.h>
 
 #define RT_SEARCH_CHUNK (64 * 1024)
+#define RT_SEARCH_BATCH 16u      // the files one task of the pool scans
+#define RT_SEARCH_ROUND_MAX 256u // the most batches scanned before their hits are joined
 #define RT_SEARCH_NONE SIZE_MAX
 #define RT_SEARCH_NO_FILE UINT32_MAX // the file index of a scan before its first hit
 #define RT_SEARCH_CONTEXT_MAX 400u   // a line's text shown: the window round a match, as app.cpp keeps it
@@ -164,27 +167,72 @@ static bool is_word_byte(const uint8_t c)
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80;
 }
 
-// The byte offset of pattern in text, or none. ASCII letters match in either case unless exact is true.
-static size_t find_from(const dd_string text, const dd_string pattern, const bool exact)
+static uint8_t lower_byte(const uint8_t c)
 {
-	if (text.len == 0 || pattern.len == 0 || pattern.len > text.len) return RT_SEARCH_NONE;
-	for (size_t pos = 0; pos + pattern.len <= text.len; ++pos)
+	return c >= 'A' && c <= 'Z' ? (uint8_t)(c + 32) : c;
+}
+
+static uint8_t upper_byte(const uint8_t c)
+{
+	return c >= 'a' && c <= 'z' ? (uint8_t)(c - 32) : c;
+}
+
+// A text to find. The search looks for its byte that is rarest in source text and compares the rest only there.
+typedef struct search_needle
+{
+	dd_string text;
+	size_t rare;
+	uint8_t lower; // the rare byte in both cases; the same byte when case counts or it has none
+	uint8_t upper;
+	bool exact;
+} search_needle;
+
+static search_needle make_needle(const dd_string text, const bool exact)
+{
+	static const char common[] = " etaonisrlcdupmhgf_ybvwk().,;*-/=\"0x1:>2{}<&3\t"; // most common first
+	search_needle n = {.text = text, .exact = exact};
+	size_t best = 0;
+	for (size_t i = 0; i < text.len; ++i)
 	{
-		size_t j = 0;
-		while (j < pattern.len)
-		{
-			const uint8_t a = text.p[pos + j];
-			const uint8_t b = pattern.p[j];
-			if (a != b)
-			{
-				if (exact || a >= 0x80 || b >= 0x80) break;
-				const uint8_t la = a >= 'A' && a <= 'Z' ? (uint8_t)(a + 32) : a;
-				const uint8_t lb = b >= 'A' && b <= 'Z' ? (uint8_t)(b + 32) : b;
-				if (la != lb) break;
-			}
-			++j;
-		}
-		if (j == pattern.len) return pos;
+		const char* at = text.p[i] != 0 ? strchr(common, (char)lower_byte(text.p[i])) : NULL;
+		const size_t rarity = at != NULL ? (size_t)(at - common) + 1 : sizeof common;
+		if (rarity <= best) continue;
+		best = rarity;
+		n.rare = i;
+	}
+	if (text.len != 0)
+	{
+		n.lower = exact ? text.p[n.rare] : lower_byte(text.p[n.rare]);
+		n.upper = exact ? n.lower : upper_byte(n.lower);
+	}
+	return n;
+}
+
+static bool needle_at(const search_needle* n, const uint8_t* p)
+{
+	if (n->exact) return memcmp(p, n->text.p, n->text.len) == 0;
+	for (size_t i = 0; i < n->text.len; ++i)
+		if (lower_byte(p[i]) != lower_byte(n->text.p[i])) return false;
+	return true;
+}
+
+// The byte offset of the needle in text from start on, or none. ASCII letters match in either case unless it is exact.
+static size_t find_from(const dd_string text, const size_t start, const search_needle* n)
+{
+	if (n->text.len == 0 || start > text.len || n->text.len > text.len - start) return RT_SEARCH_NONE;
+	const uint8_t* const end = text.p + text.len - n->text.len + n->rare + 1; // past the rare byte's last place
+	const uint8_t* at = text.p + start + n->rare;
+	const uint8_t* lower = memchr(at, n->lower, (size_t)(end - at));
+	const uint8_t* upper = n->upper != n->lower ? memchr(at, n->upper, (size_t)(end - at)) : NULL;
+	while (lower != NULL || upper != NULL)
+	{
+		const bool first = upper == NULL || (lower != NULL && lower < upper);
+		at = first ? lower : upper;
+		if (needle_at(n, at - n->rare)) return (size_t)(at - n->rare - text.p);
+		++at;
+		const uint8_t* next = at < end ? memchr(at, first ? n->lower : n->upper, (size_t)(end - at)) : NULL;
+		if (first) lower = next;
+		else upper = next;
 	}
 	return RT_SEARCH_NONE;
 }
@@ -201,11 +249,10 @@ typedef struct search_draft_hit
 
 typedef struct search_worker
 {
-	dd_arena* arena; // the hits, their texts and the paths of their files
-	dd_string text;  // the query
-	dd_string path;  // the file being scanned
+	dd_arena* arena;      // the hits, their texts and the paths of their files
+	search_needle needle; // the query
+	dd_string path;       // the file being scanned
 	rt_search_mode mode;
-	bool exact_case;
 	bool whole_word;
 	search_draft_hit* hits;
 	size_t hit_count;
@@ -292,47 +339,43 @@ static void line_matches(search_worker* wk, const dd_string line, const uint32_t
 	size_t trim = 0;
 	while (trim < line.len && (line.p[trim] == ' ' || line.p[trim] == '\t')) ++trim;
 	const dd_string trimmed = dd_string_make(line.p + trim, line.len - trim);
-	size_t pos = find_from(line, wk->text, wk->exact_case);
+	const size_t length = wk->needle.text.len;
+	size_t pos = find_from(line, 0, &wk->needle);
 	while (pos != RT_SEARCH_NONE && !wk->full && wk->status == DD_OK)
 	{
-		size_t next_start;
-		if (!wk->whole_word || word_bounded(line, pos, wk->text))
+		size_t next = pos + 1;
+		if (!wk->whole_word || word_bounded(line, pos, wk->needle.text))
 		{
 			dd_string shown;
 			wk->status = clip_context(wk->arena, trimmed, pos >= trim ? pos - trim : 0, &shown);
 			if (wk->status != DD_OK) return;
-			add_hit(wk, line_number, (uint32_t)pos, (uint32_t)wk->text.len, shown, (dd_string){0});
-			next_start = pos + wk->text.len;
+			add_hit(wk, line_number, (uint32_t)pos, (uint32_t)length, shown, (dd_string){0});
+			next = pos + length;
 		}
-		else
-		{
-			next_start = pos + 1;
-		}
-		if (next_start >= line.len) break;
-		const size_t next = find_from(dd_string_make(line.p + next_start, line.len - next_start), wk->text,
-		                              wk->exact_case);
-		if (next == RT_SEARCH_NONE) break;
-		pos = next_start + next;
+		pos = find_from(line, next, &wk->needle);
 	}
 }
 
-// The lines of a file's bytes, split at CR, LF or CRLF; a byte order mark is not text (app.cpp's iterate_file_lines).
+// The lines of a file's bytes that hold a match, split at CR, LF or CRLF; a byte order mark is not text (app.cpp's
+// iterate_file_lines). The match is looked for first, over all the bytes, so a file without one is never split.
 static void scan_bytes(search_worker* wk, const uint8_t* data, const size_t len)
 {
-	const size_t start = len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF ? 3 : 0;
+	const dd_string text = dd_string_make(data, len);
+	size_t line_start = len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF ? 3 : 0;
 	uint32_t line_number = 0;
-	size_t line_start = start;
-	for (size_t i = start; i < len && !wk->full && wk->status == DD_OK; ++i)
+	size_t match = find_from(text, line_start, &wk->needle);
+	for (size_t i = line_start; match != RT_SEARCH_NONE && !wk->full && wk->status == DD_OK; ++i)
 	{
-		const uint8_t c = data[i];
-		if (c != '\r' && c != '\n') continue;
-		line_matches(wk, dd_string_make(data + line_start, i - line_start), line_number);
+		if (i < len && data[i] != '\r' && data[i] != '\n') continue;
+		if (match < i)
+		{
+			line_matches(wk, dd_string_make(data + line_start, i - line_start), line_number);
+			match = i < len ? find_from(text, i + 1, &wk->needle) : RT_SEARCH_NONE;
+		}
 		++line_number;
-		if (c == '\r' && i + 1 < len && data[i + 1] == '\n') ++i;
+		if (i + 1 < len && data[i] == '\r' && data[i + 1] == '\n') ++i;
 		line_start = i + 1;
 	}
-	if (!wk->full && wk->status == DD_OK && line_start < len)
-		line_matches(wk, dd_string_make(data + line_start, len - line_start), line_number);
 }
 
 // The answer: its hits, and the paths of the files they are in.
@@ -417,8 +460,8 @@ static dd_string join_snapshot_lines(const dd_block* block, const dd_span lines,
 	return ld_string_make(out, total);
 }
 
-static void scan_cpp_refs(search_worker* wk, const search_input_block* block, const search_input_record* rec,
-                          const dd_block* index_block, dd_arena* scratch)
+static void scan_refs(search_worker* wk, const search_input_block* block, const search_input_record* rec,
+                      const dd_block* index_block, dd_arena* scratch)
 {
 	rt_refs_input in = {0};
 	in.file = rec->index_file;
@@ -427,7 +470,8 @@ static void scan_cpp_refs(search_worker* wk, const search_input_block* block, co
 	in.has_text = rec->has_lines;
 	if (rec->has_lines) in.open_text = join_snapshot_lines(&block->block, rec->lines, scratch);
 	rt_refs_result res = {0};
-	const dd_status status = rt_refs_find_in(wk->text, index_block, NULL, (rt_refs_input_view){&in, 1}, scratch, &res);
+	const dd_status status = rt_refs_find_in(wk->needle.text, index_block, NULL, (rt_refs_input_view){&in, 1}, scratch,
+	                                         &res);
 	if (status != DD_OK)
 	{
 		wk->status = status;
@@ -447,77 +491,161 @@ static void scan_cpp_refs(search_worker* wk, const search_input_block* block, co
 	}
 }
 
-// RT_JOB_SEARCH: scans the snapshot's files in order, stops at the cap, and delivers the answer. The worker reads files from disk
-// and never a document: an open document is scanned from the lines its snapshot holds.
+// A search's run over its snapshot: rounds of batches of files, which the pool's participants scan side by side. A batch
+// keeps its own hits, and the batches of a round are joined in file order, so the answer does not depend on the timing.
+typedef struct search_run
+{
+	const search_input_block* block;
+	const dd_block* index_block;
+	const search_input_record* records;
+	size_t count;
+	size_t first;                                // the first file of the round
+	uint32_t generation;                         // the search's ticket
+	search_worker* batches;                      // RT_SEARCH_ROUND_MAX of them
+	dd_arena* arenas;                            // one per batch: its hits
+	dd_arena scratch[SYS_POOL_MAX_PARTICIPANTS]; // one per participant: the file it reads
+} search_run;
+
+// Whether the answer is wanted no more: a newer search was started, the query changed or was cleared, or the
+// application is closing.
+static bool search_is_stale(const search_run* run)
+{
+	const rt_app* app = rt_state();
+	return sys_atomic_load_u32(&app->search.generation) != run->generation || sys_cancel_requested(&app->jobs.stopping);
+}
+
+static void scan_file(const search_run* run, search_worker* wk, const search_input_record* rec, dd_arena* scratch)
+{
+	const dd_block* block = &run->block->block;
+	wk->path = dd_block_string(block, rec->path);
+	wk->current = RT_SEARCH_NO_FILE;
+	if (is_binary_extension(wk->path)) return;
+	if (wk->mode == RT_SEARCH_REFS && rt_code_language_of(wk->path) != RT_LANG_NONE)
+	{
+		scan_refs(wk, run->block, rec, run->index_block, scratch);
+		return;
+	}
+	if (rec->has_lines)
+	{
+		size_t n = 0;
+		const dd_ref* refs = dd_block_array(block, rec->lines, sizeof(dd_ref), _Alignof(dd_ref), &n);
+		for (size_t j = 0; j < n && !wk->full && wk->status == DD_OK; ++j)
+			line_matches(wk, dd_block_string(block, refs[j]), (uint32_t)j);
+		return;
+	}
+	dd_view_u8 bytes = dd_view_u8_make(NULL, 0);
+	bool too_large = false;
+	if (rt_disk_read_file(wk->path, RT_SEARCH_FILE_MAX, scratch, &bytes, &too_large) != DD_OK || too_large ||
+	    bytes.len == 0)
+		return;
+	const size_t sniff = bytes.len < RT_SEARCH_BINARY_SNIFF ? bytes.len : RT_SEARCH_BINARY_SNIFF;
+	if (is_binary_bytes(bytes.p, sniff)) return;
+	dd_view_u8 text;
+	const dd_status decoded = rt_doc_text_utf8(bytes, scratch, &text);
+	if (decoded == DD_NO_MEMORY) wk->status = decoded;
+	if (decoded == DD_OK) scan_bytes(wk, text.p, text.len);
+}
+
+static void scan_batch(void* ctx, const size_t index, const uint32_t participant)
+{
+	search_run* run = ctx;
+	search_worker* wk = &run->batches[index];
+	dd_arena* scratch = &run->scratch[participant];
+	const size_t first = run->first + index * RT_SEARCH_BATCH;
+	const size_t end = first + RT_SEARCH_BATCH < run->count ? first + RT_SEARCH_BATCH : run->count;
+	for (size_t i = first; i < end && !wk->full && wk->status == DD_OK && !search_is_stale(run); ++i)
+	{
+		const dd_arena_mark mark = dd_arena_save(scratch);
+		scan_file(run, wk, &run->records[i], scratch);
+		dd_arena_restore(scratch, mark);
+	}
+}
+
+// Adds a batch's hits to the answer's, up to the cap.
+static void join_batch(search_worker* all, const search_worker* batch)
+{
+	if (all->status == DD_OK) all->status = batch->status;
+	uint32_t file = RT_SEARCH_NO_FILE;
+	for (size_t i = 0; i < batch->hit_count && !all->full && all->status == DD_OK; ++i)
+	{
+		const search_draft_hit* hit = &batch->hits[i];
+		if (hit->file != file)
+		{
+			file = hit->file;
+			all->path = batch->files[file];
+			all->current = RT_SEARCH_NO_FILE;
+		}
+		const dd_string text = dd_arena_string(all->arena, hit->text);
+		const dd_string detail = dd_arena_string(all->arena, hit->detail);
+		if ((hit->text.len != 0 && text.p == NULL) || (hit->detail.len != 0 && detail.p == NULL))
+		{
+			all->status = DD_NO_MEMORY;
+			return;
+		}
+		add_hit(all, hit->line, hit->column, hit->length, text, detail);
+	}
+}
+
+// RT_JOB_SEARCH: scans the snapshot's files, stops at the cap, and delivers the answer, or null once it is stale. The
+// workers read files from disk and never a document: an open document is scanned from the lines its snapshot holds.
 static void search_work(void* ctx, const rt_ticket ticket)
 {
 	const rt_search_job* job = ctx;
-	const search_input_block* block = (const search_input_block*)job->input->block;
-	const dd_block* index_block = job->index != NULL ? job->index->block : NULL;
+	sys_pool* pool = &rt_state()->jobs.pool;
 	dd_arena arena;
 	dd_arena_init_growable(&arena, rt_alloc(), RT_SEARCH_CHUNK);
-	dd_arena scratch;
-	dd_arena_init_growable(&scratch, rt_alloc(), RT_SEARCH_CHUNK);
+	search_run run = {.block = (const search_input_block*)job->input->block,
+	                  .index_block = job->index != NULL ? job->index->block : NULL,
+	                  .generation = ticket.generation};
+	for (size_t i = 0; i < SYS_POOL_MAX_PARTICIPANTS; ++i)
+		dd_arena_init_growable(&run.scratch[i], rt_alloc(), RT_SEARCH_CHUNK);
+	run.records = dd_block_array(&run.block->block, run.block->records, sizeof *run.records,
+	                             _Alignof(search_input_record), &run.count);
+	run.batches = dd_arena_array(&arena, RT_SEARCH_ROUND_MAX, sizeof *run.batches, _Alignof(search_worker));
+	run.arenas = dd_arena_array(&arena, RT_SEARCH_ROUND_MAX, sizeof *run.arenas, _Alignof(dd_arena));
 
-	search_worker wk;
-	memset(&wk, 0, sizeof wk);
-	wk.arena = &arena;
-	wk.text = dd_block_string(&block->block, block->text);
-	wk.mode = (rt_search_mode)block->mode;
-	wk.exact_case = wk.mode == RT_SEARCH_REFS;
-	wk.whole_word = wk.mode == RT_SEARCH_WORD || wk.mode == RT_SEARCH_REFS;
-	wk.current = RT_SEARCH_NO_FILE;
-	wk.status = DD_OK;
+	const rt_search_mode mode = (rt_search_mode)run.block->mode;
+	const search_worker fresh = {
+		.arena = &arena,
+		.needle = make_needle(dd_block_string(&run.block->block, run.block->text), mode == RT_SEARCH_REFS),
+		.mode = mode,
+		.whole_word = mode != RT_SEARCH_TEXT,
+		.current = RT_SEARCH_NO_FILE,
+		.status = DD_OK,
+	};
+	search_worker all = fresh;
+	if (run.batches == NULL || run.arenas == NULL) all.status = DD_NO_MEMORY;
 
-	size_t count = 0;
-	const search_input_record* records = dd_block_array(&block->block, block->records, sizeof *records,
-	                                                    _Alignof(search_input_record), &count);
-	for (size_t i = 0; i < count && !wk.full && wk.status == DD_OK; ++i)
+	// The rounds grow, so a query that matches everywhere reaches the cap having scanned little
+	size_t round = sys_pool_participants(pool);
+	while (run.first < run.count && !all.full && all.status == DD_OK && !search_is_stale(&run))
 	{
-		const search_input_record* rec = &records[i];
-		const dd_string path = dd_block_string(&block->block, rec->path);
-		if (is_binary_extension(path)) continue;
-		wk.path = path;
-		wk.current = RT_SEARCH_NO_FILE;
-		if (wk.mode == RT_SEARCH_REFS && rt_code_language_of(path) == RT_LANG_CPP)
+		const size_t left = (run.count - run.first + RT_SEARCH_BATCH - 1) / RT_SEARCH_BATCH;
+		const size_t batches = round < left ? round : left;
+		for (size_t i = 0; i < batches; ++i)
 		{
-			const dd_arena_mark mark = dd_arena_save(&scratch);
-			scan_cpp_refs(&wk, block, rec, index_block, &scratch);
-			dd_arena_restore(&scratch, mark);
-			continue;
+			dd_arena_init_growable(&run.arenas[i], rt_alloc(), RT_SEARCH_CHUNK);
+			run.batches[i] = fresh;
+			run.batches[i].arena = &run.arenas[i];
 		}
-		if (rec->has_lines)
+		sys_pool_run(pool, scan_batch, &run, batches);
+		for (size_t i = 0; i < batches; ++i)
 		{
-			size_t n = 0;
-			const dd_ref* refs = dd_block_array(&block->block, rec->lines, sizeof(dd_ref), _Alignof(dd_ref), &n);
-			for (size_t j = 0; j < n && !wk.full && wk.status == DD_OK; ++j)
-				line_matches(&wk, dd_block_string(&block->block, refs[j]), (uint32_t)j);
-			continue;
+			join_batch(&all, &run.batches[i]);
+			dd_arena_free(&run.arenas[i]);
 		}
-		const dd_arena_mark mark = dd_arena_save(&scratch);
-		dd_view_u8 bytes = dd_view_u8_make(NULL, 0);
-		bool too_large = false;
-		if (rt_disk_read_file(path, RT_SEARCH_FILE_MAX, &scratch, &bytes, &too_large) == DD_OK && !too_large &&
-		    bytes.len != 0)
-		{
-			const size_t sniff = bytes.len < RT_SEARCH_BINARY_SNIFF ? bytes.len : RT_SEARCH_BINARY_SNIFF;
-			if (!is_binary_bytes(bytes.p, sniff)) scan_bytes(&wk, bytes.p, bytes.len);
-		}
-		dd_arena_restore(&scratch, mark);
+		run.first += batches * RT_SEARCH_BATCH;
+		round = round * 2 < RT_SEARCH_ROUND_MAX ? round * 2 : RT_SEARCH_ROUND_MAX;
 	}
 
 	const dd_block* answer = NULL;
-	if (wk.status == DD_OK)
+	if (all.status == DD_OK && !search_is_stale(&run))
 	{
-		const search_answer_draft d = {wk.hits,
-		                               wk.hit_count,
-		                               wk.files,
-		                               wk.file_count,
-		                               wk.hit_count == RT_SEARCH_RESULTS_MAX ? 1u : 0u,
-		                               (uint32_t)ticket.generation};
+		const search_answer_draft d = {all.hits,       all.hit_count,      all.files,
+		                               all.file_count, all.full ? 1u : 0u, ticket.generation};
 		answer = rt_pack(layout_answer, &d, RT_SEARCH_ANSWER_MAGIC, 1u);
 	}
-	dd_arena_free(&scratch);
+	for (size_t i = 0; i < SYS_POOL_MAX_PARTICIPANTS; ++i) dd_arena_free(&run.scratch[i]);
 	dd_arena_free(&arena);
 	rt_job_deliver(&rt_state()->jobs, ticket, answer);
 }
@@ -817,6 +945,7 @@ static dd_status start_search(void)
 	if (retained_index != NULL) rt_input_retain(retained_index);
 	const rt_ticket ticket = rt_job_begin(&app->jobs, RT_JOB_SEARCH);
 	ss->jobs[slot_index] = (rt_search_job){.input = slot, .index = retained_index, .generation = ticket.generation};
+	sys_atomic_store_u32(&ss->generation, ticket.generation); // before the run, which stops once it differs
 	status = rt_job_run_input(&app->jobs, ticket, slot, search_work, &ss->jobs[slot_index]);
 	if (status != DD_OK)
 	{
@@ -826,7 +955,6 @@ static dd_status start_search(void)
 		return status;
 	}
 	++ss->started_count;
-	ss->generation = ticket.generation;
 	ss->started = started;
 	ss->started_mode = mode;
 	ss->started_content = ss->content_generation;
@@ -860,7 +988,7 @@ static dd_status set_query(const dd_string text, const bool typed, const bool im
 		// Nothing is searched: an answer in flight is dropped by its generation, and the results shown are cleared
 		ss->query = dd_string_make(NULL, 0);
 		ss->pending = false;
-		ss->generation += 1;
+		sys_atomic_add_u32(&ss->generation, 1);
 		rt_block_free(ss->hits);
 		ss->hits = NULL;
 		ss->hit_count = 0;
@@ -875,6 +1003,7 @@ static dd_status set_query(const dd_string text, const bool typed, const bool im
 	{
 		const dd_status status = keep_text(ss, text, &ss->query);
 		if (status != DD_OK) return status;
+		sys_atomic_add_u32(&ss->generation, 1); // the search in flight stops: its answer would be dropped
 	}
 	if (immediate && app->flow.verifying == 0 && !rt_job_running(&app->jobs, RT_JOB_DISK) && start_search() == DD_OK)
 	{
@@ -908,11 +1037,6 @@ dd_status rt_search_typed(const dd_string text)
 rt_search_mode rt_search_get_mode(void)
 {
 	return rt_state()->search.mode;
-}
-
-rt_search_mode rt_search_shown_mode(void)
-{
-	return rt_state()->search.searched_mode;
 }
 
 dd_status rt_search_set_mode(const rt_search_mode mode)
@@ -1019,12 +1143,6 @@ dd_string rt_search_hit_text(const rt_search_hit* hit)
 {
 	const dd_block* answer = rt_state()->search.hits;
 	return answer != NULL ? dd_block_string(answer, hit->text) : dd_string_make(NULL, 0);
-}
-
-dd_string rt_search_hit_detail(const rt_search_hit* hit)
-{
-	const dd_block* answer = rt_state()->search.hits;
-	return answer != NULL ? dd_block_string(answer, hit->detail) : dd_string_make(NULL, 0);
 }
 
 dd_string rt_search_file_path(const uint32_t file)

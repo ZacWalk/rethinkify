@@ -12,8 +12,7 @@
 // Purpose: quick open's providers and their ranking - files, commands, lines, symbols, workspace symbols, text, folders and
 // repositories - over the file catalog. A query is answered on the UI thread from the state it reads: the catalog, the
 // recent lists, the menu's commands, the active document's text and the index. Its answer is one packed block that the
-// address box reads by row. (Design §2.8 names RT_JOB_QUICK for this; the answer is computed synchronously until a snapshot
-// of these inputs is cheaper than the ranking, see the report.)
+// address box reads by row.
 
 #ifndef RT_QUICK_H
 #define RT_QUICK_H
@@ -31,16 +30,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// The codes of quick open are RT_QUICK_ACT_BASE + offset, in the RT_ACT_ADDRESS range after the box (rt_address.h).
 enum
 {
-	RT_QUICK_ACT_BASE = 56000,
 	// The rows one answer may hold (the C++ '/' list is its largest, at 1000 matches and a plus sign).
 	RT_QUICK_ROWS_MAX = 1000,
 	// The most file rows quick open lists for a query (max_file_results), and the recent files it shows (max_recent_shown).
 	RT_QUICK_FILE_ROWS = 60,
 	RT_QUICK_RECENT_ROWS = 20,
-	RT_QUICK_SYMBOL_ROWS = 100,
 };
 
 // What choosing a row does.
@@ -58,8 +54,6 @@ typedef enum rt_quick_kind
 	RT_QUICK_WORKSPACE_SYMBOL, // path is the file; line, column and length in it
 	RT_QUICK_MATCH,            // line, column and length of a match in the active document: target is its ordinal
 	RT_QUICK_TEXT_SEARCH,      // search in files for edit_text
-	RT_QUICK_PREFIX,           // help: edit_text is the prefix the box takes on Return
-	RT_QUICK_ENTRY,            // a text entry: its label is the text Return hands on
 	RT_QUICK_MESSAGE,          // a row that only says what is the case: no action
 } rt_quick_kind;
 
@@ -71,7 +65,7 @@ typedef struct rt_quick_row
 	dd_ref right;       // right-aligned: a command's keys, a line's number
 	dd_ref path;        // the absolute path a file, folder, repository or declaration row opens; empty for others
 	dd_ref section;     // a heading the row sits under, or empty
-	dd_ref edit_text;   // what previewing or accepting the row puts in the box; empty for none
+	dd_ref edit_text;   // what a folder's entry puts in the box, and the text a search in files is for
 	dd_span spans;      // the label's matched runs, as rt_quick_span records; empty for none
 	uint32_t spans_count;
 	uint32_t kind;            // rt_quick_kind
@@ -125,13 +119,6 @@ void rt_quick_parse_position(dd_string text, dd_string* pattern, int32_t* line, 
 
 // The text a ref of the newest answer holds: a row's label, description, section or edit text. Empty for an empty ref.
 dd_string rt_quick_text(dd_ref ref);
-
-// The matched runs of a row's label, in the newest answer; *count receives their number. Empty for none.
-const rt_quick_span* rt_quick_spans(const rt_quick_row* row, size_t* count);
-
-// A result of RT_JOB_QUICK, which quick open no longer starts: a result whose ticket is not current is freed, and a
-// current one is kept as the answer. Kept for the shell's dispatch of the kind.
-void rt_quick_job_done(rt_ticket ticket, const dd_block* result);
 
 // The match of a '/' search, as a record of its own: its line, its byte column and its length.
 typedef struct rt_quick_match

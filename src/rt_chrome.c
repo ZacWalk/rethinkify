@@ -14,7 +14,7 @@
 #include "rt_app.h"
 #include "rt_changes.h"
 #include "rt_cmd.h"
-#include "rt_explore.h"
+#include "rt_docview.h"
 #include "rt_flow.h"
 #include "rt_menu.h"
 #include "rt_path.h"
@@ -52,19 +52,26 @@ static const ui_def title_def[] = {
 	 .width = 36, .height = 36, .flags = UI_NO_FOCUS | UI_HIDDEN | UI_TOOLTIP | UI_BUTTON_ICON_ONLY},
 	{.kind = UI_SWITCH, .children = 2, .id = RT_TITLE_ADDRESS_SWITCH, .grow = 1, .height = 36,
 	 .state = offsetof(rt_title_view, address_switch)},
-	// The column takes caption hits beyond the measured breadcrumbs, including the empty History bar.
-	{.kind = UI_COLUMN, .children = 1, .state = offsetof(rt_title_view, crumb_area)},
-	{.kind = UI_BREADCRUMB, .id = RT_TITLE_CRUMBS, .grow = 1, .align = UI_ALIGN_START,
+	// The breadcrumbs take what they need and collapse when they must; the search button takes the rest. In History both
+	// are hidden, and the empty bar drags the window.
+	{.kind = UI_DOCK, .children = 2, .gap = 4, .state = offsetof(rt_title_view, crumb_area)},
+	{.kind = UI_BREADCRUMB, .id = RT_TITLE_CRUMBS, .dock = UI_LEFT,
 	 .state = offsetof(rt_title_view, crumbs), .buffer = offsetof(rt_title_view, crumb_line),
 	 .capacity = sizeof(((rt_title_view*)0)->crumb_line), .extra = offsetof(rt_title_view, crumb_items), .extra_capacity = sizeof(((rt_title_view*)0)->crumb_items),
 	 .text = DD_STR("Address")},
-	{.kind = UI_EDIT, .id = RT_TITLE_ADDRESS, .state = offsetof(rt_title_view, address), .buffer = offsetof(rt_title_view, address_text),
+	{.kind = UI_BUTTON, .id = RT_TITLE_SEARCH, .dock = UI_FILL, .state = offsetof(rt_title_view, search),
+	 .text = DD_STR("Go to file"), .icon = RT_ICON_SEARCH, .height = 36,
+	 .command = RT_CMD_ID_BASE + RT_CMD_NAV_QUICK_OPEN, .style = UI_BUTTON_FLAT, .flags = UI_NO_FOCUS},
+	{.kind = UI_ROW, .children = 2, .gap = 8},
+	{.kind = UI_EDIT, .id = RT_TITLE_ADDRESS, .grow = 1, .state = offsetof(rt_title_view, address), .buffer = offsetof(rt_title_view, address_text),
 	 .capacity = sizeof(((rt_title_view*)0)->address_text), .extra = offsetof(rt_title_view, address_undo), .extra_capacity = sizeof(((rt_title_view*)0)->address_undo),
-	 .text = DD_STR("Address"), .style = UI_EDIT_PATH},
+	 .text = DD_STR("Type here"), .style = UI_EDIT_PICK},
+	{.kind = UI_LABEL, .id = RT_TITLE_HINT, .state = offsetof(rt_title_view, hint), .buffer = offsetof(rt_title_view, hint_text),
+	 .capacity = sizeof(((rt_title_view*)0)->hint_text), .style = UI_TEXT_MUTED, .flags = UI_HIDDEN},
 	{.kind = UI_ROW, .children = 3, .gap = 4},
 	{.kind = UI_TABS, .children = 2, .id = RT_TITLE_VIEW, .state = offsetof(rt_title_view, mode), .text = DD_STR("Show"),
 	 .height = 32, .style = UI_TABS_SEGMENTED, .flags = UI_NO_FOCUS},
-	{.kind = UI_LABEL, .id = RT_TITLE_NAVIGATE, .text = DD_STR("Navigate")},
+	{.kind = UI_LABEL, .id = RT_TITLE_CODE, .text = DD_STR("Code")},
 	{.kind = UI_LABEL, .id = RT_TITLE_HISTORY, .text = DD_STR("History")},
 	{.kind = UI_BUTTON, .id = RT_TITLE_COMPACT_VIEW, .state = offsetof(rt_title_view, compact_view),
 	 .width = 36, .height = 36, .command = RT_CMD_ID_BASE + RT_CMD_VIEW_HISTORY, .icon = RT_ICON_HISTORY,
@@ -89,29 +96,23 @@ static const ui_def status_def[] = {
 	 .capacity = sizeof(((rt_status_view*)0)->repository_text), .max_width = 268, .style = UI_TEXT_MUTED, .flags = UI_HIDDEN},
 	{.kind = UI_LABEL, .id = RT_STATUS_MESSAGE, .grow = 1, .state = offsetof(rt_status_view, message), .buffer = offsetof(rt_status_view, message_text),
 	 .capacity = sizeof(((rt_status_view*)0)->message_text), .style = UI_TEXT_MUTED},
-	{.kind = UI_ROW, .children = 4, .gap = 2},
+	{.kind = UI_ROW, .children = 3, .gap = 2},
 	{.kind = UI_BUTTON, .id = RT_STATUS_CURSOR, .state = offsetof(rt_status_view, cursor), .buffer = offsetof(rt_status_view, cursor_text),
 	 .capacity = sizeof(((rt_status_view*)0)->cursor_text), .command = RT_CMD_ID_BASE + RT_CMD_NAV_GO_TO_LINE, .style = UI_BUTTON_FLAT,
 	 .height = 24, .max_width = 172, .flags = UI_NO_FOCUS},
-	{.kind = UI_BUTTON, .id = RT_STATUS_WRAP, .state = offsetof(rt_status_view, wrap), .text = DD_STR("Wrap"),
-	 .height = 24, .command = RT_CMD_ID_BASE + RT_CMD_VIEW_WORD_WRAP, .style = UI_BUTTON_FLAT, .flags = UI_NO_FOCUS},
-	{.kind = UI_ROW, .children = 3, .id = RT_STATUS_LAYOUTS, .state = offsetof(rt_status_view, layouts), .gap = 2, .flags = UI_HIDDEN},
-	{.kind = UI_BUTTON, .id = RT_STATUS_MARKERS, .state = offsetof(rt_status_view, markers), .text = DD_STR("Markers"),
-	 .height = 24, .style = UI_BUTTON_TOGGLE, .flags = UI_NO_FOCUS},
-	{.kind = UI_BUTTON, .id = RT_STATUS_INLINE, .state = offsetof(rt_status_view, inline_diff), .text = DD_STR("Inline"),
-	 .height = 24, .style = UI_BUTTON_TOGGLE, .flags = UI_NO_FOCUS},
-	{.kind = UI_BUTTON, .id = RT_STATUS_SIDE_BY_SIDE, .state = offsetof(rt_status_view, side_by_side), .text = DD_STR("Side by side"),
-	 .height = 24, .style = UI_BUTTON_TOGGLE, .flags = UI_NO_FOCUS},
+	{.kind = UI_BUTTON, .id = RT_STATUS_CHANGES, .state = offsetof(rt_status_view, changes), .buffer = offsetof(rt_status_view, changes_text),
+	 .capacity = sizeof(((rt_status_view*)0)->changes_text), .height = 24, .max_width = 218, .group = RT_MENU_CHANGES, .style = UI_BUTTON_MENU,
+	 .flags = UI_NO_FOCUS | UI_HIDDEN},
 	{.kind = UI_BUTTON, .id = RT_STATUS_ZOOM, .state = offsetof(rt_status_view, zoom), .buffer = offsetof(rt_status_view, zoom_text),
 	 .capacity = sizeof(((rt_status_view*)0)->zoom_text), .height = 24, .group = RT_MENU_ZOOM, .style = UI_BUTTON_MENU,
 	 .flags = UI_NO_FOCUS | UI_HIDDEN},
 	{.kind = UI_ROW, .children = 2, .id = RT_STATUS_MODES, .state = offsetof(rt_status_view, modes), .gap = 2},
-	{.kind = UI_BUTTON, .id = RT_STATUS_NAVIGATE, .state = offsetof(rt_status_view, navigate), .text = DD_STR("Navigate"),
+	{.kind = UI_BUTTON, .id = RT_STATUS_READ, .state = offsetof(rt_status_view, read), .text = DD_STR("Read"),
 	 .height = 24, .icon = RT_ICON_NAVIGATE, .style = UI_BUTTON_TOGGLE, .flags = UI_NO_FOCUS},
 	{.kind = UI_BUTTON, .id = RT_STATUS_EDIT, .state = offsetof(rt_status_view, edit), .text = DD_STR("Edit"),
 	 .height = 24, .icon = RT_ICON_EDIT, .style = UI_BUTTON_TOGGLE, .flags = UI_NO_FOCUS},
 	{.kind = UI_BUTTON, .id = RT_STATUS_COMPACT_MODE, .state = offsetof(rt_status_view, compact_mode),
-	 .width = 32, .height = 24, .command = RT_CMD_ID_BASE + RT_CMD_VIEW_NAVIGATE_MODE, .icon = RT_ICON_NAVIGATE,
+	 .width = 32, .height = 24, .command = RT_CMD_ID_BASE + RT_CMD_VIEW_READ_MODE, .icon = RT_ICON_NAVIGATE,
 	 .style = UI_BUTTON_TOGGLE, .flags = UI_NO_FOCUS | UI_HIDDEN | UI_TOOLTIP | UI_BUTTON_ICON_ONLY},
 };
 // clang-format on
@@ -148,16 +149,16 @@ static dd_string message_text(void)
 	return dd_string_make((const uint8_t*)chrome->message, chrome->message_length);
 }
 
-// The innermost symbol of the document that holds its caret's line, from the C/C++ index (app_bars.cpp
-// active_symbol_at_caret). None while the changes are shown, and for a document the index does not know.
-static bool symbol_at_caret(rt_doc* doc, dd_string* name)
+// The innermost symbol of the document that holds the line being read, from the symbol index. None for a document the
+// index does not know.
+static bool symbol_here(rt_doc* doc, dd_string* name)
 {
 	uint32_t file = 0;
 	rt_symbol symbol;
 	const dd_string path = doc != NULL ? rt_doc_path(doc) : (dd_string){0};
-	if (path.len == 0 || rt_changes_shown() || !rt_index_find_file(path, &file)) return false;
-	const txt_location at = txt_buffer_cursor(rt_doc_buffer(doc));
-	if (!rt_index_enclosing(file, (uint32_t)at.y, &symbol)) return false;
+	if (path.len == 0 || !rt_index_find_file(path, &file)) return false;
+	const int32_t line = rt_docview_current_line();
+	if (line < 0 || !rt_index_enclosing(file, (uint32_t)line, &symbol)) return false;
 	*name = rt_index_name(symbol.name);
 	return name->len > 0;
 }
@@ -190,8 +191,8 @@ static void add_parts(rt_chrome_state* chrome, dd_string path, size_t from)
 	}
 }
 
-// The breadcrumbs (app_bars.cpp update_breadcrumbs): the workspace's name and the folders below it down to the document,
-// or, for a document outside the workspace, its top folder and the folders below that; then the symbol at the caret.
+// The breadcrumbs: the folders below the workspace down to the document, or, for a document outside the workspace, its top
+// folder and the folders below that; then the symbol being read. The folder button beside them names the workspace.
 static void sync_crumbs(rt_chrome_state* chrome)
 {
 	rt_doc* doc = rt_docs_active(&rt_state()->docs);
@@ -207,8 +208,6 @@ static void sync_crumbs(rt_chrome_state* chrome)
 
 	if (root.len > 0 && (path.len == 0 || rt_path_contains(root, path)))
 	{
-		const dd_string name = rt_path_leaf(root);
-		add_crumb(chrome, name.len > 0 ? name : root, root.len, RT_ICON_FOLDER);
 		if (path.len > 0) add_parts(chrome, text, root.len);
 	}
 	else if (path.len > 0)
@@ -221,7 +220,7 @@ static void sync_crumbs(rt_chrome_state* chrome)
 	}
 
 	dd_string symbol = {0};
-	chrome->crumb_symbol = doc != NULL && symbol_at_caret(doc, &symbol);
+	chrome->crumb_symbol = doc != NULL && symbol_here(doc, &symbol);
 	if (chrome->crumb_symbol) add_crumb(chrome, symbol, text.len, RT_ICON_SYMBOL);
 	chrome->crumb_document = doc != NULL && path.len > 0;
 	chrome->title.crumbs.count = (uint32_t)chrome->crumb_count;
@@ -277,6 +276,9 @@ void rt_chrome_init(void)
 	          (uint32_t)sizeof chrome->status, "status");
 }
 
+// Below this width the typed text needs the room that the box's hint takes; the status bar says it too.
+#define HINT_WIDTH 900.0f
+
 static void fit_title(rt_title_view* v)
 {
 	const bool history = rt_state()->timeline.shown;
@@ -294,6 +296,11 @@ static void fit_title(rt_title_view* v)
 	};
 	ui_show(&v->view, RT_TITLE_BACK, !history);
 	ui_show(&v->view, RT_TITLE_CRUMBS, !history && v->crumbs.count != 0);
+	ui_show(&v->view, RT_TITLE_SEARCH, !history);
+	const dd_string cue = rt_address_cue();
+	const bool hint = cue.len > 0 && v->view.bounds.width >= HINT_WIDTH;
+	if (hint) (void)ui_set_text(&v->view, RT_TITLE_HINT, cue);
+	ui_show(&v->view, RT_TITLE_HINT, hint);
 	rt_bar_fit(&v->view, fixed + address, parts, sizeof parts / sizeof parts[0]);
 }
 
@@ -306,7 +313,7 @@ void rt_chrome_sync_title(void)
 	if (name.len == 0) name = root.len > 0 ? root : dd_string_cstr("Open Folder");
 	put_text(v->folder_text, sizeof v->folder_text, name);
 	const bool history = rt_state()->timeline.shown;
-	v->mode.selected = history ? RT_TITLE_HISTORY : RT_TITLE_NAVIGATE;
+	v->mode.selected = history ? RT_TITLE_HISTORY : RT_TITLE_CODE;
 	v->compact_view.checked = history ? 1u : 0u;
 	sync_crumbs(chrome);
 	v->address_switch.shown = rt_state()->address.open ? 1u : 0u;
@@ -322,11 +329,10 @@ void rt_chrome_sync_status(void)
 	if (rt_state()->flow.changes_folder.len != 0) doc = NULL;
 	const rt_view_content content = rt_state()->flow.mode.content;
 	const bool history = rt_state()->timeline.shown;
-	const bool explore = rt_explore_shown() || history;
 	const bool changes = rt_changes_shown();
-	const bool document_controls = doc != NULL && !explore && content != RT_VIEW_HEX;
+	const bool document_controls = doc != NULL && !history && content != RT_VIEW_HEX;
 	const bool editing_text = document_controls && !changes && content == RT_VIEW_EDIT_TEXT;
-	sync_repository(v, explore ? NULL : doc);
+	sync_repository(v, history ? NULL : doc);
 	const dd_string hover = rt_docview_hover_text();
 	put_text(v->message_text, sizeof v->message_text, hover.len == 0 ? message_text() : hover);
 	if (history) put_text(v->message_text, sizeof v->message_text, dd_string_cstr(rt_state()->timeline.message));
@@ -337,26 +343,24 @@ void rt_chrome_sync_status(void)
 	}
 	const int32_t zoom = rt_flow_zoom_percent(RT_ZOOM_TEXT);
 	(void)snprintf(v->zoom_text, sizeof v->zoom_text, "%d%%", (int)zoom);
-	const bool navigating = rt_state()->settings.navigate;
-	v->navigate.checked = (uint8_t)(navigating ? 1u : 0u);
-	v->edit.checked = (uint8_t)(navigating ? 0u : 1u);
-	v->compact_mode.icon = navigating ? RT_ICON_NAVIGATE : RT_ICON_EDIT;
-	v->compact_mode.checked = v->navigate.checked;
-	const bool markers = rt_state()->settings.diff_markers && !changes;
-	v->markers.checked = markers ? 1u : 0u;
-	v->inline_diff.checked = !markers && rt_state()->settings.inline_diff ? 1u : 0u;
-	v->side_by_side.checked = !markers && !rt_state()->settings.inline_diff ? 1u : 0u;
+	const bool reading = rt_state()->settings.navigate;
+	v->read.checked = (uint8_t)(reading ? 1u : 0u);
+	v->edit.checked = (uint8_t)(reading ? 0u : 1u);
+	v->compact_mode.icon = reading ? RT_ICON_NAVIGATE : RT_ICON_EDIT;
+	v->compact_mode.checked = v->read.checked;
+	static const char* const layouts[] = {
+		[RT_CHANGES_MARKERS] = "Changes: Markers",
+		[RT_CHANGES_INLINE] = "Changes: Inline",
+		[RT_CHANGES_SIDE_BY_SIDE] = "Changes: Side by side",
+	};
+	put_text(v->changes_text, sizeof v->changes_text, dd_string_cstr(layouts[rt_changes_layout()]));
 	if (!ui_view_shown(&v->view)) return;
-	const bool layouts = navigating && !explore &&
-	                     (changes || (document_controls && (rt_changes_can_show_git(rt_doc_path(doc)) ||
-	                                                        txt_buffer_is_modified(rt_doc_buffer(doc)))));
 	const rt_bar_part parts[] = {
 		{RT_STATUS_REPOSITORY, 0, 276, 0, v->repository_text[0] != '\0'},
-		{RT_STATUS_ZOOM, 0, 88, 0, !explore && zoom != 100},
-		{RT_STATUS_WRAP, 0, 68, 0, editing_text},
+		{RT_STATUS_ZOOM, 0, 88, 0, !history && zoom != 100},
 		{RT_STATUS_CURSOR, 0, 174, 0, editing_text},
 		{RT_STATUS_MODES, RT_STATUS_COMPACT_MODE, 200, 32, document_controls},
-		{RT_STATUS_LAYOUTS, 0, 272, 0, layouts},
+		{RT_STATUS_CHANGES, 0, 220, 0, reading && rt_changes_layout_available()},
 	};
 	rt_bar_fit(&v->view, 24 + 16 + (v->message_text[0] != '\0' ? 200.0f : 0.0f), parts, sizeof parts / sizeof parts[0]);
 	ui_update(&v->view, 0);
@@ -426,13 +430,7 @@ uint32_t rt_chrome_status_fn(void* app, ui_view* view, const ui_event* e, ui_rep
 	if (e->type == UI_EV_RESIZED) rt_chrome_sync_status();
 	if (e->type == UI_EV_TOGGLE || e->type == UI_EV_PRESS)
 	{
-		if (e->id == RT_STATUS_MARKERS || e->id == RT_STATUS_INLINE || e->id == RT_STATUS_SIDE_BY_SIDE)
-		{
-			if (e->id != RT_STATUS_MARKERS) rt_state()->settings.inline_diff = e->id == RT_STATUS_INLINE;
-			rt_changes_set_markers(e->id == RT_STATUS_MARKERS);
-			return UI_DONE;
-		}
-		if (e->id == RT_STATUS_NAVIGATE)
+		if (e->id == RT_STATUS_READ)
 		{
 			rt_flow_set_navigating(true);
 			return UI_DONE;

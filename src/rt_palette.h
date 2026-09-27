@@ -6,7 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Purpose: Rethinkify's colours - one neutral grey for every bar, panel and field, one blue for what has the keyboard and
-// what a click follows, and the review's three levels of finding and the changed-line green. The values are palette.h's,
+// what a click follows, and the review's three levels of concern and the changed-line green. The values are palette.h's,
 // as 0xAABBGGRR colours (ui_color), so the window draws what the C++ window drew.
 
 #ifndef RT_PALETTE_H
@@ -28,7 +28,7 @@ typedef struct rt_scheme
 {
 	ui_color frame;  // the title bar, the status bar, the sidebar's tabs and the panels' headers
 	ui_color panel;  // the sidebar's lists and the minimap's track
-	ui_color canvas; // the editor, a file's changes and Explore
+	ui_color canvas; // the editor, a file's changes
 	ui_color field;  // the address box, edit boxes and what drops down from them
 	ui_color menu;
 	ui_color hairline;       // the lines between regions
@@ -47,12 +47,8 @@ typedef struct rt_scheme
 // The scheme the window is drawn in. There is one.
 const rt_scheme* rt_palette_current(void);
 
-// What the review found, by its level: 0 info, 1 caution, 2 or more warning.
-ui_color rt_finding_colour(int32_t level);
-
-// A finding's message on the row over its line: its level's colour mixed into the canvas, and its words a light shade.
-ui_color rt_finding_background(const rt_scheme* scheme, int32_t level);
-ui_color rt_finding_text(const rt_scheme* scheme, int32_t level);
+// A level of concern: 0 info, 1 caution, 2 or more warning.
+ui_color rt_level_colour(int32_t level);
 
 // A line changed since the checkpoint.
 ui_color rt_changed_line_colour(void);

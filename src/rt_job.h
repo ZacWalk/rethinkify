@@ -28,26 +28,21 @@
 // One kind per strand. A kind runs one job at a time, in the order its jobs were started.
 typedef enum rt_job_kind
 {
-	RT_JOB_INDEX = 0,    // the symbol index (rt_index.h)
-	RT_JOB_REVERSE,      // the reverse index (rt_rindex.h)
-	RT_JOB_SEARCH,       // search in files (rt_search.h)
-	RT_JOB_QUICK,        // reserved: quick open answers on the UI thread (design §9)
-	RT_JOB_LOAD,         // a document read from disk (rt_flow.h)
-	RT_JOB_SYMBOLS,      // 	declarations of active and modified documents: the symbols panel and overlay (rt_cparse.h)
-	RT_JOB_GIT,          // git status, numstat and show runs of the workspace (rt_workspace.h)
-	RT_JOB_TRENDS,       // trends from history (rt_trends.h)
-	RT_JOB_EXPLORE,      // Explore's models (rt_explore.h)
-	RT_JOB_REVIEW,       // the review model and its inputs (rt_review.h, rt_reviewinputs.h)
-	RT_JOB_CHANGES,      // side-by-side baselines (rt_changes.h)
-	RT_JOB_DISK,         // folder listings after a disk change (rt_disk.h)
-	RT_JOB_PROJECTS,     // project detection and CMake reads (rt_projects.h, rt_cmake.h)
-	RT_JOB_DEPENDENCIES, // registry checks (rt_deps.h)
-	RT_JOB_UPDATES,      // the release check (rt_updates.h)
-	RT_JOB_HISTORY,      // git log histories (rt_git.h)
-	RT_JOB_TIMELINE,     // user-selected commits, files and diffs
-	RT_JOB_CHECKPOINT,   // checkpoint status-file reads (rt_review.h)
-	RT_JOB_FORMAT,       // clang-format on an editor snapshot (rt_edit.h)
-	RT_JOB_CRASH,        // the crash reports earlier runs left, sent (rt_updates.h)
+	RT_JOB_INDEX = 0,  // the symbol index (rt_index.h)
+	RT_JOB_REVERSE,    // the reverse index (rt_rindex.h)
+	RT_JOB_SEARCH,     // search in files (rt_search.h)
+	RT_JOB_LOAD,       // a document read from disk (rt_flow.h)
+	RT_JOB_SYMBOLS,    // 	declarations of active and modified documents: the symbols panel and overlay (rt_cparse.h)
+	RT_JOB_GIT,        // git status, numstat and show runs of the workspace (rt_workspace.h)
+	RT_JOB_REVIEW,     // the review model and its inputs (rt_review.h, rt_reviewinputs.h)
+	RT_JOB_CHANGES,    // side-by-side baselines (rt_changes.h)
+	RT_JOB_DISK,       // folder listings after a disk change (rt_disk.h)
+	RT_JOB_PROJECTS,   // project detection and CMake reads (rt_projects.h, rt_cmake.h)
+	RT_JOB_UPDATES,    // the release check (rt_updates.h)
+	RT_JOB_TIMELINE,   // user-selected commits, files and diffs
+	RT_JOB_CHECKPOINT, // checkpoint status-file reads (rt_review.h)
+	RT_JOB_FORMAT,     // clang-format on an editor snapshot (rt_edit.h)
+	RT_JOB_CRASH,      // the crash reports earlier runs left, sent (rt_updates.h)
 	RT_JOB_COUNT,
 } rt_job_kind;
 

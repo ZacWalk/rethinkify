@@ -287,20 +287,6 @@ static size_t find_row(const rt_tree_state* t, uint64_t key)
 	return SIZE_MAX;
 }
 
-static bool filter_active(const rt_sidebar_state* s)
-{
-	return s->filter_category < RT_CODE_COUNT || s->filter_day != 0;
-}
-
-// Whether the entry at i is a file the sidebar's filter shows: its category, and its day of modification.
-static bool file_matches(const rt_sidebar_state* s, const listing* l, size_t i)
-{
-	const rt_workspace_file* rec = &l->recs[i];
-	if ((rec->flags & RT_WORKSPACE_ENTRY_FOLDER) != 0) return false;
-	if (s->filter_category < RT_CODE_COUNT && rt_code_category_of(rec_name(l, i)) != s->filter_category) return false;
-	return s->filter_day == 0 || rt_code_ticks_to_day((uint64_t)rec->modified) == s->filter_day;
-}
-
 typedef struct project_folder
 {
 	dd_string rel;
@@ -349,18 +335,14 @@ dd_status rt_tree_populate(void)
 	if (folder_count > 1) qsort(folders, folder_count, sizeof *folders, project_folder_order);
 	if (l.count == 0 && root_project == 0) return DD_OK;
 
-	const rt_sidebar_state* sidebar = &rt_state()->sidebar;
-	const bool filtering = filter_active(sidebar);
 	const size_t room = l.count + (root_project != 0 ? 1u : 0u);
 	uint32_t* depth = dd_arena_array(&t->build, room, sizeof *depth, _Alignof(uint32_t));
 	uint32_t* ends = dd_arena_array(&t->build, room, sizeof *ends, _Alignof(uint32_t));
-	uint32_t* matches = dd_arena_array(&t->build, l.count + 1, sizeof *matches, _Alignof(uint32_t));
 	rt_tree_row* rows = dd_arena_array(&t->build, room, sizeof *rows, _Alignof(rt_tree_row));
-	if (depth == NULL || ends == NULL || matches == NULL || rows == NULL) return DD_NO_MEMORY;
+	if (depth == NULL || ends == NULL || rows == NULL) return DD_NO_MEMORY;
 
-	// The depth of each entry, and how many files a filter shows before each entry
+	// The depth of each entry
 	size_t open = 0;
-	matches[0] = 0;
 	for (size_t i = 0; i < l.count; ++i)
 	{
 		while (open > 0 && ends[open - 1] < i) --open;
@@ -368,14 +350,13 @@ dd_status rt_tree_populate(void)
 		const rt_workspace_file* rec = &l.recs[i];
 		const bool folder = (rec->flags & RT_WORKSPACE_ENTRY_FOLDER) != 0;
 		if (folder && rec->below > 0) ends[open++] = (uint32_t)(i + rec->below);
-		matches[i + 1] = matches[i] + (!folder && file_matches(sidebar, &l, i) ? 1u : 0u);
 	}
 
 	size_t n = 0;
-	if (root_project != 0 && (!filtering || matches[l.count] != 0))
+	if (root_project != 0)
 	{
 		const uint64_t key = key_of(root);
-		const bool expanded = filtering || t->collapsed_root != key;
+		const bool expanded = t->collapsed_root != key;
 		const uint32_t flags = RT_TREE_ROW_FOLDER | RT_TREE_ROW_ROOT | (expanded ? RT_TREE_ROW_EXPANDED : 0u);
 		rows[n++] = (rt_tree_row){key, UINT32_MAX, 0, flags, root_project};
 		if (!expanded)
@@ -389,14 +370,6 @@ dd_status rt_tree_populate(void)
 	{
 		const rt_workspace_file* rec = &l.recs[i];
 		const bool folder = (rec->flags & RT_WORKSPACE_ENTRY_FOLDER) != 0;
-		// The entries a folder holds are the ones after it, up to end
-		size_t end = i + rec->below + 1;
-		if (end > l.count) end = l.count;
-		if (filtering)
-		{
-			const size_t shown = folder ? matches[end] - matches[i + 1] : matches[i + 1] - matches[i];
-			if (shown == 0) continue;
-		}
 		const uint64_t key = key_of(rec_path(&l, i));
 		const bool open_folder = folder && is_open(t, key);
 		uint32_t flags = 0;
@@ -405,8 +378,8 @@ dd_status rt_tree_populate(void)
 		if (open_folder) flags |= RT_TREE_ROW_EXPANDED;
 		const uint32_t project = folder ? project_number(folders, folder_count, rec_path(&l, i)) : 0;
 		rows[n++] = (rt_tree_row){key, (uint32_t)i, depth[i] + (root_project != 0 ? 1u : 0u), flags, project};
-		// A folder shut hides its entries; a filter shows the ones that match, in any folder
-		if (!filtering && folder && !open_folder) i += rec->below;
+		// A folder shut hides the entries after it that it holds
+		if (folder && !open_folder) i += rec->below;
 	}
 	t->rows = rows;
 	t->row_count = n;
@@ -479,7 +452,7 @@ static void git_marks(dd_arena* arena, rt_side_record* row, int64_t added, int64
 	else
 	{
 		row->added = mark;
-		if (code != 'U' && code != 'A') row->tint = rt_finding_colour(1);
+		if (code != 'U' && code != 'A') row->tint = rt_level_colour(1);
 	}
 }
 
@@ -832,7 +805,7 @@ static void delete_path(rt_tree_state* t, dd_string rel, bool folder)
 	dd_error error;
 	memset(&out, 0, sizeof out);
 	memset(&error, 0, sizeof error);
-	const dd_status status = sys_delete_items(paths, SYS_DELETE_TRASH, NULL, NULL, &out, &error);
+	const dd_status status = sys_delete_items(paths, SYS_DELETE_TRASH, NULL, &t->call, &out, &error);
 	if (status != DD_OK)
 	{
 		const dd_string name = leaf_of(rel);

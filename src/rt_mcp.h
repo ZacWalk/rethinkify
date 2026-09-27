@@ -9,8 +9,7 @@
 // refines this header and keeps its functions; a change to one is asked of the design owner first.
 
 // Purpose: the agent. The application's table for libdesktop's agent session (rt_mcp_table: its name, instructions, topics,
-// tools and hooks) with the twelve application tools of app_mcp.cpp, byte for byte in their names, descriptions, schemas,
-// arguments and results. libdesktop serves the session and the generic tools; this module says what only Rethinkify knows.
+// tools and hooks) with the application's nine tools. libdesktop serves the session and the generic tools; this module says what only Rethinkify knows.
 
 #ifndef RT_MCP_H
 #define RT_MCP_H
@@ -45,14 +44,9 @@ typedef enum rt_mcp_review_action
 typedef struct rt_mcp_wait
 {
 	bool used;
-	bool exclude_tests;          // code_quality
-	bool exclude_generated;      // code_quality
 	rt_mcp_review_action action; // review
-	uint32_t max_files;          // change_briefing
-	uint32_t quality_limit;      // code_quality
 	size_t limit;                // search_files and symbols: the matches shown
-	dd_string text;              // search_files or symbols query, or code_quality path
-	dd_string prefix;            // code_quality path_prefix
+	dd_string text;              // search_files or symbols query
 	dd_string scope;             // symbols
 	dd_string sort;              // symbols
 } rt_mcp_wait;
@@ -63,7 +57,6 @@ typedef struct rt_mcp_state
 {
 	bool started;         // the session has its window
 	ui_agent_allow allow; // the tiers the session allows, from -mcp-allow
-	size_t withheld;      // application tools the session did not offer
 	bool arenas_ready;
 	dd_arena scratch;    // the working text and JSON of a tool
 	dd_arena waits_text; // the copies the waiting calls keep
@@ -74,10 +67,10 @@ typedef struct rt_mcp_state
 // The application's agent table, for pf_config.agent. It is static data and outlives the run.
 const ui_agent_app* rt_mcp_table(void);
 
-// The application's twelve tools, in source order (rd-mcp.md section 1), and how many there are.
+// The application's nine tools, in the table's order, and how many there are.
 const ui_agent_tool* rt_mcp_tools(size_t* count);
 
-// Hook: what is busy - a load, a search, a review or an Explore model being built.
+// Hook: what is busy - a load, a search or a review.
 void rt_mcp_busy(void* ctx, ui_agent_list* out);
 
 // Hook: what the window shows, and the first `listed` of what it lists, as words and as the structured view.

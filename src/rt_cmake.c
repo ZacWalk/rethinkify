@@ -339,52 +339,9 @@ bool rt_json_bool(const txt_json* doc, txt_json_node node, bool fallback)
 	return fallback;
 }
 
-int64_t rt_json_integer(const txt_json* doc, txt_json_node node, int64_t fallback)
-{
-	if (node == TXT_JSON_NONE || txt_json_kind_of(doc, node) != TXT_JSON_NUMBER) return fallback;
-	if (txt_json_is_int64(doc, node)) return txt_json_get_int64(doc, node);
-	if (txt_json_is_double(doc, node)) return (int64_t)txt_json_get_double(doc, node);
-	return fallback;
-}
-
 bool rt_json_is(const txt_json* doc, txt_json_node node, txt_json_kind kind)
 {
 	return node != TXT_JSON_NONE && txt_json_kind_of(doc, node) == kind;
-}
-
-// Whether the member at index is the first of its key: C++'s object keeps a key once, where it first appears.
-static bool json_first_of_key(const txt_json* doc, txt_json_node object, size_t index)
-{
-	const dd_string key = txt_json_member_key(doc, object, index);
-	for (size_t j = 0; j < index; ++j)
-		if (dd_string_eq(txt_json_member_key(doc, object, j), key)) return false;
-	return true;
-}
-
-size_t rt_json_member_count(const txt_json* doc, txt_json_node object)
-{
-	if (object == TXT_JSON_NONE || txt_json_kind_of(doc, object) != TXT_JSON_OBJECT) return 0;
-	size_t count = 0;
-	const size_t members = txt_json_member_count(doc, object);
-	for (size_t i = 0; i < members; ++i)
-		if (json_first_of_key(doc, object, i)) ++count;
-	return count;
-}
-
-txt_json_node rt_json_member_at(const txt_json* doc, txt_json_node object, size_t index, dd_string* key)
-{
-	*key = none();
-	if (object == TXT_JSON_NONE || txt_json_kind_of(doc, object) != TXT_JSON_OBJECT) return TXT_JSON_NONE;
-	size_t seen = 0;
-	const size_t members = txt_json_member_count(doc, object);
-	for (size_t i = 0; i < members; ++i)
-	{
-		if (!json_first_of_key(doc, object, i)) continue;
-		if (seen++ != index) continue;
-		*key = txt_json_member_key(doc, object, i);
-		return rt_json_member(doc, object, *key);
-	}
-	return TXT_JSON_NONE;
 }
 
 static size_t json_count(const txt_json* doc, txt_json_node array)
@@ -1027,18 +984,6 @@ const rt_cmake_target* rt_cmake_default_run_target(const rt_cmake_target* target
 	return first;
 }
 
-bool rt_cmake_is_project(dd_string folder)
-{
-	if (folder.len == 0) return false;
-	dd_arena scratch;
-	dd_arena_init_growable(&scratch, rt_alloc(), 0);
-	const bool found = rt_cmake_path_exists(join(&scratch, folder, dd_string_cstr("CMakePresets.json"))) ||
-	                   rt_cmake_path_exists(join(&scratch, folder, dd_string_cstr("CMakeUserPresets.json"))) ||
-	                   rt_cmake_path_exists(join(&scratch, folder, dd_string_cstr("CMakeLists.txt")));
-	dd_arena_free(&scratch);
-	return found;
-}
-
 // ---- The File API, compile_commands.json and the include folders ----------------------------------------------------------------
 
 // The targets CMake makes for itself, which the File API lists and no Run starts (is_cmake_internal_target).
@@ -1527,76 +1472,6 @@ dd_status rt_cmake_find_vs(dd_arena* arena, dd_string* install)
 	return arena->failed ? DD_NO_MEMORY : DD_OK;
 }
 
-dd_status rt_cmake_find_tool(dd_string name, dd_arena* arena, dd_string* path)
-{
-	*path = none();
-	if (name.len == 0) return DD_OK;
-	uint8_t* storage = dd_arena_alloc_uninit(arena, RT_PATH_MAX, 1);
-	if (storage == NULL) return DD_NO_MEMORY;
-	dd_string found = none();
-	if (sys_find_executable(name, arena, ld_slice_u8_make(storage, RT_PATH_MAX), &found) == DD_OK && found.len > 0)
-	{
-		*path = copy_text(arena, found);
-		return DD_OK;
-	}
-
-	const bool windows = host_is_windows();
-	dd_string file = name;
-	if (windows && rt_path_extension(name).len == 0)
-	{
-		cm_sb b = {arena, NULL, 0, 0};
-		sb_text(&b, name);
-		sb_text(&b, dd_string_cstr(".exe"));
-		file = sb_done(&b);
-	}
-	if (windows)
-	{
-		dd_string programs = read_env(dd_string_cstr("ProgramFiles"), arena);
-		if (programs.len == 0) programs = dd_string_cstr("C:\\Program Files");
-		static const char* const tools[] = {"CMake\\bin", "LLVM\\bin"};
-		for (size_t i = 0; i < 2; ++i)
-		{
-			const dd_string candidate = join(arena, join(arena, programs, dd_string_cstr(tools[i])), file);
-			if (rt_cmake_path_exists(candidate))
-			{
-				*path = candidate;
-				return DD_OK;
-			}
-		}
-		dd_string install = none();
-		if (rt_cmake_find_vs(arena, &install) != DD_OK) return DD_NO_MEMORY;
-		static const char* const bundled[] = {
-			"Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin",
-			"Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\Ninja",
-			"VC\\Tools\\Llvm\\x64\\bin",
-			"Common7\\IDE",
-		};
-		for (size_t i = 0; install.len > 0 && i < sizeof bundled / sizeof bundled[0]; ++i)
-		{
-			const dd_string candidate = join(arena, join(arena, install, dd_string_cstr(bundled[i])), file);
-			if (rt_cmake_path_exists(candidate))
-			{
-				*path = candidate;
-				return arena->failed ? DD_NO_MEMORY : DD_OK;
-			}
-		}
-		return arena->failed ? DD_NO_MEMORY : DD_OK;
-	}
-
-	static const char* const dirs[] = {"/opt/homebrew/bin", "/opt/homebrew/opt/llvm/bin", "/usr/local/bin",
-	                                   "/Applications/CMake.app/Contents/bin", "/usr/bin"};
-	for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; ++i)
-	{
-		const dd_string candidate = join(arena, dd_string_cstr(dirs[i]), file);
-		if (rt_cmake_path_exists(candidate) && !rt_cmake_path_is_dir(candidate))
-		{
-			*path = candidate;
-			return arena->failed ? DD_NO_MEMORY : DD_OK;
-		}
-	}
-	return arena->failed ? DD_NO_MEMORY : DD_OK;
-}
-
 // Creates an empty file, or opens the one that is there (create_file's write).
 static bool create_empty(dd_string path)
 {
@@ -1635,40 +1510,3 @@ bool rt_cmake_ensure_file_api_query(dd_string binary_dir)
 }
 
 // ---- The packed CMake records of a projects block ---------------------------------------------------------------------------------
-
-size_t rt_cmake_record_count(const dd_block* projects)
-{
-	size_t count = 0;
-	if (projects == NULL) return 0;
-	const rt_projects_block* header = (const rt_projects_block*)projects;
-	(void)dd_block_array(projects, header->cmakes, sizeof(rt_cmake_record), _Alignof(rt_cmake_record), &count);
-	return count;
-}
-
-const rt_cmake_record* rt_cmake_record_at(const dd_block* projects, size_t index)
-{
-	if (projects == NULL) return NULL;
-	const rt_projects_block* header = (const rt_projects_block*)projects;
-	size_t count = 0;
-	const rt_cmake_record* records = dd_block_array(projects, header->cmakes, sizeof(rt_cmake_record),
-	                                                _Alignof(rt_cmake_record), &count);
-	return index < count ? &records[index] : NULL;
-}
-
-const rt_cmake_target_record* rt_cmake_record_targets(const dd_block* projects, const rt_cmake_record* record,
-                                                      size_t* count)
-{
-	*count = 0;
-	if (projects == NULL || record == NULL) return NULL;
-	return dd_block_array(projects, record->targets, sizeof(rt_cmake_target_record), _Alignof(rt_cmake_target_record),
-	                      count);
-}
-
-dd_ref rt_cmake_record_include(const dd_block* projects, const rt_cmake_record* record, size_t index)
-{
-	const dd_ref none_ref = {0, 0};
-	if (projects == NULL || record == NULL) return none_ref;
-	size_t count = 0;
-	const dd_ref* refs = dd_block_array(projects, record->includes, sizeof(dd_ref), _Alignof(dd_ref), &count);
-	return index < count ? refs[index] : none_ref;
-}

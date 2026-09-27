@@ -199,10 +199,6 @@ uint32_t rt_resolve_target(const dd_block* tables, uint32_t file, size_t k);
 // with the name, the one sharing most of its path with file's (cpp_resolve.cpp's resolve_include). RT_RESOLVE_NO_FILE when none.
 uint32_t rt_resolve_include(const rt_resolve_env* env, uint32_t from, dd_string name);
 
-// Where the name at line and column of file leads: its declaration's file, line and column, its kind and its basis. False when
-// nothing does, and then the basis says why.
-bool rt_resolve_name(const rt_resolve_env* env, uint32_t file, uint32_t line, uint32_t column, rt_resolved* out);
-
 // Every answer the name at line and column of file gives. DD_NO_MEMORY when the scratch arena refuses.
 dd_status rt_resolve_at(const rt_resolve_env* env, uint32_t file, uint32_t line, uint32_t column, rt_resolution* out);
 

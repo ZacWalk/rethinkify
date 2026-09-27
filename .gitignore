@@ -27,6 +27,7 @@
 /exe/rethinkify-64d
 exe/*.log
 exe/*.ini
+exe/*.lock
 /tmp/
 /exe/.env
 /.env

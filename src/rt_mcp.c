@@ -14,11 +14,7 @@
 #include "rt_app.h"
 #include "rt_chrome.h"
 #include "rt_cmd.h"
-#include "rt_code.h"
 #include "rt_cparse.h"
-#include "rt_explore.h"
-#include "rt_explore_view.h"
-#include "rt_explore_wire.h"
 #include "rt_flow.h"
 #include "rt_index.h"
 #include "rt_main.h"
@@ -29,7 +25,6 @@
 #include "rt_review_model.h"
 #include "rt_search.h"
 #include "rt_sidebar.h"
-#include "rt_signals.h"
 #include "rt_sys.h"
 #include "rt_ui.h"
 #include "rt_workspace.h"
@@ -337,18 +332,13 @@ static size_t rt_mcp_busy_reasons(ui_agent_list* list)
 	if (rt_mcp_job(RT_JOB_DISK)) rt_mcp_busy_add(list, &count, dd_string_cstr("indexing the folder"));
 	if (rt_mcp_job(RT_JOB_LOAD)) rt_mcp_busy_add(list, &count, dd_string_cstr("loading the document"));
 	if (rt_mcp_job(RT_JOB_FORMAT)) rt_mcp_busy_add(list, &count, dd_string_cstr("formatting the document"));
-	if (rt_mcp_index_busy()) rt_mcp_busy_add(list, &count, dd_string_cstr("indexing C/C++ symbols and reverse index"));
+	if (rt_mcp_index_busy()) rt_mcp_busy_add(list, &count, dd_string_cstr("indexing symbols and the reverse index"));
 	if (!rt_cparse_settled()) rt_mcp_busy_add(list, &count, dd_string_cstr("parsing the open documents' symbols"));
-	if (rt_mcp_job(RT_JOB_EXPLORE)) rt_mcp_busy_add(list, &count, dd_string_cstr("building Explore model"));
 	if (rt_mcp_job(RT_JOB_GIT)) rt_mcp_busy_add(list, &count, dd_string_cstr("reading git's status"));
-	if (rt_mcp_job(RT_JOB_HISTORY)) rt_mcp_busy_add(list, &count, dd_string_cstr("reading git commit history"));
 	if (rt_mcp_job(RT_JOB_TIMELINE)) rt_mcp_busy_add(list, &count, dd_string_cstr("loading commit details"));
 	if (rt_mcp_job(RT_JOB_REVIEW) || app->review.due_ms != 0)
 		rt_mcp_busy_add(list, &count, dd_string_cstr("reading the changes for the review"));
 	if (rt_mcp_job(RT_JOB_CHECKPOINT)) rt_mcp_busy_add(list, &count, dd_string_cstr("setting the checkpoint"));
-	if (rt_mcp_job(RT_JOB_TRENDS)) rt_mcp_busy_add(list, &count, dd_string_cstr("reading the trends from history"));
-	if (rt_mcp_job(RT_JOB_DEPENDENCIES))
-		rt_mcp_busy_add(list, &count, dd_string_cstr("checking new dependencies online"));
 	if (rt_mcp_job(RT_JOB_CHANGES) || app->changes.timer)
 		rt_mcp_busy_add(list, &count,
 		                dd_string_cstr(app->changes.against_disk ? "reading the file on disk to compare"
@@ -383,24 +373,6 @@ static bool rt_mcp_ready_review(void* ctx)
 	(void)ctx;
 	return !rt_mcp_job(RT_JOB_REVIEW) && rt_state()->review.due_ms == 0 && !rt_mcp_job(RT_JOB_CHECKPOINT) &&
 	       !rt_mcp_job(RT_JOB_GIT);
-}
-
-// The builds the Explore view and the workspace's measures wait for: the model and the index.
-static bool rt_mcp_explore_busy(void)
-{
-	return rt_mcp_job(RT_JOB_EXPLORE) || rt_mcp_index_busy() || !rt_mcp_ready_review(NULL);
-}
-
-static bool rt_mcp_ready_explore(void* ctx)
-{
-	(void)ctx;
-	return !rt_mcp_explore_busy();
-}
-
-static bool rt_mcp_ready_quality(void* ctx)
-{
-	(void)ctx;
-	return !rt_mcp_explore_busy() && !rt_mcp_job(RT_JOB_HISTORY);
 }
 
 // What the file system holds at path. A path that is not usable holds nothing.
@@ -466,27 +438,6 @@ static void rt_mcp_show_search(void)
 
 // ---- The view: what the window shows, as agent_view writes it ------------------------------------------------------------
 
-// The sidebar's filter as sidebar_filter::describe words it, in scratch. Empty when no filter is set.
-static dd_string rt_mcp_filter_text(void)
-{
-	const rt_sidebar_state* sidebar = &rt_state()->sidebar;
-	const bool has_category = sidebar->filter_category < RT_CODE_COUNT;
-	const bool has_day = sidebar->filter_day != 0;
-	if (has_category && !has_day) return rt_code_category_name(sidebar->filter_category);
-	if (!has_category && !has_day) return dd_string_cstr("");
-	dd_string day_text = dd_string_cstr("");
-	const dd_status status = has_category ? rt_code_format_short_day(sidebar->filter_day, rt_mcp_scratch(), &day_text)
-	                                      : rt_code_format_day(sidebar->filter_day, rt_mcp_scratch(), &day_text);
-	if (status != DD_OK) return dd_string_cstr("");
-	if (!has_category) return day_text;
-	const dd_string name = rt_code_category_short_name(sidebar->filter_category);
-	ld_string_buf text = rt_mcp_text_buf(name.len + day_text.len + 8);
-	ld_string_buf_add(&text, name);
-	ld_string_buf_add(&text, dd_string_cstr(" \xC2\xB7 "));
-	ld_string_buf_add(&text, day_text);
-	return ld_string_buf_text(&text);
-}
-
 static dd_string rt_mcp_keyboard(const rt_app* app)
 {
 	switch (app->flow.focus)
@@ -495,39 +446,10 @@ static dd_string rt_mcp_keyboard(const rt_app* app)
 		if (app->flow.mode.search) return dd_string_cstr("search panel");
 		return dd_string_cstr(app->sidebar.tab == RT_TAB_REVIEW ? "review queue" : "folder browser");
 	case RT_FOCUS_ADDRESS: return dd_string_cstr("address box");
-	case RT_FOCUS_DIFF: return dd_string_cstr("changes");
-	case RT_FOCUS_EXPLORE: return dd_string_cstr("explore");
-	case RT_FOCUS_TEXT: return dd_string_cstr("editor");
+	case RT_FOCUS_DIFF: return dd_string_cstr(app->timeline.shown ? "history" : "changes");
+	case RT_FOCUS_TEXT: return dd_string_cstr(app->timeline.shown ? "history" : "editor");
 	}
 	return dd_string_cstr("editor");
-}
-
-static dd_string rt_mcp_lens_name(rt_explore_lens lens)
-{
-	switch (lens)
-	{
-	case RT_LENS_CHANGES: return dd_string_cstr("changes");
-	case RT_LENS_DEPENDENCIES: return dd_string_cstr("dependencies");
-	case RT_LENS_HOTSPOTS: return dd_string_cstr("hotspots");
-	case RT_LENS_TRENDS: return dd_string_cstr("trends");
-	case RT_LENS_MAP:
-	case RT_LENS_COUNT: return dd_string_cstr("map");
-	}
-	return dd_string_cstr("map");
-}
-
-static dd_string rt_mcp_color_name(rt_explore_color color)
-{
-	switch (color)
-	{
-	case RT_COLOR_HEAT: return dd_string_cstr("heat");
-	case RT_COLOR_HEALTH: return dd_string_cstr("health");
-	case RT_COLOR_GIT: return dd_string_cstr("git");
-	case RT_COLOR_FINDINGS: return dd_string_cstr("findings");
-	case RT_COLOR_LANGUAGE:
-	case RT_COLOR_COUNT: return dd_string_cstr("language");
-	}
-	return dd_string_cstr("language");
 }
 
 // The view's members go into the open object, and its words into the text. C++ agent_view, in its order.
@@ -544,7 +466,6 @@ static void rt_mcp_view_write(ui_agent_out* out)
 	const rt_view_content content = app->flow.mode.content;
 	dd_string view = dd_string_cstr("text");
 	if (app->timeline.shown) view = dd_string_cstr("history");
-	else if (rt_explore_shown()) view = dd_string_cstr("explore");
 	else if (app->flow.changes_folder.len != 0) view = dd_string_cstr("folder changes");
 	else if (app->changes.shown) view = dd_string_cstr(app->changes.against_disk ? "compare with disk" : "changes");
 	else if (content == RT_VIEW_MARKDOWN) view = dd_string_cstr("markdown");
@@ -568,8 +489,7 @@ static void rt_mcp_view_write(ui_agent_out* out)
 	else txt_json_writer_text(json, document);
 	txt_json_writer_member_boolean(json, dd_string_cstr("modified"), modified);
 	txt_json_writer_member_text(json, dd_string_cstr("view"), view);
-	txt_json_writer_member_text(json, dd_string_cstr("mode"),
-	                            dd_string_cstr(app->flow.navigating ? "navigate" : "edit"));
+	txt_json_writer_member_text(json, dd_string_cstr("mode"), dd_string_cstr(app->flow.navigating ? "read" : "edit"));
 	txt_json_writer_member_text(json, dd_string_cstr("panel"), panel);
 	if (searching) txt_json_writer_member_text(json, dd_string_cstr("search"), app->search.query);
 	txt_json_writer_member_text(json, dd_string_cstr("keyboard"), keyboard);
@@ -591,17 +511,6 @@ static void rt_mcp_view_write(ui_agent_out* out)
 	txt_json_writer_member_integer(json, dd_string_cstr("notes"), (int64_t)app->notes.count);
 	txt_json_writer_member_integer(json, dd_string_cstr("zoom"), zoom);
 	txt_json_writer_member_boolean(json, dd_string_cstr("full_screen"), app->flow.full_screen);
-	txt_json_writer_member_boolean(json, dd_string_cstr("sidebar_overview"), false);
-	const dd_string filter = rt_mcp_filter_text();
-	if (filter.len != 0) txt_json_writer_member_text(json, dd_string_cstr("sidebar_filter"), filter);
-	if (rt_explore_shown())
-	{
-		txt_json_writer_member_text(json, dd_string_cstr("explore_lens"), rt_mcp_lens_name(app->explore.lens));
-		txt_json_writer_member_text(json, dd_string_cstr("explore_color"), rt_mcp_color_name(app->explore.color));
-		const dd_string explore_folder = rt_explore_view_zoom_folder();
-		if (explore_folder.len != 0)
-			txt_json_writer_member_text(json, dd_string_cstr("explore_folder"), explore_folder);
-	}
 	const dd_string sticky = rt_docview_scope_text();
 	if (sticky.len != 0) txt_json_writer_member_text(json, dd_string_cstr("sticky_scope"), sticky);
 
@@ -735,23 +644,11 @@ static dd_string rt_mcp_review_group_key(const rt_review_group g)
 {
 	switch (g)
 	{
-	case RT_REVIEW_NEEDS_EYES: return dd_string_cstr("needs_eyes");
 	case RT_REVIEW_REVIEWED: return dd_string_cstr("reviewed");
-	case RT_REVIEW_SKIM:
-	case RT_REVIEW_GROUP_COUNT: return dd_string_cstr("skim");
+	case RT_REVIEW_TO_REVIEW:
+	case RT_REVIEW_GROUP_COUNT: break;
 	}
-	return dd_string_cstr("skim");
-}
-
-static dd_string rt_mcp_severity_name(const rt_signal_level level)
-{
-	switch (level)
-	{
-	case RT_SIGNAL_WARNING: return dd_string_cstr("warning");
-	case RT_SIGNAL_CAUTION: return dd_string_cstr("caution");
-	case RT_SIGNAL_INFO: return dd_string_cstr("info");
-	}
-	return dd_string_cstr("info");
+	return dd_string_cstr("to_review");
 }
 
 static void rt_mcp_write_review_list(ui_agent_result* result)
@@ -788,58 +685,8 @@ static void rt_mcp_write_review_list(ui_agent_result* result)
 		txt_json_writer_member_text(json, dd_string_cstr("code"), dd_string_make(&code_ch, 1));
 		txt_json_writer_member_integer(json, dd_string_cstr("added"), (int64_t)e.added_lines);
 		txt_json_writer_member_integer(json, dd_string_cstr("removed"), (int64_t)e.removed_lines);
-		txt_json_writer_member_integer(json, dd_string_cstr("complexity_delta"), (int64_t)e.complexity_delta);
 		txt_json_writer_member_boolean(json, dd_string_cstr("test"), is_test);
 		txt_json_writer_member_boolean(json, dd_string_cstr("binary"), e.is_binary);
-
-		const size_t f_count = rt_review_findings_of(e.path, NULL, 0);
-		rt_review_finding_view* findings = f_count != 0 ? dd_arena_array(scratch, f_count, sizeof *findings,
-		                                                                 _Alignof(rt_review_finding_view))
-		                                                : NULL;
-		const size_t f_got = findings != NULL ? rt_review_findings_of(e.path, findings, f_count) : 0;
-
-		txt_json_writer_key(json, dd_string_cstr("findings"));
-		txt_json_writer_array(json);
-		for (size_t k = 0; k < f_got; ++k)
-		{
-			const rt_signal* s = &findings[k].signal;
-			txt_json_writer_object(json);
-			txt_json_writer_member_text(json, dd_string_cstr("kind"), rt_signal_kind_name(s->kind));
-			txt_json_writer_member_text(json, dd_string_cstr("severity"), rt_mcp_severity_name(s->level));
-			txt_json_writer_member_integer(json, dd_string_cstr("line"), (int64_t)s->line + 1);
-			txt_json_writer_member_text(json, dd_string_cstr("symbol"), s->symbol);
-			txt_json_writer_member_text(json, dd_string_cstr("message"), s->message);
-			txt_json_writer_member_text(json, dd_string_cstr("evidence"), s->evidence);
-			if (s->other_path.len != 0)
-			{
-				txt_json_writer_member_text(json, dd_string_cstr("other_path"), s->other_path);
-				txt_json_writer_member_integer(json, dd_string_cstr("other_line"), (int64_t)s->other_line + 1);
-			}
-			txt_json_writer_end_object(json);
-		}
-		txt_json_writer_end_array(json);
-
-		const size_t fn_count = rt_review_functions_of(e.path, NULL, 0);
-		rt_function_change* fns = fn_count != 0
-		                              ? dd_arena_array(scratch, fn_count, sizeof *fns, _Alignof(rt_function_change))
-		                              : NULL;
-		const size_t fn_got = fns != NULL ? rt_review_functions_of(e.path, fns, fn_count) : 0;
-
-		txt_json_writer_key(json, dd_string_cstr("functions"));
-		txt_json_writer_array(json);
-		for (size_t k = 0; k < fn_got; ++k)
-		{
-			const rt_function_change* fn = &fns[k];
-			txt_json_writer_object(json);
-			txt_json_writer_member_text(json, dd_string_cstr("name"), fn->name);
-			txt_json_writer_member_integer(json, dd_string_cstr("line"), (int64_t)fn->line + 1);
-			txt_json_writer_member_integer(json, dd_string_cstr("old_complexity"), (int64_t)fn->old_complexity);
-			txt_json_writer_member_integer(json, dd_string_cstr("new_complexity"), (int64_t)fn->new_complexity);
-			txt_json_writer_member_integer(json, dd_string_cstr("old_lines"), (int64_t)fn->old_lines);
-			txt_json_writer_member_integer(json, dd_string_cstr("new_lines"), (int64_t)fn->new_lines);
-			txt_json_writer_end_object(json);
-		}
-		txt_json_writer_end_array(json);
 		txt_json_writer_end_object(json);
 
 		ld_string_buf_add(&details, dd_string_cstr("\n  ["));
@@ -850,19 +697,6 @@ static void rt_mcp_write_review_list(ui_agent_result* result)
 		rt_mcp_add_int(&details, (int64_t)e.added_lines);
 		ld_string_buf_add(&details, dd_string_cstr(" \xE2\x88\x92"));
 		rt_mcp_add_int(&details, (int64_t)e.removed_lines);
-		for (size_t k = 0; k < f_got; ++k)
-		{
-			const rt_signal* s = &findings[k].signal;
-			if (s->level == RT_SIGNAL_INFO) continue;
-			ld_string_buf_add(&details, dd_string_cstr("\n      "));
-			if (s->line >= 0)
-			{
-				ld_string_buf_add(&details, dd_string_cstr(":"));
-				rt_mcp_add_int(&details, (int64_t)s->line + 1);
-			}
-			ld_string_buf_add(&details, dd_string_cstr(": "));
-			ld_string_buf_add(&details, s->message);
-		}
 	}
 	txt_json_writer_end_array(json);
 
@@ -968,149 +802,6 @@ static void rt_mcp_answer_projects(void* ctx, bool ready, ui_agent_result* resul
 	(void)ctx;
 	(void)ready;
 	rt_mcp_write_projects(result);
-}
-
-static void rt_mcp_write_explore(ui_agent_result* result)
-{
-	dd_arena* scratch = rt_mcp_scratch();
-	const dd_arena_mark mark = dd_arena_save(scratch);
-	rt_code_stats stats;
-	dd_status status = rt_code_stats_init(&stats);
-	if (status != DD_OK)
-	{
-		ui_agent_result_fail(result, dd_status_name(status));
-		dd_arena_restore(scratch, mark);
-		return;
-	}
-	const dd_block* listing = rt_workspace_files();
-	if (listing != NULL)
-	{
-		size_t count = 0;
-		const rt_workspace_file* files = rt_workspace_files_in(listing, &count);
-		for (size_t i = 0; i < count && status == DD_OK; ++i)
-		{
-			if ((files[i].flags & RT_WORKSPACE_ENTRY_FOLDER) != 0) rt_code_stats_add_folder(&stats);
-			else
-				status = rt_code_stats_add_file(&stats, dd_block_string(listing, files[i].name), files[i].size,
-				                                (uint64_t)files[i].modified);
-		}
-	}
-	dd_string bytes = dd_string_cstr("");
-	if (status == DD_OK) status = rt_code_format_bytes(stats.total_bytes, scratch, &bytes);
-	if (status != DD_OK)
-	{
-		ui_agent_result_fail(result, dd_status_name(status));
-		rt_code_stats_free(&stats);
-		dd_arena_restore(scratch, mark);
-		return;
-	}
-
-	const rt_app* app = rt_state();
-	const dd_block* model = rt_explore_model();
-	txt_json_writer* json = ui_agent_result_json(result);
-	txt_json_writer_object(json);
-	txt_json_writer_member_boolean(json, dd_string_cstr("explore_open"), rt_explore_shown());
-	txt_json_writer_member_boolean(json, dd_string_cstr("sidebar_overview"), false);
-	txt_json_writer_member_text(json, dd_string_cstr("sidebar_filter"), rt_mcp_filter_text());
-	txt_json_writer_member_integer(json, dd_string_cstr("total_files"), (int64_t)stats.total_files);
-	txt_json_writer_member_integer(json, dd_string_cstr("total_bytes"), (int64_t)stats.total_bytes);
-	txt_json_writer_key(json, dd_string_cstr("categories"));
-	txt_json_writer_array(json);
-	for (size_t i = 0; i < RT_CODE_COUNT; ++i)
-	{
-		if (stats.categories[i].files == 0) continue;
-		txt_json_writer_object(json);
-		txt_json_writer_member_text(json, dd_string_cstr("name"), rt_code_category_name((rt_code_category)i));
-		txt_json_writer_member_integer(json, dd_string_cstr("files"), (int64_t)stats.categories[i].files);
-		txt_json_writer_member_integer(json, dd_string_cstr("bytes"), (int64_t)stats.categories[i].bytes);
-		txt_json_writer_end_object(json);
-	}
-	txt_json_writer_end_array(json);
-	if (model != NULL) rt_explore_info_write(model, app->explore.lens, app->explore.dep_scope, json);
-	txt_json_writer_end_object(json);
-
-	dd_string model_summary = dd_string_cstr("");
-	if (model != NULL) (void)rt_explore_info_summary(model, scratch, &model_summary);
-	ld_string_buf_add(&result->text, dd_string_cstr("Explore "));
-	ld_string_buf_add(&result->text, dd_string_cstr(rt_explore_shown() ? "open" : "closed"));
-	ld_string_buf_add(&result->text, dd_string_cstr(": "));
-	rt_mcp_add_int(&result->text, (int64_t)stats.total_files);
-	ld_string_buf_add(&result->text, dd_string_cstr(" files ("));
-	ld_string_buf_add(&result->text, bytes);
-	ld_string_buf_add(&result->text, dd_string_cstr(")"));
-	ld_string_buf_add(&result->text, model_summary);
-	rt_code_stats_free(&stats);
-	dd_arena_restore(scratch, mark);
-}
-
-static void rt_mcp_answer_explore(void* ctx, bool ready, ui_agent_result* result)
-{
-	(void)ctx;
-	(void)ready;
-	rt_mcp_write_explore(result);
-}
-
-static void rt_mcp_write_briefing(uint32_t max_files, ui_agent_result* result)
-{
-	dd_arena* scratch = rt_mcp_scratch();
-	const dd_arena_mark mark = dd_arena_save(scratch);
-	dd_string baseline = dd_string_cstr("HEAD");
-	(void)rt_review_baseline_label(scratch, &baseline);
-	dd_string summary = dd_string_cstr("");
-	txt_json_writer* json = ui_agent_result_json(result);
-	const dd_status status = rt_explore_briefing_write(rt_explore_model(), baseline, max_files, json, scratch,
-	                                                   &summary);
-	if (status != DD_OK) ui_agent_result_fail(result, dd_status_name(status));
-	else ld_string_buf_add(&result->text, summary);
-	dd_arena_restore(scratch, mark);
-}
-
-static void rt_mcp_answer_briefing(void* ctx, bool ready, ui_agent_result* result)
-{
-	(void)ready;
-	rt_mcp_wait* wait = ctx;
-	rt_mcp_write_briefing(wait->max_files, result);
-	rt_mcp_wait_release(wait);
-}
-
-static const dd_block* rt_mcp_index_block(void);
-
-static void rt_mcp_write_quality(const rt_explore_quality_query* query, ui_agent_result* result)
-{
-	dd_arena* scratch = rt_mcp_scratch();
-	const dd_arena_mark mark = dd_arena_save(scratch);
-	dd_string summary = dd_string_cstr("");
-	txt_json_writer* json = ui_agent_result_json(result);
-	const dd_status status = rt_explore_quality_write(rt_explore_model(), rt_mcp_index_block(), query, json, scratch,
-	                                                  &summary);
-	if (status == DD_NOT_FOUND)
-	{
-		ui_agent_result_fail(result, summary);
-	}
-	else if (status != DD_OK)
-	{
-		ui_agent_result_fail(result, dd_status_name(status));
-	}
-	else
-	{
-		ld_string_buf_add(&result->text, summary);
-	}
-	dd_arena_restore(scratch, mark);
-}
-
-static void rt_mcp_answer_quality(void* ctx, bool ready, ui_agent_result* result)
-{
-	(void)ready;
-	rt_mcp_wait* wait = ctx;
-	const rt_explore_quality_query query = {
-		.path = wait->text,
-		.prefix = wait->prefix,
-		.exclude_tests = wait->exclude_tests,
-		.exclude_generated = wait->exclude_generated,
-		.limit = wait->quality_limit,
-	};
-	rt_mcp_write_quality(&query, result);
-	rt_mcp_wait_release(wait);
 }
 
 // ---- The tools -----------------------------------------------------------------------------------------------------------
@@ -1423,15 +1114,6 @@ static int rt_mcp_by_default(const void* a, const void* b)
 	return rt_mcp_order(x->order, y->order);
 }
 
-static int rt_mcp_by_complexity(const void* a, const void* b)
-{
-	const rt_mcp_symbol* x = a;
-	const rt_mcp_symbol* y = b;
-	if (x->sym->complexity != y->sym->complexity) return x->sym->complexity > y->sym->complexity ? -1 : 1;
-	if (x->sym->max_nesting != y->sym->max_nesting) return x->sym->max_nesting > y->sym->max_nesting ? -1 : 1;
-	return rt_mcp_order(x->order, y->order);
-}
-
 static int rt_mcp_by_size(const void* a, const void* b)
 {
 	const rt_mcp_symbol* x = a;
@@ -1440,13 +1122,6 @@ static int rt_mcp_by_size(const void* a, const void* b)
 	const uint32_t y_span = rt_mcp_span(y->sym);
 	if (x_span != y_span) return x_span > y_span ? -1 : 1;
 	return rt_mcp_order(x->order, y->order);
-}
-
-// The block of the newest frozen symbol index, or null until one has landed.
-static const dd_block* rt_mcp_index_block(void)
-{
-	const rt_input* input = rt_state()->index.input;
-	return input != NULL ? input->block : NULL;
 }
 
 static void rt_mcp_tool_symbols_markdown(rt_doc* doc, dd_string query, size_t limit, ui_agent_result* result)
@@ -1511,8 +1186,6 @@ static void rt_mcp_tool_symbols_markdown(rt_doc* doc, dd_string query, size_t li
 		txt_json_writer_member_integer(json, dd_string_cstr("end_line"), (int64_t)i + 1);
 		txt_json_writer_member_integer(json, dd_string_cstr("lines"), 1);
 		txt_json_writer_member_integer(json, dd_string_cstr("column"), col);
-		txt_json_writer_member_integer(json, dd_string_cstr("complexity"), 0);
-		txt_json_writer_member_integer(json, dd_string_cstr("max_nesting"), 0);
 		txt_json_writer_end_object(json);
 
 		ld_string_buf_add(&list_text, dd_string_cstr("\n  heading "));
@@ -1523,7 +1196,7 @@ static void rt_mcp_tool_symbols_markdown(rt_doc* doc, dd_string query, size_t li
 		rt_mcp_add_int(&list_text, (int64_t)i + 1);
 		ld_string_buf_add(&list_text, dd_string_cstr("-"));
 		rt_mcp_add_int(&list_text, (int64_t)i + 1);
-		ld_string_buf_add(&list_text, dd_string_cstr(", 1L, cx=0, nest=0)"));
+		ld_string_buf_add(&list_text, dd_string_cstr(", 1L)"));
 	}
 	txt_json_writer_end_array(json);
 	txt_json_writer_member_integer(json, dd_string_cstr("total"), (int64_t)total);
@@ -1545,7 +1218,6 @@ static void rt_mcp_write_symbols(const rt_mcp_wait* wait, ui_agent_result* resul
 	const size_t limit = wait->limit;
 	const bool workspace = dd_string_eq(scope, dd_string_cstr("workspace"));
 	const bool by_default = dd_string_eq(sort, dd_string_cstr("default"));
-	const bool by_complexity = dd_string_eq(sort, dd_string_cstr("complexity"));
 	const bool by_size = dd_string_eq(sort, dd_string_cstr("size"));
 
 	dd_arena* scratch = rt_mcp_scratch();
@@ -1604,7 +1276,6 @@ static void rt_mcp_write_symbols(const rt_mcp_wait* wait, ui_agent_result* resul
 			const dd_string name = rt_index_name(sym->name);
 			const dd_string sym_scope = rt_index_name(sym->scope);
 			if (query.len != 0 && !rt_mcp_icontains(name, query) && !rt_mcp_icontains(sym_scope, query)) continue;
-			if (workspace && by_complexity && sym->complexity == 0) continue;
 			++total;
 			const uint32_t rank = workspace ? rt_mcp_rank(name, query) : 0;
 			if (!by_default || rank == 0 || found < limit * 8)
@@ -1617,11 +1288,9 @@ static void rt_mcp_write_symbols(const rt_mcp_wait* wait, ui_agent_result* resul
 			}
 		}
 	}
-	if (found > 1 && (workspace || by_complexity || by_size))
+	if (found > 1 && (workspace || by_size))
 	{
-		int (*compare)(const void*, const void*) = by_complexity ? rt_mcp_by_complexity
-		                                           : by_size     ? rt_mcp_by_size
-		                                                         : rt_mcp_by_default;
+		int (*compare)(const void*, const void*) = by_size ? rt_mcp_by_size : rt_mcp_by_default;
 		qsort(rows, found, sizeof(rt_mcp_symbol), compare);
 	}
 
@@ -1655,8 +1324,6 @@ static void rt_mcp_write_symbols(const rt_mcp_wait* wait, ui_agent_result* resul
 		txt_json_writer_member_integer(json, dd_string_cstr("end_line"), (int64_t)end_line + 1);
 		txt_json_writer_member_integer(json, dd_string_cstr("lines"), (int64_t)span);
 		txt_json_writer_member_integer(json, dd_string_cstr("column"), (int64_t)sym->column + 1);
-		txt_json_writer_member_integer(json, dd_string_cstr("complexity"), (int64_t)sym->complexity);
-		txt_json_writer_member_integer(json, dd_string_cstr("max_nesting"), (int64_t)sym->max_nesting);
 		txt_json_writer_end_object(json);
 
 		ld_string_buf_add(&result->text, dd_string_cstr("\n  "));
@@ -1679,11 +1346,7 @@ static void rt_mcp_write_symbols(const rt_mcp_wait* wait, ui_agent_result* resul
 		rt_mcp_add_int(&result->text, (int64_t)end_line + 1);
 		ld_string_buf_add(&result->text, dd_string_cstr(", "));
 		rt_mcp_add_int(&result->text, (int64_t)span);
-		ld_string_buf_add(&result->text, dd_string_cstr("L, cx="));
-		rt_mcp_add_int(&result->text, (int64_t)sym->complexity);
-		ld_string_buf_add(&result->text, dd_string_cstr(", nest="));
-		rt_mcp_add_int(&result->text, (int64_t)sym->max_nesting);
-		ld_string_buf_add(&result->text, dd_string_cstr(")"));
+		ld_string_buf_add(&result->text, dd_string_cstr("L)"));
 	}
 	txt_json_writer_end_array(json);
 	txt_json_writer_member_integer(json, dd_string_cstr("total"), (int64_t)total);
@@ -1991,203 +1654,6 @@ static void rt_mcp_tool_projects(void* ctx, ui_agent_call* call)
 	ui_agent_call_answer_when(call, rt_mcp_ready_projects, NULL, 0, 15000, false, rt_mcp_answer_projects, NULL);
 }
 
-static rt_explore_lens rt_mcp_lens(dd_string name)
-{
-	if (dd_string_eq(name, dd_string_cstr("changes"))) return RT_LENS_CHANGES;
-	if (dd_string_eq(name, dd_string_cstr("dependencies"))) return RT_LENS_DEPENDENCIES;
-	if (dd_string_eq(name, dd_string_cstr("hotspots"))) return RT_LENS_HOTSPOTS;
-	if (dd_string_eq(name, dd_string_cstr("trends"))) return RT_LENS_TRENDS;
-	return RT_LENS_MAP;
-}
-
-static rt_explore_color rt_mcp_color(dd_string name)
-{
-	if (dd_string_eq(name, dd_string_cstr("heat"))) return RT_COLOR_HEAT;
-	if (dd_string_eq(name, dd_string_cstr("health"))) return RT_COLOR_HEALTH;
-	if (dd_string_eq(name, dd_string_cstr("git"))) return RT_COLOR_GIT;
-	if (dd_string_eq(name, dd_string_cstr("findings"))) return RT_COLOR_FINDINGS;
-	return RT_COLOR_LANGUAGE;
-}
-
-static rt_explore_dep_scope rt_mcp_dep_scope(dd_string name)
-{
-	if (dd_string_eq(name, dd_string_cstr("repos"))) return RT_DEP_REPOS;
-	if (dd_string_eq(name, dd_string_cstr("targets"))) return RT_DEP_TARGETS;
-	if (dd_string_eq(name, dd_string_cstr("file"))) return RT_DEP_ACTIVE_FILE;
-	if (dd_string_eq(name, dd_string_cstr("dsm"))) return RT_DEP_DSM;
-	return RT_DEP_INCLUDES;
-}
-
-// The code category a filter names. "other" is the last category; "clear" is handled by the caller.
-static rt_code_category rt_mcp_category(dd_string name)
-{
-	if (dd_string_eq(name, dd_string_cstr("cpp_source"))) return RT_CODE_CPP_SOURCE;
-	if (dd_string_eq(name, dd_string_cstr("cpp_header"))) return RT_CODE_CPP_HEADER;
-	if (dd_string_eq(name, dd_string_cstr("rust"))) return RT_CODE_RUST;
-	if (dd_string_eq(name, dd_string_cstr("csharp"))) return RT_CODE_CSHARP;
-	if (dd_string_eq(name, dd_string_cstr("typescript"))) return RT_CODE_TYPESCRIPT;
-	if (dd_string_eq(name, dd_string_cstr("build"))) return RT_CODE_BUILD;
-	if (dd_string_eq(name, dd_string_cstr("docs"))) return RT_CODE_DOCS;
-	if (dd_string_eq(name, dd_string_cstr("scripts"))) return RT_CODE_SCRIPTS;
-	if (dd_string_eq(name, dd_string_cstr("data"))) return RT_CODE_DATA;
-	return RT_CODE_OTHER;
-}
-
-static dd_string rt_mcp_normalize_prefix(dd_string raw, dd_arena* arena)
-{
-	if (raw.len == 0) return dd_string_cstr("");
-	uint8_t* buf = dd_arena_alloc_uninit(arena, raw.len + 2, 1);
-	if (buf == NULL) return dd_string_cstr("");
-	size_t n = 0;
-	for (size_t i = 0; i < raw.len; ++i)
-	{
-		const uint8_t ch = (uint8_t)(raw.p[i] == '\\' ? '/' : raw.p[i]);
-		if (n == 0 && ch == '/') continue;
-		buf[n++] = ch;
-	}
-	if (n != 0 && buf[n - 1] != '/') buf[n++] = '/';
-	buf[n] = '\0';
-	return dd_string_make(buf, n);
-}
-
-static void rt_mcp_tool_explore_info(void* ctx, ui_agent_call* call)
-{
-	(void)ctx;
-	ui_agent_result* result = ui_agent_call_result(call);
-	if (rt_mcp_has(call, "open") && rt_mcp_flag(call, "open", false) != rt_explore_shown()) rt_explore_toggle();
-	if (rt_mcp_has(call, "lens")) rt_explore_set_lens(rt_mcp_lens(rt_mcp_text(call, "lens", "map")));
-	if (rt_mcp_has(call, "color")) rt_explore_set_color(rt_mcp_color(rt_mcp_text(call, "color", "language")));
-	if (rt_mcp_has(call, "dep_scope"))
-		rt_explore_set_dep_scope(rt_mcp_dep_scope(rt_mcp_text(call, "dep_scope", "includes")));
-	if (rt_mcp_has(call, "changes_as_map"))
-		rt_explore_view_set_changes_as_map(rt_mcp_flag(call, "changes_as_map", false));
-	if (rt_mcp_has(call, "filter_category"))
-	{
-		const dd_string category = rt_mcp_text(call, "filter_category", "clear");
-		rt_sidebar_state* sidebar = &rt_state()->sidebar;
-		if (dd_string_eq(category, dd_string_cstr("clear")))
-		{
-			sidebar->filter_category = RT_CODE_COUNT;
-			sidebar->filter_day = 0;
-		}
-		else
-		{
-			sidebar->filter_category = rt_mcp_category(category);
-		}
-		rt_flow_invalidate(RT_INVALID_LISTS);
-	}
-
-	if (rt_mcp_explore_busy())
-		ui_agent_call_answer_when(call, rt_mcp_ready_explore, NULL, 50, 15000, false, rt_mcp_answer_explore, NULL);
-	else rt_mcp_write_explore(result);
-}
-
-static void rt_mcp_tool_change_briefing(void* ctx, ui_agent_call* call)
-{
-	(void)ctx;
-	if (rt_state()->review.generation == 0) rt_review_restart();
-	ui_agent_result* result = ui_agent_call_result(call);
-	const uint32_t max_files = (uint32_t)rt_mcp_clamp(rt_mcp_int(call, "max_files", 40), 1, 200);
-	bool toggled = false;
-	if (rt_mcp_has(call, "mark_reviewed"))
-	{
-		const dd_string raw = rt_mcp_text(call, "mark_reviewed", "");
-		if (raw.len != 0)
-		{
-			dd_arena* scratch = rt_mcp_scratch();
-			const dd_arena_mark mark = dd_arena_save(scratch);
-			dd_string path = raw;
-			if (rt_path_is_usable(raw)) (void)rt_path_normalize(raw, scratch, &path);
-			const bool cur = rt_review_is_reviewed(path);
-			(void)rt_review_set_reviewed(path, !cur);
-			rt_flow_invalidate(RT_INVALID_REVIEW | RT_INVALID_EXPLORE);
-			toggled = true;
-			dd_arena_restore(scratch, mark);
-		}
-	}
-	if (rt_explore_model() == NULL || toggled)
-	{
-		const dd_status status = rt_explore_build();
-		if (status != DD_OK)
-		{
-			ui_agent_result_fail(result, dd_status_name(status));
-			return;
-		}
-	}
-	if (rt_mcp_explore_busy())
-	{
-		rt_mcp_wait* wait = rt_mcp_wait_take();
-		if (wait == NULL)
-		{
-			ui_agent_result_fail(result, dd_string_cstr(
-											 "Too many of these calls are waiting: wait_until_idle, then try again."));
-			return;
-		}
-		wait->max_files = max_files;
-		ui_agent_call_answer_when(call, rt_mcp_ready_explore, NULL, 50, 15000, false, rt_mcp_answer_briefing, wait);
-	}
-	else
-	{
-		rt_mcp_write_briefing(max_files, result);
-	}
-}
-
-static void rt_mcp_tool_code_quality(void* ctx, ui_agent_call* call)
-{
-	(void)ctx;
-	if (rt_state()->review.generation == 0) rt_review_restart();
-	ui_agent_result* result = ui_agent_call_result(call);
-	const dd_string path = rt_mcp_text(call, "path", "");
-	const dd_string raw_prefix = rt_mcp_text(call, "path_prefix", "");
-	const bool exclude_tests = rt_mcp_flag(call, "exclude_tests", true);
-	const bool exclude_generated = rt_mcp_flag(call, "exclude_generated", true);
-	const uint32_t limit = (uint32_t)rt_mcp_clamp(rt_mcp_int(call, "limit", 15), 1, 50);
-
-	if (rt_explore_model() == NULL)
-	{
-		const dd_status status = rt_explore_build();
-		if (status != DD_OK)
-		{
-			ui_agent_result_fail(result, dd_status_name(status));
-			return;
-		}
-	}
-	if (rt_mcp_explore_busy() || rt_mcp_job(RT_JOB_HISTORY))
-	{
-		rt_mcp_wait* wait = rt_mcp_wait_take();
-		if (wait == NULL)
-		{
-			ui_agent_result_fail(result, dd_string_cstr(
-											 "Too many of these calls are waiting: wait_until_idle, then try again."));
-			return;
-		}
-		wait->exclude_tests = exclude_tests;
-		wait->exclude_generated = exclude_generated;
-		wait->quality_limit = limit;
-		const dd_string norm_prefix = rt_mcp_normalize_prefix(raw_prefix, &rt_mcp_agent()->waits_text);
-		if (!rt_mcp_wait_keep(path, &wait->text))
-		{
-			rt_mcp_wait_release(wait);
-			ui_agent_result_fail(result, dd_status_name(DD_NO_MEMORY));
-			return;
-		}
-		wait->prefix = norm_prefix;
-		ui_agent_call_answer_when(call, rt_mcp_ready_quality, NULL, 50, 15000, false, rt_mcp_answer_quality, wait);
-		return;
-	}
-	dd_arena* scratch = rt_mcp_scratch();
-	const dd_arena_mark mark = dd_arena_save(scratch);
-	const rt_explore_quality_query query = {
-		.path = path,
-		.prefix = rt_mcp_normalize_prefix(raw_prefix, scratch),
-		.exclude_tests = exclude_tests,
-		.exclude_generated = exclude_generated,
-		.limit = limit,
-	};
-	rt_mcp_write_quality(&query, result);
-	dd_arena_restore(scratch, mark);
-}
-
 // ---- The table -----------------------------------------------------------------------------------------------------------
 
 static const ui_agent_topic rt_mcp_topics[] = {
@@ -2200,20 +1666,12 @@ static const ui_agent_topic rt_mcp_topics[] = {
 			"- document_edit replaces a 1-based line range (or the whole buffer) through undo, optionally saving to "
 			"disk or a new save_as path (requires write).\n"
 			"- search_files searches the workspace's files for text: open documents as edited, the rest from disk.\n"
-			"- symbols lists polyglot declarations with end_line, line count, Cognitive Complexity and nesting "
-			"(supports sort=default|complexity|size in file or workspace scope).\n"
-			"- references finds the uses of a C or C++ identifier, outside comments and strings, reading the files the "
-			"reverse index says hold it.\n"
-			"- explore_info opens/switches Explore lenses (map, changes, dependencies, hotspots, trends), color modes "
-			"(language, heat, health, git, findings), and dependency views (includes, file, repos, targets, dsm).\n"
-			"- code_quality audits any clean or dirty codebase (or one file via path=...) for Code Health, exact "
-			"Tarjan dependency cycles, Lakos NCCD, top complex functions, Complexity x Churn hotspots, coupling "
-			"(Ca/Ce/Instability), duplicate blocks and git temporal co-change couples.\n"
-			"- change_briefing returns the impact of the changes since the checkpoint: blast radius, missing tests, "
-			"cycles touched.\n"
-			"- review lists the review queue - every file changed since the checkpoint, or HEAD - with what the "
-			"review found in each (weakened tests, swallowed errors, complexity added, copies, new dependencies), "
-			"and the notes; action=checkpoint sets a checkpoint, action=note adds a note, action=prompt returns the "
+			"- symbols lists declarations with their first and last line (sort=default|size, in file or workspace "
+			"scope).\n"
+			"- references finds the uses of an identifier in every language with symbols, outside comments and strings, reading the "
+			"files the reverse index says hold it.\n"
+			"- review lists the review queue - every file changed since the checkpoint, or HEAD - and the notes; "
+			"action=checkpoint sets a checkpoint, action=note adds a note, action=prompt returns the "
 			"prompt Copy as Prompt makes.\n"
 			"- projects lists the projects the folder holds and the commands that run, build and test each.\n"
 			"- git_status lists discovered repositories, branches and working-tree changes.\n"
@@ -2298,19 +1756,18 @@ static const ui_agent_tool rt_mcp_tool_table[] = {
 	},
 	{
 		.name = DD_STR("symbols"),
-		.title = DD_STR("List polyglot code or Markdown symbols with complexity metrics"),
+		.title = DD_STR("List code or Markdown symbols"),
 		.description = DD_STR(
 			"Lists declarations in the active file (scope=file) or across the whole workspace (scope=workspace), "
-			"including 1-based line, end_line, lines, Cognitive Complexity and max nesting. Optionally filter by "
-			"query and sort by 'default', 'complexity', or 'size'."),
+			"including 1-based line, end_line and lines. Optionally filter by query and sort by 'default' or 'size'."),
 		.input_schema = DD_STR(
 			"{\"type\":\"object\",\"properties\":{\"scope\":{\"type\":\"string\","
 			"\"enum\":[\"file\",\"workspace\"],\"description\":\"file (default) or workspace\"},"
 			"\"query\":{\"type\":\"string\","
 			"\"description\":\"Optional case-insensitive substring filter on symbol name or scope\"},"
-			"\"sort\":{\"type\":\"string\",\"enum\":[\"default\",\"complexity\",\"size\"],"
-			"\"description\":\"Sort order: default (file line / relevance), complexity (highest Cognitive "
-			"Complexity first), or size (longest span first)\"},"
+			"\"sort\":{\"type\":\"string\",\"enum\":[\"default\",\"size\"],"
+			"\"description\":\"Sort order: default (file line / relevance) or size "
+			"(longest span first)\"},"
 			"\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000,"
 			"\"description\":\"Maximum symbols to return (default 100)\"}},"
 			"\"additionalProperties\":false}"),
@@ -2320,12 +1777,12 @@ static const ui_agent_tool rt_mcp_tool_table[] = {
 	},
 	{
 		.name = DD_STR("references"),
-		.title = DD_STR("Find lexical C/C++ references across workspace"),
+		.title = DD_STR("Find lexical references across workspace"),
 		.description = DD_STR(
-			"Finds lexical identifier references (skipping comments and string literals) for a C/C++ symbol across "
+			"Finds lexical identifier references (skipping comments and string literals) for a symbol across "
 			"the workspace, annotated with each match's enclosing symbol and ranked by active file and repository."),
 		.input_schema = DD_STR("{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"minLength\":1,"
-                               "\"description\":\"C/C++ identifier name to find references for\"},"
+                               "\"description\":\"identifier to find references for\"},"
                                "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500,"
                                "\"description\":\"Maximum matches to return (default 100)\"}},"
                                "\"required\":[\"symbol\"],\"additionalProperties\":false}"),
@@ -2351,9 +1808,7 @@ static const ui_agent_tool rt_mcp_tool_table[] = {
 		.title = DD_STR("Read the review queue, set a checkpoint, add notes, or make the prompt"),
 		.description = DD_STR(
 			"The review of everything changed since the checkpoint (or HEAD before one is set): each file with its "
-			"group (needs_eyes, skim, reviewed), line counts, complexity added, the functions it changed and what "
-			"the review found - weakened or skipped tests, swallowed errors, suppressions, stubs, secrets, copies, "
-			"unresolved includes, untested changes, new dependencies - and the notes written for the agent. "
+			"group (to_review, reviewed) and line counts, and the notes written for the agent. "
 			"action=checkpoint marks everything reviewed and reads later changes against what is on disk now; "
 			"action=clear_checkpoint goes back to HEAD; action=mark_reviewed marks path reviewed; action=note adds "
 			"a note (path, 1-based line, text); action=prompt returns the prompt Copy as Prompt makes."),
@@ -2383,77 +1838,6 @@ static const ui_agent_tool rt_mcp_tool_table[] = {
 		.flags = UI_AGENT_TOOL_READ_ONLY | UI_AGENT_TOOL_IDEMPOTENT | UI_AGENT_TOOL_NEEDS_WINDOW,
 		.run = rt_mcp_tool_projects,
 	},
-	{
-		.name = DD_STR("explore_info"),
-		.title = DD_STR("Inspect workspace analysis and configure Explore"),
-		.description = DD_STR(
-			"Returns codebase category breakdown, Explore model stats (files, symbols, commits, import edges, "
-			"Code Health three ways, Lakos NCCD, Tarjan cycles, DSM, hotspots, change blast radius) and optionally "
-			"switches Explore open/closed, lens, color mode, dependency scope, or sidebar category filter."),
-		.input_schema = DD_STR(
-			"{\"type\":\"object\",\"properties\":{\"open\":{\"type\":\"boolean\","
-			"\"description\":\"Open or close the agent analysis view\"},"
-			"\"lens\":{\"type\":\"string\",\"enum\":[\"map\",\"changes\",\"dependencies\",\"hotspots\",\"trends\"],"
-			"\"description\":\"Switch Explore lens\"},"
-			"\"color\":{\"type\":\"string\",\"enum\":[\"language\",\"heat\",\"health\",\"git\",\"findings\"],"
-			"\"description\":\"Switch Map color mode\"},"
-			"\"dep_scope\":{\"type\":\"string\",\"enum\":[\"includes\",\"file\",\"repos\",\"targets\",\"dsm\"],"
-			"\"description\":\"Switch Dependencies graph or DSM matrix scope\"},"
-			"\"changes_as_map\":{\"type\":\"boolean\","
-			"\"description\":\"In Changes lens, show Change-Lit Map instead of Causal Impact Graph\"},"
-			"\"filter_category\":{\"type\":\"string\",\"enum\":[\"clear\",\"cpp_source\",\"cpp_header\",\"rust\","
-			"\"csharp\",\"typescript\",\"build\",\"docs\",\"scripts\",\"data\",\"other\"],"
-			"\"description\":\"Filter sidebar file list by code category or clear\"}},"
-			"\"additionalProperties\":false}"),
-		.tier = UI_AGENT_TIER_READ,
-		.flags = UI_AGENT_TOOL_READ_ONLY | UI_AGENT_TOOL_NEEDS_WINDOW,
-		.run = rt_mcp_tool_explore_info,
-	},
-	{
-		.name = DD_STR("change_briefing"),
-		.title = DD_STR("Inspect AI/working-tree change impact, blast radius, complexity, cycles and Code Health"),
-		.description = DD_STR(
-			"Returns a structured architectural and quality briefing for the changes since the checkpoint, or "
-			"the uncommitted changes before one is set: "
-			"risk-ordered changed files, 1-hop blast-radius dependents, Cognitive Complexity, max nesting, Code "
-			"Health [1..10], Tarjan dependency cycles, Lakos NCCD, duplicate code blocks, git temporal co-change "
-			"warnings, missing test counterparts, and workspace lowest-health hotspots. Designed for both human "
-			"reviewers and closed-loop coding-agent self-checks."),
-		.input_schema = DD_STR("{\"type\":\"object\",\"properties\":{\"max_files\":{\"type\":\"integer\",\"minimum\":1,"
-                               "\"maximum\":200,\"description\":\"Maximum changed files to list (default 40)\"},"
-                               "\"mark_reviewed\":{\"type\":\"string\","
-                               "\"description\":\"Optional file path to toggle reviewed state before reporting\"}},"
-                               "\"additionalProperties\":false}"),
-		.tier = UI_AGENT_TIER_READ,
-		// Not read-only: mark_reviewed toggles a file's reviewed mark.
-		.flags = UI_AGENT_TOOL_NEEDS_WINDOW,
-		.run = rt_mcp_tool_change_briefing,
-	},
-	{
-		.name = DD_STR("code_quality"),
-		.title = DD_STR("Audit codebase or file quality, coupling, cycles, hotspots and complex functions"),
-		.description = DD_STR(
-			"Performs a comprehensive architectural and code-quality audit on any clean or dirty workspace (or one "
-			"file when `path` is supplied): Code Health [1..10], Lakos NCCD, exact Tarjan SCC dependency cycles "
-			"(with member file lists), lowest-health files, Complexity x Churn hotspots, top complex functions "
-			"with line spans, coupling (Ca/Ce/Instability), duplicate blocks, and git temporal co-change pairs."),
-		.input_schema = DD_STR(
-			"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\","
-			"\"description\":\"Optional relative or absolute file path for a deep single-file audit (coupling, "
-			"dependents, imports, exact duplicate_locations, complex functions)\"},"
-			"\"path_prefix\":{\"type\":\"string\","
-			"\"description\":\"Optional workspace-relative folder prefix (e.g. 'src30' or 'src/platform') to scope the audit\"},"
-			"\"exclude_tests\":{\"type\":\"boolean\","
-			"\"description\":\"Exclude test/spec files from worst_files, hotspots and complex_functions (default true)\"},"
-			"\"exclude_generated\":{\"type\":\"boolean\","
-			"\"description\":\"Exclude generated/vendored/third-party files (default true)\"},"
-			"\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,"
-			"\"description\":\"Maximum rows per list (default 15)\"}},"
-			"\"additionalProperties\":false}"),
-		.tier = UI_AGENT_TIER_READ,
-		.flags = UI_AGENT_TOOL_READ_ONLY | UI_AGENT_TOOL_NEEDS_WINDOW,
-		.run = rt_mcp_tool_code_quality,
-	},
 };
 
 static dd_status rt_mcp_make_window(void* ctx, dd_error* error)
@@ -2477,11 +1861,9 @@ static const ui_agent_app rt_mcp_app = {
 	.name = DD_STR("rethinkify"),
 	.version = DD_STR(RETHINKIFY_VERSION),
 	.instructions = DD_STR(
-		"Rethinkify is a fast native code navigator and reviewer for changes an AI agent made, across "
-		"C/C++, Rust, C#, TypeScript/JS and Python workspaces. Use open, document_read, document_edit, "
-		"search_files, symbols, references, explore_info, code_quality, change_briefing, review, projects, "
-		"git_status and run_command to read the review queue and its findings, the codebase "
-		"map, blast radius, Cognitive Complexity, cycles, Code Health and trends."),
+		"Rethinkify is a fast native code browser and reviewer for C/C++, Rust, C#, TypeScript/JS and Python "
+		"workspaces. Use open, document_read, document_edit, search_files, symbols, references, review, projects, "
+		"git_status and run_command to read code, find what uses it and work through the review queue."),
 	.topics = rt_mcp_topics,
 	.topic_count = sizeof rt_mcp_topics / sizeof rt_mcp_topics[0],
 	.tools = rt_mcp_tool_table,

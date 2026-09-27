@@ -166,11 +166,11 @@ static ui_color status_color(char code)
 	switch (code)
 	{
 	case 'A': return rt_rgb(90, 207, 146);
-	case 'M': return rt_finding_colour(1);
+	case 'M': return rt_level_colour(1);
 	case 'D': return rt_rgb(255, 126, 128);
 	case 'R':
 	case 'C': return rt_palette_current()->accent;
-	default: return rt_finding_colour(0);
+	default: return rt_level_colour(0);
 	}
 }
 
@@ -532,7 +532,7 @@ static dd_status bind_patch(rt_history_state* s, dd_string text)
 	ui_document doc = {.buffer = p->text,
 	                   .flags = UI_DOC_NAVIGATE | UI_DOC_NUMBERS | UI_DOC_MINIMAP,
 	                   .generation = ++p->version,
-	                   .language = (uint32_t)rt_docview_syntax(path)};
+	                   .language = (uint32_t)rt_code_syntax_of(path)};
 	size_t count = 0;
 	bool has_hunk = false;
 	for (size_t i = 0; i < body.len; ++i)
@@ -747,7 +747,6 @@ void rt_history_refresh(void)
 void rt_history_show(bool show)
 {
 	rt_history_state* s = &rt_state()->timeline;
-	if (rt_explore_shown()) rt_explore_show(false);
 	if (show == s->shown) return;
 	s->shown = show;
 	if (show)
@@ -764,21 +763,22 @@ void rt_history_show(bool show)
 	rt_flow_invalidate(RT_INVALID_ALL);
 }
 
-void rt_history_sync(ui_window* w)
+bool rt_history_sync(ui_window* w)
 {
 	rt_history_state* s = &rt_state()->timeline;
-	const bool entering = s->shown && !ui_window_slot_shown(w, RT_SLOT_COMMITS);
+	const bool was_shown = ui_window_slot_shown(w, RT_SLOT_COMMITS);
 	ui_window_show_slot(w, RT_SLOT_SIDEBAR, !s->shown);
 	ui_window_show_slot(w, RT_SLOT_DOCS, !s->shown);
 	ui_window_show_slot(w, RT_SLOT_COMMITS, s->shown);
 	ui_window_show_slot(w, RT_SLOT_FILES, s->shown);
 	ui_window_show_slot(w, RT_SLOT_PATCH, s->shown);
-	if (!s->shown) return;
+	if (!s->shown) return was_shown;
 	if (s->workspace != rt_state()->workspace.generation) rt_history_refresh();
 	ui_update_view(&s->commits.view);
 	ui_update_view(&s->files.view);
 	ui_update_view(&s->patch.view);
-	if (entering) (void)ui_focus(&s->commits.view, HISTORY_LIST);
+	if (!was_shown) (void)ui_focus(&s->commits.view, HISTORY_LIST);
+	return false;
 }
 
 void rt_history_free(void)

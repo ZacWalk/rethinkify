@@ -10,7 +10,7 @@ to go from a folder of repositories to the line of code you need.
 Open a folder and start browsing. Rethinkify indexes C, C++, Rust, C#, JavaScript, TypeScript and Python
 in memory, without a language server or an index on disk.
 
-![Rethinkify browsing source code in Navigate](screenshot.png)
+![Rethinkify browsing source code](screenshot.png)
 
 | To find | Shortcut |
 | --- | --- |
@@ -20,8 +20,9 @@ in memory, without a language server or an index on disk.
 | Text across repositories | `Ctrl+Shift+F` |
 | Commits across repositories | `F4` |
 
-In **Navigate**, click a folder to see its Git changes, then a file to read it. Choose **Markers**, **Inline**
-or **Side by side** in the status bar. **Edit** (`Ctrl+Shift+E`) keeps changes in the margin. Git access is read-only.
+Click a folder to see its Git changes, then a file to read it. The status bar's **Changes** menu shows a file's
+changes as markers, inline or side by side. **Edit** (`Ctrl+Shift+E`) makes the file editable. Git access is
+read-only.
 
 Press `F5` to pick up changes on disk. Rethinkify keeps unsaved edits and doesn't watch folders. It restores
 your workspace and layout on launch. Click the app icon to reopen a recent workspace.
@@ -47,7 +48,7 @@ Use `asan -L headless` with either wrapper for a sanitizer build.
 
 ## Documentation
 
-[Design and command-line modes](docs/design.md) · [Review signals](docs/review.md) · [MCP server](docs/mcp.md) ·
+[Design and command-line modes](docs/design.md) · [Reviewing a change](docs/review.md) · [MCP server](docs/mcp.md) ·
 [Packaging](docs/deployment.md) · [Contributor guide](AGENTS.md)
 
 ## License

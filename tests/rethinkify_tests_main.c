@@ -11,23 +11,19 @@
 #include "dd_test.h"
 
 extern const dd_test_suite rt_app_suite;
-extern const dd_test_suite rt_audit_suite;
 extern const dd_test_suite rt_calc_suite;
 extern const dd_test_suite rt_changes_suite;
 extern const dd_test_suite rt_cmake_suite;
 extern const dd_test_suite rt_code_suite;
 extern const dd_test_suite rt_cparse_suite;
-extern const dd_test_suite rt_deps_suite;
 extern const dd_test_suite rt_diff_suite;
 extern const dd_test_suite rt_doc_suite;
 extern const dd_test_suite rt_edit_suite;
-extern const dd_test_suite rt_explore_suite;
 extern const dd_test_suite rt_find_suite;
 extern const dd_test_suite rt_git_suite;
 extern const dd_test_suite rt_gitignore_suite;
 extern const dd_test_suite rt_index_suite;
 extern const dd_test_suite rt_lang_suite;
-extern const dd_test_suite rt_lex_suite;
 extern const dd_test_suite rt_path_suite;
 extern const dd_test_suite rt_proc_suite;
 extern const dd_test_suite rt_projects_suite;
@@ -38,8 +34,6 @@ extern const dd_test_suite rt_review_suite;
 extern const dd_test_suite rt_reviewinputs_suite;
 extern const dd_test_suite rt_rindex_suite;
 extern const dd_test_suite rt_settings_suite;
-extern const dd_test_suite rt_signals_suite;
-extern const dd_test_suite rt_trends_suite;
 extern const dd_test_suite rt_util_suite;
 extern const dd_test_suite rt_workspace_suite;
 
@@ -66,23 +60,19 @@ extern const dd_test_suite rt_updates_suite;
 
 static const dd_test_suite* const suites[] = {
 	&rt_app_suite,
-	&rt_audit_suite,
 	&rt_calc_suite,
 	&rt_changes_suite,
 	&rt_cmake_suite,
 	&rt_code_suite,
 	&rt_cparse_suite,
-	&rt_deps_suite,
 	&rt_diff_suite,
 	&rt_doc_suite,
 	&rt_edit_suite,
-	&rt_explore_suite,
 	&rt_find_suite,
 	&rt_git_suite,
 	&rt_gitignore_suite,
 	&rt_index_suite,
 	&rt_lang_suite,
-	&rt_lex_suite,
 	&rt_path_suite,
 	&rt_proc_suite,
 	&rt_projects_suite,
@@ -93,8 +83,6 @@ static const dd_test_suite* const suites[] = {
 	&rt_reviewinputs_suite,
 	&rt_rindex_suite,
 	&rt_settings_suite,
-	&rt_signals_suite,
-	&rt_trends_suite,
 	&rt_util_suite,
 	&rt_workspace_suite,
 	// The UI suites.

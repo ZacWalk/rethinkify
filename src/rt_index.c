@@ -9,7 +9,6 @@
 #include "rt_index.h"
 
 #include "rt_app.h"
-#include "rt_explore.h"
 #include "rt_flow.h"
 
 #include <string.h>
@@ -115,8 +114,7 @@ void rt_index_job_done(rt_ticket ticket, const dd_block* result)
 	state->input = slot;
 	state->published = ticket.generation;
 	if (previous != NULL) rt_input_release(previous);
-	rt_explore_refresh();
-	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_STATUS | RT_INVALID_EXPLORE);
+	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_STATUS);
 }
 
 dd_string rt_index_kind_name(uint8_t kind)
@@ -225,12 +223,6 @@ static size_t names_slot(const rt_names* names, const dd_string text, const uint
 		i = (i + 1) & mask;
 	}
 	return i;
-}
-
-uint32_t rt_names_find(const rt_names* names, const dd_string text)
-{
-	if (text.len == 0 || names->slots == NULL) return 0;
-	return names->slots[names_slot(names, text, names_hash(text))];
 }
 
 uint32_t rt_names_id(rt_names* names, const dd_string text)

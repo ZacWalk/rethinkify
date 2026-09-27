@@ -5,8 +5,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Owner: WP4. Purpose: the Review queue (view_list_changes.h) on the sidebar's Review page: the files that need eyes, to
-// skim and the reviewed ones, as a tree of three groups over rt_review's entries, under the review's summary line. The
+// Owner: WP4. Purpose: the Review queue (view_list_changes.h) on the sidebar's Review page: the files to review
+// and the reviewed ones, as a tree of two groups over rt_review's entries, under the review's summary line. The
 // queue keeps which groups are folded, the cursor and the anchor, and the arena its records lie in.
 
 #ifndef RT_QUEUE_H
@@ -55,11 +55,5 @@ bool rt_queue_mark_reviewed_next(void);
 // when they cannot be shown). From the first or the last when the file shown is not an entry. False when nothing changed,
 // which it says.
 bool rt_queue_step_changed_file(bool forward);
-
-// Goes to the next (forward) or previous finding above info of the files still to review, wrapping: one stop per line, in
-// the queue's order and each file's report order. The stop becomes the chosen finding, and the status line says "n of N"
-// and its message. From the chosen finding when it is in the file shown, else from the first or the last. False when
-// there is none, which it says.
-bool rt_queue_step_finding(bool forward);
 
 #endif

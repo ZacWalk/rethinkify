@@ -418,9 +418,7 @@ dd_status rt_settings_load(const sys_settings* ini, rt_settings* s, rt_session* 
 	const bool has_layout = sys_settings_get_bool(ini, dd_string_cstr("View"), dd_string_cstr("InlineDiff"),
 	                                              &s->inline_diff);
 	s->diff_markers = read_bool(ini, "View", "DiffMarkers", !has_layout);
-	s->sidebar_overview = read_bool(ini, "View", "SidebarOverview", true);
 	s->projects_expanded = read_bool(ini, "View", "ProjectsExpanded", true);
-	s->check_dependencies_online = read_bool(ini, "Review", "CheckDependenciesOnline", false);
 	s->send_crash_reports = read_bool(ini, "Help", "SendCrashReports", true);
 	s->word_wrap = read_bool(ini, "View", "WordWrap", true);
 	s->navigate = read_bool(ini, "View", "Navigate", true);
@@ -474,10 +472,7 @@ dd_status rt_settings_save(sys_settings* ini, const rt_settings* s, const rt_ses
 	note(&ok, sys_settings_set_bool(ini, dd_string_cstr("View"), dd_string_cstr("InlineDiff"), s->inline_diff));
 	note(&ok, sys_settings_set_bool(ini, dd_string_cstr("View"), dd_string_cstr("DiffMarkers"), s->diff_markers));
 	note(&ok,
-	     sys_settings_set_bool(ini, dd_string_cstr("View"), dd_string_cstr("SidebarOverview"), s->sidebar_overview));
-	note(&ok,
 	     sys_settings_set_bool(ini, dd_string_cstr("View"), dd_string_cstr("ProjectsExpanded"), s->projects_expanded));
-	note(&ok, rt_settings_save_check_dependencies_online(ini, s->check_dependencies_online));
 	note(&ok, rt_settings_save_send_crash_reports(ini, s->send_crash_reports));
 
 	// The projects in the order the program's map holds them, by folder, with at most RT_PROJECTS_MAX.
@@ -548,9 +543,4 @@ bool rt_settings_save_spell_check(sys_settings* ini, const rt_spell_mode mode)
 bool rt_settings_save_send_crash_reports(sys_settings* ini, const bool on)
 {
 	return sys_settings_set_bool(ini, dd_string_cstr("Help"), dd_string_cstr("SendCrashReports"), on);
-}
-
-bool rt_settings_save_check_dependencies_online(sys_settings* ini, const bool on)
-{
-	return sys_settings_set_bool(ini, dd_string_cstr("Review"), dd_string_cstr("CheckDependenciesOnline"), on);
 }

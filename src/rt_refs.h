@@ -86,7 +86,7 @@ typedef struct rt_refs_result
 // Finds every use of name in inputs, into answer. The enclosing symbols come from the input's symbols block, else from
 // index (may be null). rindex, when not null and name is two bytes or more, prunes the inputs to the posting hits and
 // the open texts, as find_references_fast does; an input the reverse index does not hold is always kept. Inputs are
-// scanned in rank order. C and C++ files are scanned; the other languages are not yet. The find runs on the caller's
+// scanned in rank order. Each file is read in its own language. The find runs on the caller's
 // thread, so its reads from disk are bounded (1000 files, 32 MB); the inputs past the bound are skipped, and
 // limit_reached says so.
 dd_status rt_refs_find_in(dd_string name, const dd_block* index, const dd_block* rindex, rt_refs_input_view inputs,
@@ -106,9 +106,5 @@ bool rt_refs_test_of(dd_string path, dd_view_string all_files, dd_string* test);
 // The header and source names that are counterparts of name, in arena: the sources for a header, the headers for a
 // source. Empty for a name that is not a C++ file.
 dd_status rt_refs_counterpart_names(dd_string name, dd_arena* arena, dd_view_string* names);
-
-// The references of the name at the caret of the active document, as rt_refs_find gives them (C++'s find_references_at_caret).
-// DD_NOT_FOUND when no name is at the caret.
-dd_status rt_refs_find_at_caret(void);
 
 #endif

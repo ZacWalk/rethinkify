@@ -257,10 +257,10 @@ static void check_status_batch(rt_test_run* run, dd_string good, dd_string bad)
 		seams.post = status_post;
 		seams.run_process = fake_run;
 		rt_seams_set(&seams);
-		const dd_string saved_git = app->history.git;
-		const bool located = app->history.located;
-		app->history.git = dd_string_cstr("fake-git");
-		app->history.located = true;
+		const dd_string saved_git = app->git.path;
+		const bool located = app->git.located;
+		app->git.path = dd_string_cstr("fake-git");
+		app->git.located = true;
 		const uint64_t due = app->review.due_ms;
 		if (DD_EXPECT_OK(t, rt_workspace_status()) && DD_EXPECT_OK(t, sys_event_wait(&fake.delivered, 5000)))
 		{
@@ -298,8 +298,8 @@ static void check_status_batch(rt_test_run* run, dd_string good, dd_string bad)
 			}
 		}
 		rt_jobs_stop(&app->jobs);
-		app->history.git = saved_git;
-		app->history.located = located;
+		app->git.path = saved_git;
+		app->git.located = located;
 		app->review.due_ms = due;
 		rt_seams_set(&original);
 	}
@@ -364,8 +364,8 @@ static void should_refresh_new_repositories_from_search(rt_test_run* run)
 		seams.post = listing_post;
 		seams.run_process = fake_run;
 		rt_seams_set(&seams);
-		const dd_string saved_git = app->history.git;
-		const bool located = app->history.located;
+		const dd_string saved_git = app->git.path;
+		const bool located = app->git.located;
 		const rt_view_focus focus = app->flow.focus;
 		const bool search = app->flow.mode.search;
 		const dd_string query = app->search.query;
@@ -373,8 +373,8 @@ static void should_refresh_new_repositories_from_search(rt_test_run* run)
 		const uint64_t due = app->search.due_ms;
 		const uint32_t content = app->search.content_generation;
 		const uint32_t invalid = app->flow.invalid;
-		app->history.git = dd_string_cstr("fake-git");
-		app->history.located = true;
+		app->git.path = dd_string_cstr("fake-git");
+		app->git.located = true;
 		app->flow.focus = RT_FOCUS_LIST;
 		app->flow.mode.search = true;
 		app->search.query = dd_string_cstr("here");
@@ -407,8 +407,8 @@ static void should_refresh_new_repositories_from_search(rt_test_run* run)
 		app->search.due_ms = due;
 		app->search.content_generation = content;
 		app->flow.invalid = invalid;
-		app->history.git = saved_git;
-		app->history.located = located;
+		app->git.path = saved_git;
+		app->git.located = located;
 		rt_seams_set(&original);
 		sys_event_destroy(&fake.delivered);
 	}

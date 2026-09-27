@@ -36,8 +36,8 @@
 
 enum
 {
-	// The most rows the completions list.
-	ADDRESS_ROWS = 100,
+	// The most rows the completions list: libdesktop's popup holds no more.
+	ADDRESS_ROWS = 96,
 	// The address arena's chunk: the typed text, a mode's strings and the rows' texts are short.
 	ADDRESS_CHUNK = 4096,
 };
@@ -117,6 +117,25 @@ static void keep_text(rt_address_state* a, dd_string text)
 	a->text = dd_arena_string(&a->query, text);
 }
 
+// Asks for the box's list: a session starts with it open. ui asks a view nothing while the view is being called, and what
+// begins a session is mostly one of the title bar's own events, so the list is posted for to another view.
+static void list_rows(void)
+{
+	ui_view* status = rt_ui_status_view();
+	if (ui_view_shown(status)) (void)pf_post(status, RT_POST_LIST_ADDRESS, status->generation, (dd_view_u8){0});
+}
+
+void rt_address_list(void)
+{
+	const rt_title_view* title = &rt_state()->chrome.title;
+	if (!rt_state()->address.open || !ui_view_shown(&title->view)) return;
+	const ui_action expand = {.kind = UI_DO_EXPAND,
+	                          .via = UI_VIA_KEY,
+	                          .view = title->view.index,
+	                          .id = RT_TITLE_ADDRESS};
+	(void)ui_window_act(title->view.window, &expand);
+}
+
 static void set_box_text(rt_address_state* a, dd_string text)
 {
 	keep_text(a, text);
@@ -149,6 +168,30 @@ static void reset(rt_address_state* a)
 	a->describe = (dd_string){0};
 }
 
+// Whether view is one of the window's own beside the title, showing now: History takes the place of Code's.
+static bool takes_keyboard(const ui_view* view)
+{
+	const rt_history_state* history = &rt_state()->timeline;
+	if (!history->shown) return view == rt_ui_docs_view() || view == rt_ui_sidebar_view();
+	return view == &history->commits.view || view == &history->files.view || view == &history->patch.view;
+}
+
+// Gives the keyboard back as the box closes, at once: a command chosen here goes to the control that has it.
+static void return_keyboard(const rt_address_state* a)
+{
+	ui_window* w = rt_ui_window();
+	if (w == NULL) return;
+	if (rt_state()->flow.focus == RT_FOCUS_ADDRESS)
+	{
+		rt_flow_set_focus((rt_view_focus)a->return_focus);
+		if (takes_keyboard(a->return_view)) ui_window_set_focus(w, a->return_view);
+	}
+	// What was chosen may have moved it on, and the box may have opened from a breadcrumb or from History.
+	if (takes_keyboard(ui_window_focus(w))) return;
+	if (rt_state()->flow.focus == RT_FOCUS_LIST) rt_sidebar_focus();
+	else rt_docview_focus();
+}
+
 // Begins a session: the box shows text, takes the keyboard, and the keyboard goes back to where it was when the box closes.
 static void begin(rt_address_prefix prefix, dd_string text)
 {
@@ -157,6 +200,8 @@ static void begin(rt_address_prefix prefix, dd_string text)
 	{
 		a->return_focus = (uint32_t)(rt_state()->flow.focus == RT_FOCUS_ADDRESS ? RT_FOCUS_TEXT
 		                                                                        : rt_state()->flow.focus);
+		a->commands = rt_state()->cmd;
+		a->return_view = rt_ui_window() != NULL ? ui_window_focus(rt_ui_window()) : NULL;
 	}
 	a->open = true;
 	a->prefix = prefix;
@@ -173,7 +218,7 @@ static void begin(rt_address_prefix prefix, dd_string text)
 	}
 	rt_flow_set_focus(RT_FOCUS_ADDRESS);
 	rt_flow_invalidate(RT_INVALID_TITLE);
-	// An edit's cue is its definition's, so what the session is for shows in the status bar.
+	// The status bar says what the session is for, as the hint beside the box does while there is room.
 	rt_chrome_set_message(cue_of(a));
 	// The router answers the text the box opens with, so its rows are ready when the list is asked for.
 	if (prefix != RT_PREFIX_HELP && prefix != RT_PREFIX_ENTRY)
@@ -183,6 +228,7 @@ static void begin(rt_address_prefix prefix, dd_string text)
 		if (!is_mode(prefix)) (void)rt_address_prefix_of(a->text, &rest);
 		(void)rt_quick_query(prefix, rest, folder, ++a->query_number);
 	}
+	list_rows();
 }
 
 rt_address_prefix rt_address_prefix_of(dd_string text, dd_string* rest)
@@ -271,7 +317,7 @@ static dd_string cue_of(const rt_address_state* a)
 	case RT_PREFIX_COMMAND: return dd_string_cstr("Type the name of a command");
 	case RT_PREFIX_LINE: return dd_string_cstr("Type a line number");
 	case RT_PREFIX_SYMBOL: return dd_string_cstr("Type the name of a symbol in the document");
-	case RT_PREFIX_WORKSPACE_SYMBOL: return dd_string_cstr("Type the name of a C or C++ declaration");
+	case RT_PREFIX_WORKSPACE_SYMBOL: return dd_string_cstr("Type the name of a declaration in the workspace");
 	case RT_PREFIX_DOCUMENT_TEXT: return dd_string_cstr("Type text to find in the document");
 	case RT_PREFIX_TEXT: return dd_string_cstr("Type text to search for in files");
 	case RT_PREFIX_RECENT_FOLDERS: return dd_string_cstr("Open a folder opened before");
@@ -283,14 +329,14 @@ static dd_string cue_of(const rt_address_state* a)
 	return (dd_string){0};
 }
 
-// The text a row puts in the box when it is chosen: its own edit text, else its label after the session's prefix, so
-// the router keeps the prefix as the text changes.
-static dd_string row_text(rt_address_state* a, const rt_quick_row* row)
+// The row Return takes: the row quick open selected, else the first one.
+static size_t selected_row(const size_t count)
 {
-	const dd_string edit = rt_quick_text(row->edit_text);
-	if (edit.len > 0) return edit;
-	const dd_string parts[] = {is_mode(a->prefix) ? (dd_string){0} : prefix_text(a->prefix), rt_quick_text(row->label)};
-	return join_text(&a->query, parts, 2);
+	uint32_t query = 0;
+	int32_t selected = -1;
+	dd_string message = {0};
+	rt_quick_answer_info(&query, &selected, &message);
+	return selected >= 0 && (size_t)selected < count ? (size_t)selected : 0;
 }
 
 // The completions: the help's routes, the text entry's one row, or quick open's answer.
@@ -307,6 +353,7 @@ static void answer_rows(rt_address_state* a, ui_reply* reply)
 			if (default_route) choice.text = dd_string_cstr(help_routes[i].text);
 			choice.item = (uint64_t)i + 1;
 			choice.icon = help_routes[i].icon;
+			if (i == 0) choice.flags = UI_CHOICE_DEFAULT;
 			(void)ui_reply_choice(reply, &choice);
 		}
 		return;
@@ -320,24 +367,40 @@ static void answer_rows(rt_address_state* a, ui_reply* reply)
 		choice.detail = a->describe;
 		choice.item = 1;
 		choice.icon = RT_ICON_NOTE;
+		choice.flags = UI_CHOICE_DEFAULT;
 		(void)ui_reply_choice(reply, &choice);
 		return;
 	}
 	size_t count = 0;
 	const rt_quick_row* rows = rt_quick_rows(&count);
-	if (count > ADDRESS_ROWS) count = ADDRESS_ROWS;
-	const dd_arena_mark mark = dd_arena_save(&a->query);
-	for (size_t i = 0; i < count; ++i)
+	const size_t selected = selected_row(count);
+	const dd_string message = rt_quick_message();
+	if (count == 0 && message.len != 0)
+	{
+		// Why there is nothing to choose.
+		ui_choice choice = {0};
+		choice.text = message;
+		choice.item = 1;
+		choice.flags = UI_CHOICE_DISABLED;
+		(void)ui_reply_choice(reply, &choice);
+		return;
+	}
+	// A list longer than the popup shows the rows around the selected one.
+	const size_t shown = count < ADDRESS_ROWS ? count : ADDRESS_ROWS;
+	size_t start = selected < shown ? 0 : selected - shown / 2;
+	if (start > count - shown) start = count - shown;
+	for (size_t i = start; i < start + shown; ++i)
 	{
 		const dd_string description = rt_quick_text(rows[i].description);
 		ui_choice choice = {0};
-		choice.text = row_text(a, &rows[i]);
+		choice.text = rt_quick_text(rows[i].label);
 		choice.detail = description.len > 0 ? description : rt_quick_text(rows[i].right);
 		choice.item = (uint64_t)i + 1;
 		choice.icon = rows[i].icon;
+		if (rows[i].kind == RT_QUICK_MESSAGE) choice.flags = UI_CHOICE_DISABLED;
+		else if (i == selected) choice.flags = UI_CHOICE_DEFAULT;
 		(void)ui_reply_choice(reply, &choice);
 	}
-	dd_arena_restore(&a->query, mark);
 }
 
 // ---- Choosing ----------------------------------------------------------------------------------------------------------
@@ -374,19 +437,20 @@ static void accept_entry(rt_address_state* a)
 	}
 	rt_flow_invalidate(RT_INVALID_REVIEW);
 	const dd_string parts[] = {dd_string_cstr("Noted. "), number_of(&a->query, (int64_t)rt_state()->notes.count),
-	                           dd_string_cstr(" notes so far; Copy as Prompt gathers them for the agent.")};
+	                           dd_string_cstr(rt_state()->notes.count == 1
+	                                              ? " note so far; Copy as Prompt gathers it for the agent."
+	                                              : " notes so far; Copy as Prompt gathers them for the agent.")};
 	rt_chrome_set_message(join_text(&a->query, parts, 3));
 }
 
 static void query(rt_address_state* a, dd_string text);
 
-// What a chosen row of quick open does (rt_quick_kind). Answers whether the box stays open: a prefix, and a folder of a
+// What a chosen row of quick open does (rt_quick_kind). Answers whether the box stays open: a folder of a
 // breadcrumb (or its '..'), which the box takes as its text and answers again, so browsing goes on in the box.
 static bool perform(rt_address_state* a, const rt_quick_row* row)
 {
 	const dd_string path = rt_quick_text(row->path);
 	const dd_string text = rt_quick_text(row->edit_text);
-	const dd_string label = rt_quick_text(row->label);
 	switch ((rt_quick_kind)row->kind)
 	{
 	case RT_QUICK_FOLDER_ENTRY:
@@ -409,10 +473,6 @@ static bool perform(rt_address_state* a, const rt_quick_row* row)
 		rt_tree_select_path(path);
 		rt_flow_set_focus(RT_FOCUS_LIST);
 		break;
-	case RT_QUICK_COMMAND:
-		(void)rt_text_list_push(&rt_state()->session.recent_commands, label);
-		(void)rt_cmd_run(row->target);
-		break;
 	case RT_QUICK_LINE: select_in_document(row->line, row->column, 0); break;
 	case RT_QUICK_SYMBOL: select_in_document(row->line, row->column, row->length); break;
 	case RT_QUICK_WORKSPACE_SYMBOL: (void)rt_flow_open_range(path, row->line, row->column, row->length); break;
@@ -421,8 +481,7 @@ static bool perform(rt_address_state* a, const rt_quick_row* row)
 		select_in_document(row->line, row->column, row->length);
 		break;
 	case RT_QUICK_TEXT_SEARCH: rt_searchview_show(text, RT_SEARCH_TEXT, false); break;
-	case RT_QUICK_PREFIX: set_box_text(a, text); return true;
-	case RT_QUICK_ENTRY: accept_entry(a); break;
+	case RT_QUICK_COMMAND: // choose() runs it
 	case RT_QUICK_MESSAGE: break;
 	}
 	return false;
@@ -466,30 +525,16 @@ static void commit(rt_address_state* a, dd_string typed)
 	}
 }
 
-// The row Return takes when the box holds no row's text: the row quick open selected, else the first one.
-static size_t selected_row(const size_t count)
+// Return, or a press: the row chosen (item, from 1), else the row quick open selected, else the typed text itself.
+static void choose(rt_address_state* a, uint64_t item, uint16_t via)
 {
-	uint32_t query = 0;
-	int32_t selected = -1;
-	dd_string message = {0};
-	rt_quick_answer_info(&query, &selected, &message);
-	return selected >= 0 && (size_t)selected < count ? (size_t)selected : 0;
-}
-
-// Return: the row whose text is what the box holds, else the row quick open selected, else the typed text itself.
-static void choose(rt_address_state* a, dd_string typed)
-{
-	keep_text(a, typed);
 	if (a->prefix == RT_PREFIX_HELP)
 	{
-		for (size_t i = 0; i < sizeof help_routes / sizeof help_routes[0]; ++i)
-		{
-			if (dd_string_eq(typed, dd_string_cstr(help_routes[i].text)))
-			{
-				set_box_text(a, dd_string_cstr(help_routes[i].prefix));
-				return;
-			}
-		}
+		if (item == 0 || item > sizeof help_routes / sizeof help_routes[0]) return;
+		const dd_string route = dd_string_cstr(help_routes[item - 1].prefix);
+		set_box_text(a, route);
+		query(a, route);
+		list_rows();
 		return;
 	}
 	if (a->prefix == RT_PREFIX_ENTRY)
@@ -500,42 +545,37 @@ static void choose(rt_address_state* a, dd_string typed)
 	}
 	size_t count = 0;
 	const rt_quick_row* rows = rt_quick_rows(&count);
-	const dd_arena_mark mark = dd_arena_save(&a->query);
-	size_t chosen = count;
-	for (size_t i = 0; i < count && chosen == count; ++i)
+	const size_t chosen = item != 0 ? (size_t)item - 1 : selected_row(count);
+	if (chosen >= count || rows[chosen].kind == RT_QUICK_MESSAGE)
 	{
-		if (dd_string_eq(row_text(a, &rows[i]), typed)) chosen = i;
+		commit(a, a->text);
 	}
-	dd_arena_restore(&a->query, mark);
-	if (chosen == count && count > 0)
+	else if (rows[chosen].kind == RT_QUICK_COMMAND)
 	{
-		const size_t selected = selected_row(count);
-		if (rows[selected].kind != RT_QUICK_MESSAGE) chosen = selected;
+		// The box closes first: the command acts where the keyboard was, and may open the box again itself.
+		const uint32_t command = rows[chosen].target;
+		(void)rt_text_list_push(&rt_state()->session.recent_commands, rt_quick_text(rows[chosen].label));
+		rt_address_close();
+		(void)rt_cmd_choose(command, via);
+		return;
 	}
-	bool keeps_open = false;
-	if (chosen < count)
+	else if (perform(a, &rows[chosen]))
 	{
-		keeps_open = perform(a, &rows[chosen]);
+		list_rows();
+		return;
 	}
-	else
-	{
-		commit(a, typed);
-	}
-	if (!keeps_open) rt_address_close();
+	rt_address_close();
 }
 
 // The text was typed or changed: the router takes it, and the answer comes back at once.
 static void query(rt_address_state* a, dd_string text)
 {
-	if (a->prefix == RT_PREFIX_HELP && dd_string_eq(text, dd_string_cstr(help_routes[0].text)))
-	{
-		a->prefix = RT_PREFIX_FILE;
-		set_box_text(a, (dd_string){0});
-		text = (dd_string){0};
-	}
+	const bool cued = a->open && dd_string_eq(rt_chrome_message(), cue_of(a));
 	keep_text(a, text);
 	++a->query_number;
 	if (!is_mode(a->prefix)) a->prefix = rt_address_prefix_of(a->text, &(dd_string){0});
+	if (cued) rt_chrome_set_message(cue_of(a));
+	rt_flow_invalidate(RT_INVALID_TITLE);
 	if (a->prefix == RT_PREFIX_HELP || a->prefix == RT_PREFIX_ENTRY) return;
 	const dd_string folder = a->prefix == RT_PREFIX_FOLDER_PICK ? a->folder : (dd_string){0};
 	const dd_status status = rt_quick_query(a->prefix, query_rest(a), folder, a->query_number);
@@ -549,11 +589,19 @@ void rt_address_close(void)
 	rt_address_state* a = &rt_state()->address;
 	if (!a->open) return;
 	a->open = false;
+	// What the box was for goes with it; what a choice said stays.
+	if (dd_string_eq(rt_chrome_message(), cue_of(a))) rt_chrome_set_message((dd_string){0});
 	rt_title_view* title = &rt_state()->chrome.title;
 	title->address_switch.shown = 0;
 	if (ui_view_shown(&title->view)) ui_update(&title->view, RT_TITLE_ADDRESS_SWITCH);
-	if (rt_state()->flow.focus == RT_FOCUS_ADDRESS) rt_flow_set_focus((rt_view_focus)a->return_focus);
+	return_keyboard(a);
 	rt_flow_invalidate(RT_INVALID_TITLE);
+}
+
+dd_string rt_address_cue(void)
+{
+	const rt_address_state* a = &rt_state()->address;
+	return a->open && query_rest(a).len == 0 ? cue_of(a) : (dd_string){0};
 }
 
 void rt_address_free(void)
@@ -576,6 +624,7 @@ uint32_t rt_address_event(ui_view* view, const ui_event* e, ui_reply* reply)
 	switch (e->type)
 	{
 	case UI_EV_CHANGE:
+		if (e->item != 0) return UI_DONE; // a row, which its commit chooses
 		if (e->id == RT_TITLE_CRUMBS && !a->open) a->prefix = RT_PREFIX_FILE;
 		query(a, e->in.text);
 		return UI_DONE;
@@ -584,9 +633,13 @@ uint32_t rt_address_event(ui_view* view, const ui_event* e, ui_reply* reply)
 		answer_rows(a, reply);
 		return UI_ANSWERED;
 	case UI_EV_COMMIT:
-		// The keyboard leaving the box commits it too: only Return (or the agent) chooses a row.
-		if (e->via == UI_VIA_POINTER || e->via == UI_VIA_TOUCH) return UI_DONE;
-		choose(a, e->in.text);
+		// The keyboard leaving the box commits it too: only a row pressed, Return or the agent chooses.
+		if (e->item == 0)
+		{
+			if (e->via == UI_VIA_NONE || e->via == UI_VIA_POINTER || e->via == UI_VIA_TOUCH) return UI_DONE;
+			if (!dd_string_eq(e->in.text, a->text)) query(a, e->in.text);
+		}
+		choose(a, e->item, e->via);
 		return UI_DONE;
 	case UI_EV_CANCEL: rt_address_close(); return UI_DONE;
 	default: return UI_DEFAULT;

@@ -126,7 +126,6 @@ dd_string rt_doc_path(const rt_doc* doc);
 rt_doc_type rt_doc_kind(const rt_doc* doc);
 rt_encoding rt_doc_encoding(const rt_doc* doc);
 rt_line_ending rt_doc_line_ending(const rt_doc* doc);
-bool rt_doc_has_bom(const rt_doc* doc);
 bool rt_doc_is_truncated(const rt_doc* doc);
 uint64_t rt_doc_disk_time(const rt_doc* doc);
 void rt_doc_set_disk_time(rt_doc* doc, uint64_t disk_time);
@@ -137,6 +136,10 @@ void rt_doc_set_disk_time(rt_doc* doc, uint64_t disk_time);
 // the C++ program checks them; then BOM-less UTF-16 by a NUL pattern in the first four bytes; else UTF-8. bom_bytes
 // receives the length of the mark the encoding consumed, 0 when there is none.
 rt_encoding rt_doc_detect_encoding(dd_view_u8 bytes, size_t* bom_bytes);
+
+// A whole file's text as UTF-8, its line breaks as they are: UTF-16 and UTF-32 are decoded into scratch without their mark,
+// and any other bytes are answered as they came. DD_MALFORMED when the units do not decode.
+dd_status rt_doc_text_utf8(dd_view_u8 bytes, dd_arena* scratch, dd_view_u8* text);
 
 // The first CR or LF decides: CRLF is DOS, a CR alone is Mac, an LF alone is Unix. A text with no line break has the
 // system's default (rt_default_line_ending), as the C++ program takes it.

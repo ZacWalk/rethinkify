@@ -356,11 +356,6 @@ rt_line_ending rt_doc_line_ending(const rt_doc* doc)
 	return doc->line_ending;
 }
 
-bool rt_doc_has_bom(const rt_doc* doc)
-{
-	return doc->has_bom;
-}
-
 bool rt_doc_is_truncated(const rt_doc* doc)
 {
 	return doc->truncated;
@@ -501,6 +496,31 @@ static dd_status transcode_utf32(const dd_view_u8 bytes, const bool big_endian, 
 	*out = text;
 	*out_len = written;
 	return DD_OK;
+}
+
+dd_status rt_doc_text_utf8(const dd_view_u8 bytes, dd_arena* scratch, dd_view_u8* text)
+{
+	*text = bytes;
+	size_t bom = 0;
+	const rt_encoding encoding = rt_doc_detect_encoding(bytes, &bom);
+	const dd_view_u8 units = ld_view_u8_make(bytes.p + bom, bytes.len - bom);
+	uint8_t* out = NULL;
+	size_t len = 0;
+	dd_status status = DD_OK;
+	if (encoding == RT_ENC_UTF16LE || encoding == RT_ENC_UTF16BE)
+	{
+		status = transcode_utf16(units, encoding == RT_ENC_UTF16BE, false, scratch, &out, &len);
+	}
+	else if (encoding == RT_ENC_UTF32LE || encoding == RT_ENC_UTF32BE)
+	{
+		status = transcode_utf32(units, encoding == RT_ENC_UTF32BE, scratch, &out, &len);
+	}
+	else
+	{
+		return DD_OK;
+	}
+	if (status == DD_OK) *text = ld_view_u8_make(out, len);
+	return status;
 }
 
 static uint64_t fingerprint(const dd_view_u8 bytes)

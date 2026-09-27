@@ -12,6 +12,7 @@
 
 #include "rt_app.h"
 #include "rt_cmd.h"
+#include "rt_docview.h"
 #include "rt_flow.h"
 #include "rt_index.h"
 #include "rt_menu.h"
@@ -524,7 +525,7 @@ static size_t rank_files(const rt_quick_state* q, const txt_fuzzy_query* query, 
 
 // ---- Files -------------------------------------------------------------------------------------------------------------
 
-// The recent files the box offers: inside the root, not the document on screen, twenty at most.
+// The recent files the box offers: inside the root, still there, not the document on screen, twenty at most.
 static size_t recent_files_of(dd_string root, dd_string active, const rt_text_list* list, dd_string* out, size_t cap)
 {
 	size_t n = 0;
@@ -532,6 +533,7 @@ static size_t recent_files_of(dd_string root, dd_string active, const rt_text_li
 	{
 		const dd_string path = rt_text_list_get(list, i);
 		if (path.len == 0 || !rt_path_contains(root, path) || rt_path_compare(path, active) == 0) continue;
+		if (path_kind_of(path) != 1) continue;
 		out[n++] = path;
 	}
 	return n;
@@ -569,7 +571,6 @@ static void file_rows(rt_build* b, dd_string text)
 			row->icon = RT_ICON_DOCUMENT;
 			row->label = sub(relative, at);
 			row->description = at > 0 ? ld_string_sub(relative, 0, at - 1) : (dd_string){0};
-			row->edit_text = relative;
 			row->path = recent[i];
 			row->line = line;
 			row->column = column;
@@ -578,7 +579,7 @@ static void file_rows(rt_build* b, dd_string text)
 		for (size_t i = 0; i < app->session.recent_folders.count; ++i)
 		{
 			const dd_string folder = rt_text_list_get(&app->session.recent_folders, i);
-			if (folder.len == 0 || rt_path_compare(folder, root) == 0) continue;
+			if (folder.len == 0 || rt_path_compare(folder, root) == 0 || path_kind_of(folder) != 2) continue;
 			rt_draft* row = add_row(b);
 			if (row == NULL) return;
 			row->kind = RT_QUICK_FOLDER;
@@ -638,7 +639,6 @@ static void file_rows(rt_build* b, dd_string text)
 		row->icon = RT_ICON_DOCUMENT;
 		row->label = label;
 		row->description = description;
-		row->edit_text = relative;
 		row->path = recent[i];
 		row->score = score;
 		row->line = line;
@@ -679,7 +679,6 @@ static void file_rows(rt_build* b, dd_string text)
 			row->icon = RT_ICON_DOCUMENT;
 			row->label = label;
 			row->description = description;
-			row->edit_text = relative;
 			row->path = abs;
 			row->target = hits[i].index;
 			row->score = hits[i].score;
@@ -710,64 +709,55 @@ static void command_row(rt_build* b, const rt_menu_palette_row* item, int32_t sc
 	row->icon = RT_ICON_COMMAND;
 	row->label = item->text;
 	row->right = keys_of(b->arena, item->command);
-	row->edit_text = joined(b->arena, (const dd_string[]){dd_string_cstr(">"), item->text}, 2);
 	row->score = score;
 	row->section = section;
 }
 
-// The palette's commands, as the commands provider lists them: those run recently first, most recent first, then the rest;
-// with a query, only the ones it matches, ranked; with none, the rest in alphabetical order.
+// The palette's commands: with a query, the ones it matches, the best match first and of equal ones the one run last; with
+// none, those run recently, most recent first, then the rest in alphabetical order.
 static void command_rows(rt_build* b, dd_string text)
 {
-	rt_app* app = rt_state();
+	const rt_text_list* recent = &rt_state()->session.recent_commands;
+	const int32_t recent_n = (int32_t)recent->count;
 	rt_menu_palette_row palette[RQ_COMMAND_ROWS];
 	const size_t n = rt_menu_palette(palette, RQ_COMMAND_ROWS, b->arena);
 	txt_fuzzy_query query;
 	prepare_fuzzy(text, b->arena, &query);
 	const dd_string none = {0};
-	const size_t recent_n = app->session.recent_commands.count;
+	const bool typed = query.terms.len != 0;
 
-	const size_t used_at = b->count;
+	const size_t first = b->count;
 	for (size_t i = 0; i < n; ++i)
 	{
-		size_t when = recent_n;
-		for (size_t r = 0; r < recent_n && when == recent_n; ++r)
-			if (dd_string_eq(rt_text_list_get(&app->session.recent_commands, r), palette[i].text)) when = r;
-		if (when == recent_n) continue;
-		if (query.terms.len != 0 && score_of(&query, palette[i].text, none, b->arena) <= 0) continue;
-		const size_t before = b->count;
-		command_row(b, &palette[i], (int32_t)(recent_n - when), dd_string_cstr("recently used"));
-		if (b->count > before && query.terms.len != 0)
-			add_label_spans(&b->rows[b->count - 1], &query, palette[i].text, none, b->arena);
-	}
-	sort_rows(b->rows + used_at, b->count - used_at);
-	const size_t used = b->count - used_at;
-
-	const size_t others_at = b->count;
-	for (size_t i = 0; i < n; ++i)
-	{
-		size_t when = recent_n;
-		for (size_t r = 0; r < recent_n && when == recent_n; ++r)
-			if (dd_string_eq(rt_text_list_get(&app->session.recent_commands, r), palette[i].text)) when = r;
-		if (when != recent_n) continue;
-		int32_t score = 0;
-		if (query.terms.len != 0)
+		int32_t used = 0; // from 1, the higher the more recent
+		for (int32_t r = 0; r < recent_n && used == 0; ++r)
+			if (dd_string_eq(rt_text_list_get(recent, (size_t)r), palette[i].text)) used = recent_n - r;
+		int32_t score = used;
+		if (typed)
 		{
-			score = score_of(&query, palette[i].text, none, b->arena);
-			if (score <= 0) continue;
+			const int32_t match = score_of(&query, palette[i].text, none, b->arena);
+			if (match <= 0) continue;
+			score = match * (recent_n + 1) + used;
 		}
 		const size_t before = b->count;
-		command_row(b, &palette[i], score, dd_string_cstr("other commands"));
-		if (b->count > before && query.terms.len != 0)
-			add_label_spans(&b->rows[b->count - 1], &query, palette[i].text, none, b->arena);
+		command_row(b, &palette[i], score,
+		            typed || recent_n == 0 ? none
+		            : used != 0            ? dd_string_cstr("recently used")
+		                                   : dd_string_cstr("other commands"));
+		if (typed && b->count > before) add_label_spans(&b->rows[before], &query, palette[i].text, none, b->arena);
 	}
-	if (query.terms.len == 0)
+	sort_rows(b->rows + first, b->count - first);
+	if (!typed)
 	{
-		for (size_t i = others_at + 1; i < b->count; ++i)
+		size_t rest = first;
+		while (rest < b->count && b->rows[rest].score != 0) ++rest;
+		if (rest == first)
+			for (size_t i = rest; i < b->count; ++i) b->rows[i].section = none;
+		for (size_t i = rest + 1; i < b->count; ++i)
 		{
 			const rt_draft item = b->rows[i];
 			size_t at = i;
-			while (at > others_at && txt_icmp(item.label, b->rows[at - 1].label) < 0)
+			while (at > rest && txt_icmp(item.label, b->rows[at - 1].label) < 0)
 			{
 				b->rows[at] = b->rows[at - 1];
 				--at;
@@ -775,10 +765,6 @@ static void command_rows(rt_build* b, dd_string text)
 			b->rows[at] = item;
 		}
 	}
-	else sort_rows(b->rows + others_at, b->count - others_at);
-
-	if (used == 0)
-		for (size_t i = others_at; i < b->count; ++i) b->rows[i].section = none;
 	if (b->count == 0) b->message = dd_string_cstr("No command matches");
 }
 
@@ -941,6 +927,35 @@ static size_t heading_count(txt_buffer* buffer, size_t lines, rt_draft* rows, si
 	return n;
 }
 
+// Whether a symbol is a part of a declaration, such as a field, which the list puts after the functions and types.
+static bool is_member(const rt_symbol* symbol)
+{
+	return symbol->kind == RT_SYM_ENUMERATOR || symbol->kind == RT_SYM_PROPERTY ||
+	       (symbol->kind == RT_SYM_VARIABLE && rt_index_name(symbol->scope).len != 0);
+}
+
+// The listed symbol that holds the line being read, so the list opens on it: -1 for none.
+static int32_t current_symbol(const rt_build* b, size_t first, bool markdown, dd_string path)
+{
+	const int32_t line = rt_docview_current_line();
+	if (line < 0) return -1;
+	int32_t found = -1;
+	uint32_t file = 0;
+	rt_symbol symbol = {0};
+	if (!markdown && (!rt_index_find_file(path, &file) || !rt_index_enclosing(file, (uint32_t)line, &symbol)))
+		return -1;
+	for (size_t i = first; i < b->count; ++i)
+	{
+		const rt_draft* row = &b->rows[i];
+		if (markdown)
+		{
+			if (row->line <= line) found = (int32_t)i;
+		}
+		else if (row->line == (int32_t)symbol.line && row->column == (int32_t)symbol.column) return (int32_t)i;
+	}
+	return found;
+}
+
 static void symbol_rows(rt_build* b, dd_string text)
 {
 	rt_doc* doc = active_doc();
@@ -963,8 +978,10 @@ static void symbol_rows(rt_build* b, dd_string text)
 		uint32_t file;
 		const rt_symbol_view view = rt_index_find_file(path, &file) ? rt_index_in_file(file) : (rt_symbol_view){0};
 		const rt_symbol* symbols = view.p;
-		for (size_t i = 0; i < view.len; ++i)
+		for (size_t n = 0; n < view.len * 2; ++n)
 		{
+			const size_t i = n % view.len;
+			if (is_member(&symbols[i]) != (n >= view.len)) continue;
 			++declared;
 			const dd_string name = rt_index_name(symbols[i].name);
 			rt_draft* row = add_row(b);
@@ -992,7 +1009,6 @@ static void symbol_rows(rt_build* b, dd_string text)
 		const dd_string line_number = number_text(b->arena, row->line + 1);
 		const dd_string parts[] = {dd_string_cstr(":"), line_number};
 		row->right = joined(b->arena, parts, 2);
-		row->edit_text = joined(b->arena, (const dd_string[]){dd_string_cstr("@"), row->label}, 2);
 		row->score = query.terms.len != 0 ? score_of(&query, row->label, row->description, b->arena) : 0;
 	}
 	if (query.terms.len != 0)
@@ -1008,6 +1024,7 @@ static void symbol_rows(rt_build* b, dd_string text)
 		b->count = kept;
 		sort_rows(b->rows + first, b->count - first);
 	}
+	else b->selected = current_symbol(b, first, markdown, path);
 	if (b->count == first)
 		b->message = declared == 0
 		                 ? dd_string_cstr("No symbols in this document")
@@ -1105,7 +1122,6 @@ static void workspace_rows(rt_build* b, dd_string text)
 		row->column = (int32_t)s->column;
 		row->length = (int32_t)name.len;
 		row->score = hit->score;
-		row->edit_text = joined(b->arena, (const dd_string[]){dd_string_cstr("#"), name}, 2);
 		add_label_spans(row, &query, name, (dd_string){0}, b->arena);
 	}
 	if (b->count == 0)
@@ -1471,9 +1487,19 @@ static void folder_rows(rt_build* b, dd_string text, dd_string folder)
 			}
 			b->rows[pos] = item;
 		}
+		// The entry the document is, or is under
+		const dd_string active = active_path();
+		for (size_t i = first; active.len != 0 && b->selected < 0 && i < b->count; ++i)
+		{
+			const rt_draft* row = &b->rows[i];
+			dd_string entry = row->path;
+			if (row->target == 1 && rt_path_join(b->arena, target, row->label, &entry) != DD_OK) continue;
+			if (row->target == 1 ? rt_path_contains(entry, active) : rt_path_compare(entry, active) == 0)
+				b->selected = (int32_t)i;
+		}
 	}
 	else sort_rows(b->rows + first, b->count - first);
-	if (within_any && b->count > 1) b->selected = 1;
+	if (b->selected < 0 && within_any && b->count > 1) b->selected = 1;
 	if (b->count == first)
 		b->message = query.terms.len == 0 ? dd_string_cstr("This folder is empty")
 		                                  : dd_string_cstr("Nothing here matches");
@@ -1630,14 +1656,6 @@ void rt_quick_answer_info(uint32_t* query, int32_t* selected, dd_string* message
 	*message = rt_quick_message();
 }
 
-const rt_quick_span* rt_quick_spans(const rt_quick_row* row, size_t* count)
-{
-	const rt_answer_head* head = answer_head();
-	*count = 0;
-	if (head == NULL || row->spans_count == 0) return NULL;
-	return dd_block_array(&head->header, row->spans, sizeof(rt_quick_span), _Alignof(rt_quick_span), count);
-}
-
 // An integer after the last colon of text, when that is all that follows it; rest receives the text before it.
 static bool take_number(dd_string text, dd_string* rest, int64_t* value)
 {
@@ -1669,12 +1687,6 @@ void rt_quick_parse_position(dd_string text, dd_string* pattern, int32_t* line, 
 	}
 	else *line = (int32_t)last;
 	*pattern = before;
-}
-
-void rt_quick_job_done(rt_ticket ticket, const dd_block* result)
-{
-	(void)ticket;
-	if (result != NULL) rt_block_free(result);
 }
 
 size_t rt_quick_find_text(const dd_string* lines, size_t count, dd_string text, size_t limit, rt_quick_match* out)

@@ -446,44 +446,9 @@ dd_status rt_index_enclosing_chain(const rt_symbol_view symbols, const uint32_t 
 	return DD_OK;
 }
 
-dd_status rt_index_changed_symbols(const rt_symbol_view symbols, const int32_t* lines, size_t count, dd_arena* scratch,
-                                   rt_symbol_view* out)
-{
-	*out = (rt_symbol_view){0};
-	if (count == 0 || symbols.len == 0) return DD_OK;
-	rt_symbol* found = dd_arena_alloc_uninit(scratch, symbols.len * sizeof *found, _Alignof(rt_symbol));
-	if (found == NULL) return DD_NO_MEMORY;
-
-	// A symbol is touched when a changed line lies within its lines; namespaces and enumerators are not.
-	size_t kept = 0;
-	for (size_t i = 0; i < symbols.len; ++i)
-	{
-		const rt_symbol* s = &symbols.p[i];
-		if (s->kind == RT_SYM_NAMESPACE || s->kind == RT_SYM_ENUMERATOR) continue;
-		size_t lo = 0;
-		size_t hi = count;
-		while (lo < hi)
-		{
-			const size_t mid = lo + (hi - lo) / 2;
-			if (lines[mid] < (int32_t)s->line) lo = mid + 1;
-			else hi = mid;
-		}
-		if (lo < count && lines[lo] <= (int32_t)s->end_line) found[kept++] = *s;
-	}
-	out->p = found;
-	out->len = kept;
-	return DD_OK;
-}
-
 dd_status rt_index_enclosing_all(const uint32_t file, const uint32_t line, dd_arena* scratch, rt_symbol_view* out)
 {
 	return rt_index_enclosing_chain(rt_index_in_file(file), line, scratch, out);
-}
-
-dd_status rt_index_changed(const uint32_t file, const int32_t* lines, size_t count, dd_arena* scratch,
-                           rt_symbol_view* out)
-{
-	return rt_index_changed_symbols(rt_index_in_file(file), lines, count, scratch, out);
 }
 
 bool rt_index_enclosing(const uint32_t file, const uint32_t line, rt_symbol* out)
@@ -496,7 +461,8 @@ bool rt_index_enclosing(const uint32_t file, const uint32_t line, rt_symbol* out
 	{
 		const rt_symbol* s = &symbols.p[i];
 		if (s->line > line) break;
-		if (!(s->end_line > s->line && line <= s->end_line)) continue;
+		const bool one_line = s->kind == RT_SYM_FUNCTION && (s->flags & RT_SYMBOL_DEFINITION) != 0;
+		if (line > s->end_line || (s->end_line == s->line && !one_line)) continue;
 		const uint32_t span = s->end_line - s->line;
 		if (!found || span <= best)
 		{

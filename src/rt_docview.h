@@ -25,17 +25,6 @@
 
 typedef struct rt_doc rt_doc;
 
-// Syntax of the source editor, including implementation headers not known to the generic extension lookup.
-txt_language rt_docview_syntax(dd_string path);
-
-// A gutter mark: a line the review changed or found something on. kind is 0 for a changed line, 1 for a finding.
-typedef struct rt_mark
-{
-	int32_t line;  // 0-based
-	uint8_t kind;  // 0 changed, 1 finding
-	uint8_t level; // a finding's level, as rt_signals' level (0 info, 1 caution, 2 warning); 0 for a changed line
-} rt_mark;
-
 // The documents view's controls (ui_def.id).
 typedef enum rt_docview_id
 {
@@ -51,6 +40,10 @@ typedef enum rt_docview_id
 	RT_DOCVIEW_SCOPE_STRIP,
 	RT_DOCVIEW_FOLDER_HEADING,
 	RT_DOCVIEW_FOLDER_FILES,
+	RT_DOCVIEW_EMPTY_HEADING,
+	RT_DOCVIEW_OPEN_FOLDER,
+	RT_DOCVIEW_RECENT_HEADING,
+	RT_DOCVIEW_RECENT,
 } rt_docview_id;
 
 enum
@@ -64,6 +57,11 @@ typedef struct rt_docview_block
 	ui_view view;
 	ui_switch_state pages;
 	ui_box_state empty;
+	ui_label_state empty_heading;
+	char empty_text[32];
+	ui_button_state open_folder;
+	ui_label_state recent_heading;
+	ui_list_state recent;
 	ui_box_state code_page;
 	ui_box_state scope_strip;
 	ui_button_state scope;
@@ -79,29 +77,27 @@ typedef struct rt_docview_block
 	ui_list_state folder_files;
 } rt_docview_block;
 
-// The document views' state (rt_app.docview): the view block, the requested reveal, the expanded finding annotation and the
-// arenas holding bound ranges, annotations, Markdown text and hex bytes.
+// The document views' state (rt_app.docview): the view block, the requested reveal and the
+// arenas holding bound ranges, Markdown text and hex bytes.
 typedef struct rt_docview_state
 {
 	rt_docview_block view;
 	uint64_t reveal_key;
 	uint64_t reveal_ticket;
 	txt_location reveal_at;
-	uint64_t finding_key;
 	uint64_t hover_key;
-	int32_t finding_line;
-	dd_arena hooks;     // ranges, marks and annotations of the bound document, restored on each sync
+	dd_arena hooks;     // ranges of the bound document, restored on each sync
 	dd_arena md_arena;  // Markdown text joined for UI_MARKDOWN
 	dd_arena hex_arena; // raw bytes joined for UI_HEX
 	dd_arena csv_arena;
 	dd_arena folder_arena;
+	dd_arena recent_arena; // the recent folders an empty view offers
 	rt_csv csv;
 	ui_field csv_fields[UI_TABLE_COLUMNS + 2];
 	char csv_headings[UI_TABLE_COLUMNS][sizeof "Column 4294967295"];
 	bool csv_prepared;
 	dd_status csv_status;
 	const dd_block* scope_index;
-	const dd_block* scope_reverse;
 	const dd_block* scope_overlay;
 	uint64_t scope_revision;
 	uint32_t scope_top;
@@ -134,16 +130,20 @@ void rt_docview_sync_scope(void);
 dd_string rt_docview_scope_text(void);
 bool rt_docview_csv_preview(void);
 
+// Gives the keyboard to the control the page shows.
+void rt_docview_focus(void);
+
 // Reveals a 0-based line at the caret's byte if the caret is on it, without changing the selection.
 void rt_docview_reveal(int32_t line);
 
-// The review's marks for the file at path (its path key), written into out, at most cap. Returns how many were written.
-size_t rt_docview_marks(dd_string path, rt_mark* out, size_t cap);
+// The 0-based line of the active document being read: the changes' cursor, else the caret while it is in view, else the
+// first line shown. -1 with no document.
+int32_t rt_docview_current_line(void);
 
-// The focused text view's clipboard and selection commands. A can_ function says whether the command applies now; an action
-// answers whether it did.
-bool rt_docview_focus_is_text(void);
 dd_string rt_docview_hover_text(void);
+
+// The focused text view's clipboard and selection commands. A can_ function says whether the command applies now; an
+// action answers whether it did.
 bool rt_docview_can_cut(void);
 bool rt_docview_can_copy(void);
 bool rt_docview_can_paste(void);

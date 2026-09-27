@@ -13,7 +13,7 @@
 
 #include "rt_app.h"
 #include "rt_code.h"
-#include "rt_lex.h"
+#include "rt_lang.h"
 #include "rt_path.h"
 #include "rt_rindex.h"
 #include "rt_workspace.h"
@@ -259,7 +259,7 @@ static dd_status qualified_name_of(const rt_refs_symbols* symbols, const rt_symb
 }
 
 // The token's line, trimmed of leading blanks, and its column in it. Longer than the window, it is cut around it.
-static dd_string line_window(dd_string text, uint32_t offset, uint32_t column, size_t* match)
+static dd_string line_window(dd_string text, size_t offset, uint32_t column, size_t* match)
 {
 	size_t start = offset;
 	while (start > 0 && text.p[start - 1] != '\n')
@@ -384,7 +384,7 @@ typedef struct rt_refs_scan
 	bool reads_exhausted; // a file was left unread because the reads reached their bounds
 } rt_refs_scan;
 
-static dd_status refs_fill_hit(rt_refs_scan* scan, const rt_refs_input* input, dd_string text, const rt_token* token,
+static dd_status refs_fill_hit(rt_refs_scan* scan, const rt_refs_input* input, dd_string text, const txt_token* token,
                                dd_string path, const rt_refs_symbols* symbols, rt_ref_hit* hit)
 {
 	size_t match = 0;
@@ -407,7 +407,7 @@ static dd_status refs_fill_hit(rt_refs_scan* scan, const rt_refs_input* input, d
 	hit->file = input->file;
 	hit->line = token->line;
 	hit->column = token->column;
-	hit->length = token->length;
+	hit->length = (uint32_t)token->length;
 	hit->line_match_pos = (uint32_t)match;
 	hit->path = path;
 	hit->enclosing = enclosing;
@@ -415,22 +415,18 @@ static dd_status refs_fill_hit(rt_refs_scan* scan, const rt_refs_input* input, d
 	return DD_OK;
 }
 
-// The identifier tokens of text that equal the name, each a hit, until the cap.
+// The names in text that equal the one looked for, each a hit, until the cap.
 static dd_status refs_scan_text(rt_refs_scan* scan, const rt_refs_input* input, dd_string text)
 {
-	rt_lexer lexer;
-	rt_lex_init(&lexer, text);
-	rt_token token;
+	rt_lang_names names;
+	rt_lang_names_begin(&names, rt_code_syntax_of(input->path), text);
+	txt_token token;
 	bool ready = false;
 	dd_string path = {0};
 	rt_refs_symbols symbols = {0};
-	while (scan->count < RT_REFERENCES_MAX && rt_lex_next(&lexer, &token))
+	while (scan->count < RT_REFERENCES_MAX && rt_lang_names_next(&names, &token))
 	{
-		if (token.kind != RT_TOK_IDENTIFIER || token.length != scan->name.len)
-		{
-			continue;
-		}
-		if (!dd_string_eq(rt_token_text(text, &token), scan->name))
+		if (!dd_string_eq(txt_token_text(text, &token), scan->name))
 		{
 			continue;
 		}
@@ -456,12 +452,6 @@ static dd_status refs_scan_text(rt_refs_scan* scan, const rt_refs_input* input, 
 
 static dd_status refs_scan_input(rt_refs_scan* scan, const rt_refs_input* input)
 {
-	// Rust, C#, TypeScript and Python have no scanner yet: their files are skipped until WP8 adds one.
-	const rt_language language = rt_code_language_of(input->path);
-	if (language != RT_LANG_NONE && language != RT_LANG_CPP)
-	{
-		return DD_OK;
-	}
 	dd_string text = input->open_text;
 	if (!input->has_text)
 	{
@@ -722,52 +712,6 @@ dd_status rt_refs_find(dd_string name)
 	return status;
 }
 
-// The find's answer as the status bar says it (find_references_for's message).
-static void refs_report(const dd_string name, const rt_ref_list hits, const bool limit_reached)
-{
-	char text[320];
-	const int shown = name.len > 200 ? 200 : (int)name.len;
-	if (hits.len == 0)
-	{
-		(void)snprintf(text, sizeof text, "No references found for '%.*s'.", shown, (const char*)name.p);
-	}
-	else
-	{
-		(void)snprintf(text, sizeof text, "%lu reference%s to '%.*s'%s", (unsigned long)hits.len,
-		               hits.len == 1 ? "" : "s", shown, (const char*)name.p, limit_reached ? " (limit reached)" : "");
-	}
-	rt_chrome_set_message(dd_string_cstr(text));
-}
-
-dd_status rt_refs_find_at_caret(void)
-{
-	rt_app* app = rt_state();
-	const rt_doc* doc = rt_docs_active(&app->docs);
-	// can_navigate_cpp: the text has the keyboard in the editor, the document is text, and its file is a source
-	if (doc == NULL || app->flow.focus != RT_FOCUS_TEXT || app->flow.mode.content != RT_VIEW_EDIT_TEXT ||
-	    rt_doc_encoding(doc) == RT_ENC_BINARY || rt_code_language_of(rt_doc_path(doc)) == RT_LANG_NONE)
-	{
-		return DD_NOT_FOUND;
-	}
-	dd_string at = dd_string_make(NULL, 0);
-	if (!rt_docview_name_at_caret(&at) || at.len == 0)
-	{
-		rt_chrome_set_message(dd_string_cstr("Place the caret on a C/C++ symbol name to find references."));
-		return DD_NOT_FOUND;
-	}
-	// The name lies in the document's line; a copy keeps it while the find reads the documents
-	uint8_t name_bytes[RT_REFS_NAME_MAX];
-	const size_t len = at.len < sizeof name_bytes ? at.len : sizeof name_bytes;
-	memcpy(name_bytes, at.p, len);
-	const dd_string name = dd_string_make(name_bytes, len);
-	const dd_status status = rt_refs_find(name);
-	if (status == DD_OK)
-	{
-		refs_report(name, app->refs.hits, app->refs.limit_reached);
-	}
-	return status;
-}
-
 rt_ref_list rt_refs_hits(void)
 {
 	return rt_state()->refs.hits;
@@ -811,7 +755,7 @@ bool rt_refs_test_of(dd_string path, dd_view_string all_files, dd_string* test)
 			continue;
 		}
 		const dd_string candidate_base = strip_test_affixes(candidate_stem);
-		if (!is_test && rt_code_category_of(candidate) == RT_CODE_CPP_HEADER && !equal_ci(candidate_base, base))
+		if (!is_test && rt_code_is_header(candidate) && !equal_ci(candidate_base, base))
 		{
 			continue;
 		}

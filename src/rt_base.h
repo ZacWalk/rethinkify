@@ -66,12 +66,7 @@ enum
 	// Review: candidates per rebuild, text read per side, the checkpoint's untracked files per repository and its size.
 	RT_REVIEW_CANDIDATES_MAX = 400,
 	RT_REVIEW_TEXT_MAX = 1024 * 1024,
-	RT_CHECKPOINT_FILES_MAX = 300,
 	RT_CHECKPOINT_BYTES_MAX = 64 * 1024 * 1024,
-
-	// Git history: commits per repository (git log --max-count) and temporal couples kept.
-	RT_HISTORY_COMMITS_MAX = 500,
-	RT_TEMPORAL_COUPLES_MAX = 256,
 
 	// Font sizes in pixels at scale 1, and the steps of zoom.
 	RT_FONT_MIN = 8,
@@ -86,8 +81,6 @@ enum
 	RT_SEARCH_TICK_MS = 25,
 	RT_REVIEW_DEBOUNCE_MS = 350,
 	RT_REVIEW_TICK_MS = 100,
-	// Explore's model waits for a job slot that is still held, and is asked again every tick until one is free.
-	RT_EXPLORE_RETRY_TICK_MS = 100,
 };
 
 #endif

@@ -43,16 +43,12 @@
 #include "rt_reviewinputs.h"
 #include "rt_projects.h"
 #include "rt_cmake.h"
-#include "rt_deps.h"
-#include "rt_trends.h"
 #include "rt_index.h"
 #include "rt_rindex.h"
 #include "rt_cparse.h"
 #include "rt_refs.h"
 #include "rt_resolve.h"
 #include "rt_review.h"
-#include "rt_explore.h"
-#include "rt_explore_wire.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -66,19 +62,17 @@
 enum rt_action
 {
 	RT_ACT_NONE = 0,
-	RT_ACT_SHELL = 1000,    // the shell: RT_ACT_SHELL_TIMER_* and RT_ACT_SHELL_JOB_DONE, below
-	RT_ACT_CMD = 10000,     // a command: RT_ACT_CMD + its index in the command table (rt_cmd.h)
-	RT_ACT_DOC = 20000,     // document views and edit operations (rt_docview.h, rt_edit.h)
-	RT_ACT_DIFF = 30000,    // the side-by-side diff (rt_diffview.h)
-	RT_ACT_LIST = 35000,    // the file tree, the search panel, the sidebar's tabs (rt_tree.h, rt_searchview.h)
-	RT_ACT_REVIEW = 40000,  // the Review queue, notes and the checkpoint (rt_queue.h, rt_review.h)
-	RT_ACT_EXPLORE = 45000, // Explore and its lenses (rt_explore_view.h)
+	RT_ACT_SHELL = 1000,   // the shell: RT_ACT_SHELL_TIMER_* and RT_ACT_SHELL_JOB_DONE, below
+	RT_ACT_CMD = 10000,    // a command: RT_ACT_CMD + its index in the command table (rt_cmd.h)
+	RT_ACT_DOC = 20000,    // document views and edit operations (rt_docview.h, rt_edit.h)
+	RT_ACT_DIFF = 30000,   // the side-by-side diff (rt_diffview.h)
+	RT_ACT_LIST = 35000,   // the file tree, the search panel, the sidebar's tabs (rt_tree.h, rt_searchview.h)
+	RT_ACT_REVIEW = 40000, // the Review queue, notes and the checkpoint (rt_queue.h, rt_review.h)
 	RT_ACT_HISTORY = 47000,
 	RT_ACT_DIALOG = 50000,  // answers of questions and file dialogs (rt_dialog.h)
 	RT_ACT_ADDRESS = 55000, // the address box and quick open (rt_address.h, rt_quick.h)
 	RT_ACT_CHROME = 60000,  // the title bar, status bar, breadcrumbs and caption (rt_chrome.h)
 	RT_ACT_MENU = 65000,    // menus, right-click menus and popups (rt_menu.h)
-	RT_ACT_LIMIT = 70000,
 };
 
 // The shell's timers and job deliveries.
@@ -89,7 +83,6 @@ enum rt_shell_action
 	RT_ACT_SHELL_TIMER_REVIEW = RT_ACT_SHELL + 3,
 	RT_ACT_SHELL_JOB_DONE = RT_ACT_SHELL + 4,
 	RT_ACT_SHELL_TIMER_CHANGES = RT_ACT_SHELL + 5,
-	RT_ACT_SHELL_TIMER_EXPLORE = RT_ACT_SHELL + 6,
 };
 
 // The documents open now, by slot. A slot is taken by rt_docs_add and given up by rt_docs_remove or by the eviction
@@ -139,7 +132,7 @@ typedef struct rt_app
 	rt_sidebar_state sidebar;
 	rt_tree_state tree;
 	rt_workspace_state workspace;
-	rt_git_state history;
+	rt_git_state git;
 	rt_history_state timeline;
 	rt_disk_state disk;
 	rt_search_state search;
@@ -147,8 +140,6 @@ typedef struct rt_app
 	rt_reviewinputs_state reviewinputs;
 	rt_projects_state projects;
 	rt_cmake_state cmake;
-	rt_deps_state deps;
-	rt_trends_state trends;
 	rt_index_state index;
 	rt_rindex_state rindex;
 	rt_cparse_state symbols;
@@ -157,8 +148,6 @@ typedef struct rt_app
 	rt_review_state review;
 	rt_notes_state notes;
 	rt_checkpoint_state checkpoint;
-	rt_explore_state explore;
-	rt_explore_wire_state explore_wire;
 
 } rt_app;
 

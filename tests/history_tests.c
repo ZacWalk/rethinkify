@@ -162,10 +162,9 @@ static void should_load_history_strip_preamble_and_report_stats(rt_test_run* run
 	rt_jobs_stop(&app->jobs);
 	rt_history_free();
 	rt_workspace_reset();
-	rt_git_reset();
-	dd_arena_free(&app->history.text);
-	app->history.git = (dd_string){0};
-	app->history.located = false;
+	dd_arena_free(&app->git.text);
+	app->git.path = (dd_string){0};
+	app->git.located = false;
 	rt_seams_set(&saved_seams);
 }
 

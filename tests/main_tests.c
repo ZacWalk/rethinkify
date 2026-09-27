@@ -320,6 +320,10 @@ static void should_write_each_shortcut_as_its_keys(rt_test_run* run)
 	                    dd_string_cstr("the About text opens with its name and version"));
 	rt_test_expect_true(run, text_has(text, shortcuts), dd_string_cstr("the shortcuts follow their heading"));
 	rt_test_expect_true(run, text_has(text, chord), dd_string_cstr("a chord is written as its two keys"));
+	rt_test_expect_true(run, text_has(text, "- **ctrl+K ctrl+O** Open Folder\n"),
+	                    dd_string_cstr("a shortcut is followed by its command's name, without the menu's marks"));
+	rt_test_expect_true(run, text_has(text, "- **alt+left** Back\n"),
+	                    dd_string_cstr("a key the system does not name is left out"));
 	rt_test_expect_true(
 		run, text.len >= strlen(tail) && memcmp(text.p + text.len - strlen(tail), tail, strlen(tail)) == 0,
 		dd_string_cstr("the About text ends with its note on Shift"));
@@ -362,8 +366,6 @@ static void should_free_what_the_modules_hold_when_it_stops(rt_test_run* run)
 	{
 		rt_workspace_set_files(listing);
 	}
-	app->sidebar.filter_category = RT_CODE_COUNT;
-	app->sidebar.filter_day = 0;
 	rt_test_expect_true(run, rt_tree_populate() == DD_OK && rt_tree_row_count() == 1,
 	                    dd_string_cstr("the tree has the file's row"));
 

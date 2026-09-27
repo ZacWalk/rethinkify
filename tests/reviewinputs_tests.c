@@ -23,14 +23,37 @@
 #include <stdio.h>
 #include <string.h>
 
-// git prints nothing and exits with 128: no path has a text at the rev, as git reports for a path it does not know
+#define CHECKPOINT_HEAD "0123456789abcdef0123456789abcdef01234567"
+
+typedef struct committed_paths
+{
+	const dd_string* paths;
+	size_t count;
+	size_t runs;
+} committed_paths;
+
+// The paths the fake git says the commits since the checkpoint changed
+static committed_paths fake_committed;
+
+static bool answer_committed(const rt_proc_request* request, int32_t* exit_code)
+{
+	bool names = false;
+	for (size_t i = 0; i < request->args.len; ++i)
+		names = names || dd_string_eq(request->args.p[i], dd_string_cstr("--name-only"));
+	if (!names) return false;
+	++fake_committed.runs;
+	for (size_t i = 0; i < fake_committed.count; ++i) request->on_line(request->ctx, fake_committed.paths[i]);
+	*exit_code = 0;
+	return true;
+}
+
+// No path has a text at the rev: git exits with 128, as it does for a path it does not know
 static dd_status no_text_run(void* ctx, const rt_proc_request* request, dd_arena* scratch, int32_t* exit_code, dd_error* error)
 {
 	(void)ctx;
-	(void)request;
 	(void)scratch;
 	(void)error;
-	*exit_code = 128;
+	if (!answer_committed(request, exit_code)) *exit_code = 128;
 	return DD_OK;
 }
 
@@ -41,7 +64,7 @@ static rt_seams no_git_seams(void)
 	return seams;
 }
 
-// Packs one repository, with its status paths and its committed paths, into input
+// Packs one repository with its status paths into input; with committed paths, HEAD is past the checkpoint
 static dd_status pack_one(const dd_string root, const dd_string* files, const uint32_t* codes, const size_t file_count,
                           const dd_string* committed, const size_t committed_count, rt_input* input)
 {
@@ -49,12 +72,12 @@ static dd_status pack_one(const dd_string root, const dd_string* files, const ui
 	memset(&repo, 0, sizeof repo);
 	repo.name = dd_string_cstr("repo");
 	repo.path = root;
-	repo.rev = dd_string_cstr("HEAD");
+	repo.moved = committed_count != 0;
+	repo.rev = dd_string_cstr(repo.moved ? CHECKPOINT_HEAD : "HEAD");
 	repo.files = files;
 	repo.codes = codes;
 	repo.file_count = file_count;
-	repo.committed = committed;
-	repo.committed_count = committed_count;
+	fake_committed = (committed_paths){committed, committed_count, 0};
 	rt_review_snapshot_draft draft;
 	memset(&draft, 0, sizeof draft);
 	draft.root = root;
@@ -130,8 +153,9 @@ static dd_status fixture_git_run(void* ctx, const rt_proc_request* request, dd_a
 	(void)ctx;
 	(void)scratch;
 	(void)error;
+	if (answer_committed(request, exit_code)) return DD_OK;
 	const dd_string last = request->args.p[request->args.len - 1];
-	if (last.len == 12 && memcmp(last.p, "HEAD:src/a.c", 12) == 0)
+	if (dd_string_eq(last, dd_string_cstr("HEAD:src/a.c")))
 	{
 		request->on_line(request->ctx, dd_string_cstr("one"));
 		request->on_line(request->ctx, dd_string_cstr("two"));
@@ -199,13 +223,13 @@ static void should_collect_a_fixture_repository_as_its_candidate_list(rt_test_ru
 
 	const dd_string files[] = {dd_string_cstr("src/a.c"), dd_string_cstr("src/b.c"), dd_string_cstr("newmod/")};
 	const uint32_t codes[] = {'M', 'A', 'U'};
-	const dd_string committed[] = {dd_string_cstr("src/a.c")};
 	rt_input input;
 	memset(&input, 0, sizeof input);
-	rt_test_expect_true(run, pack_one(root, files, codes, 3, committed, 1, &input) == DD_OK, dd_string_cstr("the snapshot packs"));
+	rt_test_expect_true(run, pack_one(root, files, codes, 3, NULL, 0, &input) == DD_OK, dd_string_cstr("the snapshot packs"));
 	rt_review_inputs out;
 	memset(&out, 0, sizeof out);
 	rt_test_expect_true(run, rt_reviewinputs_collect(input.block, NULL, arena, &out) == DD_OK, dd_string_cstr("the collect runs"));
+	rt_test_expect_equal_size(run, 0, fake_committed.runs, dd_string_cstr("no commit is read while HEAD has not moved"));
 	rt_test_expect_equal_size(run, 5, out.count, dd_string_cstr("the fixture gives five candidates"));
 	if (out.count == 5)
 	{

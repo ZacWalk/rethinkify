@@ -16,11 +16,7 @@
 
 dd_string rt_sys_text(dd_string text);
 dd_string rt_ld_text(dd_string text);
-dd_view_u8 rt_sys_bytes(dd_view_u8 bytes);
-dd_view_u8 rt_ld_bytes(dd_view_u8 bytes);
 dd_slice_u8 rt_sys_storage(dd_slice_u8 storage);
-dd_slice_u8 rt_ld_storage(dd_slice_u8 storage);
-dd_status rt_sys_status(dd_status status);
 dd_status rt_ld_status(dd_status status);
 
 // Copies a failure into to, which may be null, and nothing is copied then.

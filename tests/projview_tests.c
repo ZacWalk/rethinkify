@@ -76,8 +76,6 @@ static void should_open_a_blank_console_only_on_request(rt_test_run* run)
 	const dd_string saved_root = app->flow.root;
 	const rt_view_focus saved_focus = app->flow.focus;
 	const uint32_t saved_invalid = app->flow.invalid;
-	const rt_code_category saved_category = app->sidebar.filter_category;
-	const int32_t saved_day = app->sidebar.filter_day;
 	memset(&app->projects, 0, sizeof app->projects);
 	memset(&app->tree, 0, sizeof app->tree);
 	const rt_seams saved_seams = *rt_seams_get();
@@ -92,8 +90,6 @@ static void should_open_a_blank_console_only_on_request(rt_test_run* run)
 	if (rt_test_expect_true(run, block != NULL, dd_string_cstr("project block created")))
 	{
 		app->flow.root = folder;
-		app->sidebar.filter_category = RT_CODE_COUNT;
-		app->sidebar.filter_day = 0;
 		dd_test* t = rt_test_of(run);
 		DD_EXPECT_OK(t, rt_tree_populate());
 		rt_tree_row_view row = {0};
@@ -144,8 +140,6 @@ static void should_open_a_blank_console_only_on_request(rt_test_run* run)
 	app->flow.root = saved_root;
 	app->flow.focus = saved_focus;
 	app->flow.invalid = saved_invalid;
-	app->sidebar.filter_category = saved_category;
-	app->sidebar.filter_day = saved_day;
 	rt_chrome_set_message((dd_string){0});
 	rt_seams_set(&saved_seams);
 	rt_block_free(block);

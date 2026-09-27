@@ -18,7 +18,8 @@
 
 #include "rt_index.h"
 #include "rt_job.h"
-#include "rt_lex.h"
+
+#include "libdesktop/text/lex.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -53,11 +54,11 @@ typedef struct rt_cparse_state
 	uint64_t asked_revision;
 } rt_cparse_state;
 
-// Parses text, the C or C++ source of file (its position in the list), into out. Names are interned in names, the caller's table,
-// which the parse extends. Temporary storage comes from scratch, and the symbols and includes are copied into store. on_ident,
-// when not null, is called with each identifier the parse reads that is no keyword (the reverse index's identifiers).
-dd_status rt_cparse_file(dd_string text, uint32_t file, rt_names* names, rt_ident_fn on_ident, void* ident_ctx,
-                         dd_arena* scratch, dd_arena* store, rt_parsed_file* out);
+// Parses text, the source of file (its position in the list), into out. language is TXT_LANG_C or TXT_LANG_CPP. Names are
+// interned in names, the caller's table, which the parse extends. Temporary storage comes from scratch, and the symbols and
+// includes are copied into store.
+dd_status rt_cparse_file(dd_string text, txt_language language, uint32_t file, rt_names* names, dd_arena* scratch,
+                         dd_arena* store, rt_parsed_file* out);
 
 // Starts RT_JOB_SYMBOLS over copies of the active document and of every modified document. The newest result is both the symbols
 // panel's source and the overlay of unsaved documents that rt_index's queries consult first, so one job serves both.

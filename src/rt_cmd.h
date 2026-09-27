@@ -57,7 +57,10 @@ typedef enum rt_cmd_index
 	RT_CMD_EDIT_CALC_SELECTION,
 	RT_CMD_EDIT_SPELL_CHECK,
 	RT_CMD_VIEW_WORD_WRAP,
-	RT_CMD_VIEW_NAVIGATE_MODE,
+	RT_CMD_VIEW_READ_MODE,
+	RT_CMD_VIEW_CHANGES_MARKERS,
+	RT_CMD_VIEW_CHANGES_INLINE,
+	RT_CMD_VIEW_CHANGES_SIDE_BY_SIDE,
 	RT_CMD_VIEW_REFRESH_FOLDER,
 	RT_CMD_VIEW_NEXT_RESULT,
 	RT_CMD_VIEW_PREV_RESULT,
@@ -74,12 +77,9 @@ typedef enum rt_cmd_index
 	RT_CMD_APP_ABOUT,
 	RT_CMD_REVIEW_CHECKPOINT,
 	RT_CMD_REVIEW_CLEAR_CHECKPOINT,
-	RT_CMD_REVIEW_NEXT_FINDING,
-	RT_CMD_REVIEW_PREVIOUS_FINDING,
 	RT_CMD_REVIEW_MARK_REVIEWED,
 	RT_CMD_REVIEW_ADD_NOTE,
 	RT_CMD_REVIEW_COPY_PROMPT,
-	RT_CMD_REVIEW_CHECK_DEPENDENCIES_ONLINE,
 	RT_CMD_PROJECT_CONSOLE,
 	RT_CMD_NAV_GO_TO_DEFINITION,
 	RT_CMD_NAV_FIND_REFERENCES,
@@ -106,7 +106,7 @@ typedef enum rt_cmd_index
 
 enum
 {
-	RT_CMD_COUNT = 70,
+	RT_CMD_COUNT = RT_CMD_FILE_OPEN_RECENT + 1,
 	// The id of the command at index i is RT_CMD_ID_BASE + i, unless it is one of ui's own (rt_cmd_id).
 	RT_CMD_ID_BASE = 1,
 };
@@ -124,9 +124,6 @@ const ui_command* rt_cmd_table(size_t* count);
 // The command's id, as command_name gives it (for example "file_open_folder"), or empty when index is out of range.
 dd_string rt_cmd_name(uint32_t index);
 
-// The icon the command's button and menu row show.
-rt_icon rt_cmd_icon(uint32_t index);
-
 // The id the command at index runs by (UI_EV_COMMAND's id), or 0 when index is out of range.
 uint32_t rt_cmd_id(uint32_t index);
 
@@ -135,8 +132,6 @@ bool rt_cmd_index_of(uint32_t id, uint32_t* index);
 
 // Whether the command at index is enabled, and checked, as the last rt_cmd_refresh wrote it.
 bool rt_cmd_enabled(uint32_t index);
-bool rt_cmd_checked(uint32_t index);
-
 // The state array the tables give ui (ui_app_def.command_states): RT_CMD_COUNT bytes, in the table's order.
 uint8_t* rt_cmd_states(void);
 
@@ -153,7 +148,8 @@ bool rt_cmd_run(uint32_t index);
 // Runs the command whose id is id (UI_EV_COMMAND), as rt_cmd_run. False when id is none of the table's.
 bool rt_cmd_run_id(uint32_t id);
 
-// Why the agent needs the tier the command's row names, or empty for a command any session may run.
-dd_string rt_cmd_tier_reason(uint32_t index);
+// Runs the command at index through the window, chosen in a list as `via` (ui_via) says: once the callback running
+// returns, and not at all when an agent's session lacks the command's tier. False when it is dimmed or refused.
+bool rt_cmd_choose(uint32_t index, uint16_t via);
 
 #endif

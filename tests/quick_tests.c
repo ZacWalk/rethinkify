@@ -16,6 +16,7 @@
 #include "rt_alloc.h"
 #include "rt_app.h"
 #include "rt_cmd.h"
+#include "rt_doc.h"
 #include "rt_path.h"
 #include "rt_workspace.h"
 
@@ -79,6 +80,28 @@ static size_t count_labelled(const rt_quick_row* rows, size_t count, dd_string l
 	for (size_t i = 0; i < count; ++i)
 		if (dd_string_eq(rt_quick_text(rows[i].label), label)) ++found;
 	return found;
+}
+
+// A command run lately does not hide a better match: "go to line" is Go to Line, whatever was run last.
+static void should_rank_commands_by_the_match_before_the_last_use(rt_test_run* run)
+{
+	rt_app* app = rt_state();
+	const rt_cmd_state saved = app->cmd;
+	for (uint32_t i = 0; i < RT_CMD_COUNT; ++i) app->cmd.states[i] = 0;
+	(void)rt_text_list_init(&app->session.recent_commands, 4);
+	(void)rt_text_list_push(&app->session.recent_commands, dd_string_cstr("Go: Go to Symbol in File..."));
+	size_t count = 0;
+	(void)rt_quick_query(RT_PREFIX_COMMAND, dd_string_cstr("go to line"), (dd_string){0}, 1);
+	const rt_quick_row* rows = rt_quick_rows(&count);
+	rt_test_expect_true(run, count > 0 && rows[0].target == RT_CMD_NAV_GO_TO_LINE,
+	                    dd_string_cstr("the best match comes first"));
+	(void)rt_quick_query(RT_PREFIX_COMMAND, (dd_string){0}, (dd_string){0}, 2);
+	rows = rt_quick_rows(&count);
+	rt_test_expect_true(run, count > 0 && rows[0].target == RT_CMD_NAV_GO_TO_SYMBOL,
+	                    dd_string_cstr("with nothing typed the last one run comes first"));
+	rt_text_list_free(&app->session.recent_commands);
+	app->cmd = saved;
+	rt_quick_free();
 }
 
 // The palette lists the menus' commands under the titles the menus give them, with their keys at the right, and leaves out a
@@ -336,9 +359,94 @@ static void should_catalog_a_new_listing_at_an_old_address_case(dd_test* t)
 	rt_test_case(t, should_catalog_a_new_listing_at_an_old_address);
 }
 
+static dd_string selected_label(void)
+{
+	size_t count = 0;
+	const rt_quick_row* rows = rt_quick_rows(&count);
+	uint32_t query = 0;
+	int32_t selected = -1;
+	dd_string message = {0};
+	rt_quick_answer_info(&query, &selected, &message);
+	return selected >= 0 && (size_t)selected < count ? rt_quick_text(rows[selected].label) : (dd_string){0};
+}
+
+// A breadcrumb's folder opens on the entry that leads to the document, and a recent file that is gone is not offered.
+static void should_open_a_folder_on_the_document_and_skip_deleted_recents(rt_test_run* run)
+{
+	rt_app* app = rt_state();
+	const dd_string saved_root = app->flow.root;
+	const rt_docs saved_docs = app->docs;
+	const rt_text_list saved_recent = app->session.recent_files;
+	app->docs = (rt_docs){.active = RT_RESIDENT_DOCUMENTS};
+	const rt_workspace_entry entries[] = {
+		{.path = DD_STR("doc"), .name = DD_STR("doc"), .repo = RT_WORKSPACE_NO_REPO, .flags = RT_WORKSPACE_ENTRY_FOLDER},
+		{.path = DD_STR("src"),
+		 .name = DD_STR("src"),
+		 .repo = RT_WORKSPACE_NO_REPO,
+		 .flags = RT_WORKSPACE_ENTRY_FOLDER,
+		 .below = 2},
+		{.path = DD_STR("src/a.c"), .name = DD_STR("a.c"), .repo = RT_WORKSPACE_NO_REPO},
+		{.path = DD_STR("src/b.c"), .name = DD_STR("b.c"), .repo = RT_WORKSPACE_NO_REPO},
+	};
+	dd_arena* arena = rt_test_arena(run);
+	dd_string root = {0};
+	dd_string src = {0};
+	dd_string path = {0};
+	dd_string kept = {0};
+	dd_string gone = {0};
+	const bool made = rt_test_file(run, dd_string_cstr("kept.txt"), &kept) &&
+	                  rt_test_file(run, dd_string_cstr("gone.txt"), &gone) &&
+	                  rt_test_write_file(run, kept, dd_view_u8_make((const uint8_t*)"x", 1));
+	root = rt_path_parent(kept);
+	const dd_block* listing = NULL;
+	rt_doc* doc = NULL;
+	if (rt_test_expect_true(run,
+	                        made && rt_path_join(arena, root, dd_string_cstr("src"), &src) == DD_OK &&
+	                            rt_path_join(arena, src, dd_string_cstr("b.c"), &path) == DD_OK &&
+	                            rt_doc_new(path, &doc) == DD_OK && rt_text_list_init(&app->session.recent_files, 4) == DD_OK,
+	                        dd_string_cstr("the files are made")) &&
+	    set_listing(run, entries, sizeof entries / sizeof entries[0], &listing))
+	{
+		app->flow.root = root;
+		rt_doc_free(rt_docs_add(&app->docs, doc));
+		(void)rt_quick_query(RT_PREFIX_FOLDER_PICK, (dd_string){0}, root, 1);
+		rt_test_expect_equal_string(run, dd_string_cstr("src"), selected_label(), dd_string_cstr("the folder above it"));
+		(void)rt_quick_query(RT_PREFIX_FOLDER_PICK, (dd_string){0}, src, 2);
+		rt_test_expect_equal_string(run, dd_string_cstr("b.c"), selected_label(), dd_string_cstr("the document itself"));
+
+		(void)rt_text_list_append(&app->session.recent_files, kept);
+		(void)rt_text_list_append(&app->session.recent_files, gone);
+		(void)rt_quick_query(RT_PREFIX_FILE, (dd_string){0}, (dd_string){0}, 3);
+		size_t count = 0;
+		const rt_quick_row* rows = rt_quick_rows(&count);
+		rt_test_expect_true(run, count_labelled(rows, count, dd_string_cstr("kept.txt")) == 1,
+		                    dd_string_cstr("a recent file is offered"));
+		rt_test_expect_true(run, count_labelled(rows, count, dd_string_cstr("gone.txt")) == 0,
+		                    dd_string_cstr("a deleted one is not"));
+		rt_doc_free(rt_docs_remove(&app->docs, doc));
+	}
+	else rt_doc_free(doc);
+	rt_text_list_free(&app->session.recent_files);
+	app->session.recent_files = saved_recent;
+	rt_workspace_set_files(NULL);
+	app->flow.root = saved_root;
+	app->docs = saved_docs;
+	rt_quick_free();
+}
+
+static void should_open_a_folder_on_the_document_and_skip_deleted_recents_case(dd_test* t)
+{
+	rt_test_case(t, should_open_a_folder_on_the_document_and_skip_deleted_recents);
+}
+
 static void should_store_the_parent_folder_on_the_up_row_case(dd_test* t)
 {
 	rt_test_case(t, should_store_the_parent_folder_on_the_up_row);
+}
+
+static void should_rank_commands_by_the_match_before_the_last_use_case(dd_test* t)
+{
+	rt_test_case(t, should_rank_commands_by_the_match_before_the_last_use);
 }
 
 static void should_list_the_menu_commands_in_the_palette_case(dd_test* t)
@@ -347,7 +455,10 @@ static void should_list_the_menu_commands_in_the_palette_case(dd_test* t)
 }
 
 static const dd_test_case cases[] = {
+	{"should_open_a_folder_on_the_document_and_skip_deleted_recents", should_open_a_folder_on_the_document_and_skip_deleted_recents_case},
 	{"should_find_text_in_lines_and_step_through_it", should_find_text_in_lines_and_step_through_it_case},
+	{"should_rank_commands_by_the_match_before_the_last_use",
+	 should_rank_commands_by_the_match_before_the_last_use_case},
 	{"should_list_the_menu_commands_in_the_palette", should_list_the_menu_commands_in_the_palette_case},
 	{"should_find_files_by_name_in_their_folders", should_find_files_by_name_in_their_folders_case},
 	{"should_catalog_a_new_listing_at_an_old_address", should_catalog_a_new_listing_at_an_old_address_case},

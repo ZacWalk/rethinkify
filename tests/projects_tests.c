@@ -801,12 +801,12 @@ static void should_not_show_the_projects_of_a_closed_folder(rt_test_run* run)
 		app->workspace.root = fx.base;
 		const bool queued = rt_projects_detect() == DD_OK;
 		app->workspace.root = ld_string_make(NULL, 0);
-		rt_test_expect_true(run, queued && rt_projects_detect() == DD_OK && rt_projects_newest_block() == NULL,
+		rt_test_expect_true(run, queued && rt_projects_detect() == DD_OK && rt_state()->projects.block == NULL,
 		                    lit("the folder is detected, and closing it clears its projects"));
 		const bool arrived = sys_event_wait(&delivered, 5000) == DD_OK;
 		rt_test_expect_true(run, arrived, lit("the detection delivers"));
 		if (arrived) rt_on_job_done(RT_JOB_PROJECTS);
-		rt_test_expect_true(run, rt_projects_newest_block() == NULL,
+		rt_test_expect_true(run, rt_state()->projects.block == NULL,
 		                    lit("the closed folder's projects do not come back"));
 		rt_jobs_stop(&app->jobs);
 	}

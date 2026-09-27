@@ -6,8 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Owner: WP4. The Files tab's folder tree (view_list_files.h) as the sidebar's stock UI_LIST (UI_LIST_TREE, RT_SIDE_FILES): its rows,
-// its category and day filters, and the file operations the tree
-// offers. The rows are rebuilt by rt_tree_populate from the workspace's listing; the tree keeps the key of the row chosen,
+// and the file operations the tree offers. The rows are rebuilt by rt_tree_populate from the workspace's listing; the tree keeps the key of the row chosen,
 // a hash of its path, which a rebuild keeps.
 
 #ifndef RT_TREE_H

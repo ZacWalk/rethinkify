@@ -6,7 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // The command-line cases: the words the arguments make, the path a window opens on, the agent sessions the arguments
-// name, the audit options and the lines /spell prints. Each reads its arguments only, and no case runs a console mode.
+// name, the lines /spell prints. Each reads its arguments only, and no case runs a console mode.
 
 #include "rt_cli.h"
 
@@ -15,36 +15,6 @@
 
 #include <stdbool.h>
 #include <stddef.h>
-
-static void should_keep_the_spaces_of_a_quoted_word(rt_test_run* run)
-{
-	const dd_string args[] = {dd_string_cstr("rethinkify"), dd_string_cstr("/since:last week")};
-	const rt_cli_audit_options options = rt_cli_audit_options_of(dd_view_string_make(args, 2));
-	rt_test_expect_equal_string(run, dd_string_cstr("last week"), options.since,
-	                            dd_string_cstr("the since date keeps its spaces"));
-}
-
-static void should_read_commits_and_default_to_thirty(rt_test_run* run)
-{
-	const dd_string args[] = {dd_string_cstr("rethinkify"), dd_string_cstr("/audit"), dd_string_cstr("/commits:5"),
-	                          dd_string_cstr("--since:2024-06-01")};
-	const rt_cli_audit_options read = rt_cli_audit_options_of(dd_view_string_make(args, 4));
-	if (!rt_test_expect_equal_size(run, 5, read.commits, dd_string_cstr("the commits read")))
-	{
-		return;
-	}
-	if (!rt_test_expect_equal_string(run, dd_string_cstr("2024-06-01"), read.since,
-	                                 dd_string_cstr("the since date read")))
-	{
-		return;
-	}
-
-	const dd_string none[] = {dd_string_cstr("rethinkify"), dd_string_cstr("/commits:0"),
-	                          dd_string_cstr("/commits:many")};
-	const rt_cli_audit_options defaults = rt_cli_audit_options_of(dd_view_string_make(none, 3));
-	rt_test_expect_equal_size(run, 30, defaults.commits,
-	                          dd_string_cstr("thirty commits when none is a number above zero"));
-}
 
 static void should_take_the_last_plain_argument_as_the_path(rt_test_run* run)
 {
@@ -102,7 +72,7 @@ static void should_name_an_agent_session_for_mcp_and_tool_only(rt_test_run* run)
 static void should_not_take_a_switch_as_the_path(rt_test_run* run)
 {
 	const dd_string args[] = {dd_string_cstr("rethinkify"), dd_string_cstr("-mcp"), dd_string_cstr("/test"),
-	                          dd_string_cstr("--spell:word"), dd_string_cstr("/commits:5")};
+	                          dd_string_cstr("--spell:word"), dd_string_cstr("/projects:folder")};
 	dd_string path = {NULL, 0};
 	rt_test_expect_true(run, !rt_cli_path_argument(dd_view_string_make(args, 5), &path),
 	                    dd_string_cstr("switches and modes name no path"));
@@ -192,16 +162,6 @@ static void should_say_there_is_no_checker_instance_without_a_table(rt_test_run*
 	                            text, dd_string_cstr("the lines of an unavailable checker"));
 }
 
-static void should_keep_the_spaces_of_a_quoted_word_case(dd_test* t)
-{
-	rt_test_case(t, should_keep_the_spaces_of_a_quoted_word);
-}
-
-static void should_read_commits_and_default_to_thirty_case(dd_test* t)
-{
-	rt_test_case(t, should_read_commits_and_default_to_thirty);
-}
-
 static void should_take_the_last_plain_argument_as_the_path_case(dd_test* t)
 {
 	rt_test_case(t, should_take_the_last_plain_argument_as_the_path);
@@ -243,8 +203,6 @@ static void should_say_there_is_no_checker_instance_without_a_table_case(dd_test
 }
 
 static const dd_test_case cases[] = {
-	{"should_keep_the_spaces_of_a_quoted_word", should_keep_the_spaces_of_a_quoted_word_case},
-	{"should_read_commits_and_default_to_thirty", should_read_commits_and_default_to_thirty_case},
 	{"should_take_the_last_plain_argument_as_the_path", should_take_the_last_plain_argument_as_the_path_case},
 	{"should_read_dot_as_the_current_folder", should_read_dot_as_the_current_folder_case},
 	{"should_name_an_agent_session_for_mcp_and_tool_only", should_name_an_agent_session_for_mcp_and_tool_only_case},

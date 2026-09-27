@@ -288,6 +288,36 @@ static void should_reuse_a_complete_current_prefix(rt_test_run* run)
 	reset_workspace(invalid);
 }
 
+static void should_search_utf16_text(rt_test_run* run)
+{
+	static const uint8_t le[] = {0xFF, 0xFE, 'a', 0, '\r', 0, '\n', 0, 'x', 0, 0xE9, 0, 'f', 0, 'o', 0, 'o', 0};
+	static const uint8_t be[] = {0xFE, 0xFF, 0, 'f', 0, 'o', 0, 'o', 0, '\n'};
+	reset_search();
+	const uint32_t invalid = rt_state()->flow.invalid;
+	dd_string first = {0};
+	dd_string second = {0};
+	search_jobs sj;
+	if (rt_test_file(run, dd_string_cstr("little.rc"), &first) &&
+	    rt_test_file(run, dd_string_cstr("large.rc"), &second) &&
+	    rt_test_write_file(run, first, dd_view_u8_make(le, sizeof le)) &&
+	    rt_test_write_file(run, second, dd_view_u8_make(be, sizeof be)) && list_files(run, first, second) &&
+	    jobs_start(&sj, run))
+	{
+		if (search_now(&sj, run, "foo"))
+		{
+			rt_test_expect_equal_size(run, 2, rt_search_count(), dd_string_cstr("both byte orders are searched"));
+			rt_search_hit hit;
+			if (rt_search_at(0, &hit))
+			{
+				rt_test_expect_equal_size(run, 1, hit.line, dd_string_cstr("the line is counted in the decoded text"));
+				rt_test_expect_equal_size(run, 3, hit.column, dd_string_cstr("the column is a UTF-8 byte"));
+			}
+		}
+		jobs_stop(&sj);
+	}
+	reset_workspace(invalid);
+}
+
 static void should_search_an_edited_document_again_when_the_query_grows(rt_test_run* run)
 {
 	reset_search();
@@ -473,6 +503,56 @@ static void should_distinguish_text_word_and_refs_modes(rt_test_run* run)
 	reset_workspace(invalid);
 }
 
+// Enough files for several rounds of the pool's batches: the hits come in file order, on the lines their line ends give.
+static void should_answer_many_files_in_order(rt_test_run* run)
+{
+	enum
+	{
+		FILES = 300
+	};
+	reset_search();
+	const uint32_t invalid = rt_state()->flow.invalid;
+	rt_workspace_entry* entries = dd_arena_array(rt_test_arena(run), FILES, sizeof *entries,
+	                                             _Alignof(rt_workspace_entry));
+	bool written = rt_test_expect_true(run, entries != NULL, dd_string_cstr("the entries are made"));
+	for (size_t i = 0; i < FILES && written; ++i)
+	{
+		char name[32];
+		snprintf(name, sizeof name, "many-%03zu.txt", i);
+		memset(&entries[i], 0, sizeof entries[i]);
+		written = write_file(run, name, i % 3 == 0 ? "a quiz\r\nqui\n\n  Quiz, QUIZ" : "qui z\n", &entries[i].path);
+		entries[i].name = entries[i].path;
+		entries[i].repo = RT_WORKSPACE_NO_REPO;
+	}
+	const dd_block* listing = NULL;
+	search_jobs sj;
+	if (written && rt_workspace_pack_listing(entries, FILES, &listing) == DD_OK && jobs_start(&sj, run))
+	{
+		rt_workspace_set_files(listing);
+		if (search_now(&sj, run, "qUiz"))
+		{
+			static const uint32_t lines[] = {0, 3, 3};
+			static const uint32_t columns[] = {2, 2, 8};
+			rt_test_expect_equal_size(run, FILES, rt_search_count(), dd_string_cstr("three hits in every third file"));
+			bool same = true;
+			for (size_t i = 0; i < FILES && same; ++i)
+			{
+				rt_search_hit hit;
+				same = rt_search_at(i, &hit) && hit.line == lines[i % 3] && hit.column == columns[i % 3] &&
+				       dd_string_eq(rt_search_file_path(hit.file), entries[i / 3 * 3].path);
+			}
+			rt_test_expect_true(run, same, dd_string_cstr("the hits are in file, line and column order"));
+		}
+		jobs_stop(&sj);
+	}
+	reset_workspace(invalid);
+}
+
+static void should_answer_many_files_in_order_case(dd_test* t)
+{
+	rt_test_case(t, should_answer_many_files_in_order);
+}
+
 static void should_have_no_results_before_a_search_answers_case(dd_test* t)
 {
 	rt_test_case(t, should_have_no_results_before_a_search_answers);
@@ -491,6 +571,11 @@ static void should_search_past_a_capped_prefix_case(dd_test* t)
 static void should_reuse_a_complete_current_prefix_case(dd_test* t)
 {
 	rt_test_case(t, should_reuse_a_complete_current_prefix);
+}
+
+static void should_search_utf16_text_case(dd_test* t)
+{
+	rt_test_case(t, should_search_utf16_text);
 }
 
 static void should_search_an_edited_document_again_when_the_query_grows_case(dd_test* t)
@@ -528,6 +613,7 @@ static const dd_test_case cases[] = {
 	{"should_clear_the_results_when_the_query_is_empty", should_clear_the_results_when_the_query_is_empty_case},
 	{"should_search_past_a_capped_prefix", should_search_past_a_capped_prefix_case},
 	{"should_reuse_a_complete_current_prefix", should_reuse_a_complete_current_prefix_case},
+	{"should_search_utf16_text", should_search_utf16_text_case},
 	{"should_search_an_edited_document_again_when_the_query_grows",
      should_search_an_edited_document_again_when_the_query_grows_case},
 	{"should_search_a_file_again_when_it_changes_on_disk", should_search_a_file_again_when_it_changes_on_disk_case},
@@ -535,6 +621,7 @@ static const dd_test_case cases[] = {
 	{"should_search_again_when_a_search_is_refused", should_search_again_when_a_search_is_refused_case},
 	{"should_hold_no_more_text_however_long_the_box_is_typed_in",
      should_hold_no_more_text_however_long_the_box_is_typed_in_case},
+	{"should_answer_many_files_in_order", should_answer_many_files_in_order_case},
 	{"should_distinguish_text_word_and_refs_modes", should_distinguish_text_word_and_refs_modes_case},
 };
 

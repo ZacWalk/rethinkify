@@ -15,7 +15,7 @@
 #include "rt_diff.h"
 #include "rt_diffview.h"
 #include "rt_doc.h"
-#include "rt_explore.h"
+#include "rt_docview.h"
 #include "rt_flow.h"
 #include "rt_git.h"
 #include "rt_path.h"
@@ -158,13 +158,14 @@ dd_status rt_changes_pack_input(const rt_changes_input* in, const dd_block** out
 	return *out != NULL ? DD_OK : DD_NO_MEMORY;
 }
 
-// The output of git show, a line at a time, as one text: each line followed by its line feed. The text is the newest
-// allocation of its arena while the process runs, so it grows in place; the process has its own arena.
+// The output of git show, a line at a time, as one text: each line followed by its line feed. The buffer doubles, as a text
+// past the arena's chunk is copied each time it grows.
 typedef struct git_output
 {
 	dd_arena* arena;
 	uint8_t* text;
 	size_t len;
+	size_t cap;
 	bool failed;
 } git_output;
 
@@ -173,15 +174,21 @@ static void on_git_line(void* ctx, dd_string line)
 	git_output* out = ctx;
 	if (out->failed) return;
 	const size_t need = out->len + line.len + 1;
-	uint8_t* grown = dd_arena_grow(out->arena, out->text, out->len, need, 1);
-	if (grown == NULL)
+	if (need > out->cap)
 	{
-		out->failed = true;
-		return;
+		size_t cap = out->cap == 0 ? 4096 : out->cap;
+		while (cap < need) cap *= 2;
+		uint8_t* grown = dd_arena_grow(out->arena, out->text, out->cap, cap, 1);
+		if (grown == NULL)
+		{
+			out->failed = true;
+			return;
+		}
+		out->text = grown;
+		out->cap = cap;
 	}
-	if (line.len != 0) memcpy(grown + out->len, line.p, line.len);
-	grown[need - 1] = '\n';
-	out->text = grown;
+	if (line.len != 0) memcpy(out->text + out->len, line.p, line.len);
+	out->text[need - 1] = '\n';
 	out->len = need;
 }
 
@@ -213,7 +220,7 @@ static dd_string baseline_of(dd_arena* scratch, dd_arena* proc, const dd_block* 
 		*flags |= RT_CHANGES_GIT_FAILED;
 		return empty;
 	}
-	git_output output = {scratch, NULL, 0, false};
+	git_output output = {scratch, NULL, 0, 0, false};
 	rt_proc_request request;
 	memset(&request, 0, sizeof request);
 	request.program = dd_block_string(input, req->git);
@@ -333,7 +340,6 @@ static void ensure_arenas(rt_changes_state* c)
 static void set_path(rt_changes_state* c, dd_string path)
 {
 	if (rt_path_compare(c->path, path) == 0) return;
-	c->reveal_pending = false;
 	dd_arena_restore(&c->text, c->text_mark);
 	c->path = dd_arena_string(&c->text, path);
 }
@@ -486,13 +492,13 @@ static void sync_layout(rt_app* app)
 	if (!c->automatic) return;
 	const bool show = app->settings.navigate && !app->settings.diff_markers && app->diff.change_count != 0;
 	if (show == c->shown) return;
+	const int32_t line = rt_docview_current_line(); // of the source, before the changes replace it
 	c->shown = show;
 	if (show)
 	{
 		describe(app, (const rt_changes_model*)c->model.block);
 		if (app->flow.focus == RT_FOCUS_TEXT) rt_flow_set_focus(RT_FOCUS_DIFF);
-		rt_doc* doc = rt_docs_active(&app->docs);
-		if (doc != NULL) rt_diffview_reveal(txt_buffer_cursor(rt_doc_buffer(doc)).y);
+		if (line >= 0) rt_diffview_reveal(line);
 	}
 	else
 	{
@@ -506,6 +512,10 @@ static void show_model(rt_app* app, const dd_block* result)
 {
 	rt_changes_state* c = &app->changes;
 	const rt_changes_model* m = (const rt_changes_model*)result;
+	const rt_changes_model* old = rt_changes_current();
+	const bool again = c->shown && old != NULL &&
+	                   rt_path_compare(dd_block_string(&old->block, old->path), dd_block_string(result, m->path)) == 0;
+	if (again) rt_diffview_keep();
 	clear_model(app);
 	rt_input_init(&c->model, result);
 	size_t count = 0;
@@ -513,8 +523,7 @@ static void show_model(rt_app* app, const dd_block* result)
 	app->diff.rows.p = rows;
 	app->diff.rows.len = count;
 	app->diff.change_count = m->change_count;
-	app->diff.current_change = RT_DIFF_NO_CHANGE;
-	app->diff.cursor_row = RT_DIFF_NO_CHANGE;
+	if (again) rt_diffview_restore();
 	if (c->automatic)
 	{
 		const bool was_shown = c->shown;
@@ -522,11 +531,6 @@ static void show_model(rt_app* app, const dd_block* result)
 		if ((was_shown && c->shown) || (m->flags & RT_CHANGES_GIT_FAILED) != 0) describe(app, m);
 	}
 	else describe(app, m);
-	if (c->reveal_pending && rt_path_compare(dd_block_string(result, m->path), c->path) == 0)
-	{
-		c->reveal_pending = false;
-		rt_diffview_reveal(c->reveal_line);
-	}
 	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_STATUS);
 }
 
@@ -710,12 +714,21 @@ void rt_changes_sync_document(void)
 	}
 	c->revision = revision;
 	c->generation = 0;
-	clear_model(app);
-	sync_layout(app);
+	// Changes being read stay until the newer ones replace them, rather than the source showing in between.
+	const bool reading = same && c->shown && app->settings.navigate;
+	if (!reading)
+	{
+		clear_model(app);
+		sync_layout(app);
+	}
 	stop_timer(c);
 	// Coalesce typing, including undo, before packing the text and reading HEAD again.
 	if (same && !app->settings.navigate) rt_ui_timer_arm(&c->timer, RT_ACT_SHELL_TIMER_CHANGES, 200);
-	if (!c->timer) (void)rt_changes_refresh();
+	if (!c->timer && rt_changes_refresh() != DD_OK && reading)
+	{
+		clear_model(app);
+		sync_layout(app);
+	}
 }
 
 void rt_changes_set_markers(bool markers)
@@ -725,6 +738,59 @@ void rt_changes_set_markers(bool markers)
 	if (markers && !app->changes.automatic) rt_changes_close();
 	sync_layout(app);
 	rt_flow_invalidate(RT_INVALID_STATUS | RT_INVALID_DOCUMENT);
+}
+
+rt_changes_layout_id rt_changes_layout(void)
+{
+	const rt_app* app = rt_state();
+	if (app->settings.diff_markers && !app->changes.shown) return RT_CHANGES_MARKERS;
+	return app->settings.inline_diff ? RT_CHANGES_INLINE : RT_CHANGES_SIDE_BY_SIDE;
+}
+
+// Says why a layout just chosen leaves the source showing. A file still being compared says so itself when it is done.
+static void explain_no_changes(rt_app* app)
+{
+	rt_changes_state* c = &app->changes;
+	const rt_doc* doc = rt_docs_active(&app->docs);
+	if (c->shown || doc == NULL) return;
+	const rt_encoding encoding = rt_doc_encoding(doc);
+	const char* why = NULL;
+	if (encoding == RT_ENC_UTF16LE || encoding == RT_ENC_UTF16BE)
+		why = " is UTF-16 text, so its changes are not shown here.";
+	else if (c->automatic && !c->pending && !c->timer && c->model.block != NULL) why = " has no changes to show.";
+	if (why == NULL) return;
+	ensure_arenas(c);
+	const dd_arena_mark mark = dd_arena_save(&c->build);
+	const dd_string name = rt_path_leaf(rt_doc_path(doc));
+	ld_string_buf b = ld_string_buf_make(dd_arena_bytes(&c->build, name.len + 64));
+	ld_string_buf_add(&b, name);
+	ld_string_buf_add(&b, dd_string_cstr(why));
+	rt_chrome_set_message(ld_string_buf_text(&b));
+	dd_arena_restore(&c->build, mark);
+}
+
+void rt_changes_set_layout(rt_changes_layout_id layout)
+{
+	rt_app* app = rt_state();
+	const bool markers = layout == RT_CHANGES_MARKERS;
+	if (!markers)
+	{
+		app->settings.inline_diff = layout == RT_CHANGES_INLINE;
+		if (!app->settings.navigate) rt_flow_set_navigating(true);
+	}
+	rt_changes_set_markers(markers);
+	if (markers) rt_chrome_set_message((dd_string){0});
+	else explain_no_changes(app);
+}
+
+bool rt_changes_layout_available(void)
+{
+	rt_app* app = rt_state();
+	if (app->timeline.shown) return false;
+	if (app->changes.shown) return true;
+	rt_doc* doc = rt_docs_active(&app->docs);
+	return doc != NULL && app->flow.changes_folder.len == 0 && app->flow.mode.content != RT_VIEW_HEX &&
+	       (rt_changes_can_show_git(rt_doc_path(doc)) || txt_buffer_is_modified(rt_doc_buffer(doc)));
 }
 
 static void show_path(rt_app* app, dd_string path, bool against_disk)
@@ -741,7 +807,6 @@ static void show_path(rt_app* app, dd_string path, bool against_disk)
 		clear_model(app);
 		c->generation = 0;
 		c->pending = false;
-		c->reveal_pending = false;
 		rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_STATUS);
 	}
 	c->shown = true;
@@ -768,8 +833,6 @@ dd_status rt_changes_show(dd_string path, bool against_disk)
 		return rt_changes_refresh();
 	}
 
-	// Changes against HEAD: the Explore view gives way, as C++ show_changes does
-	if (rt_explore_shown()) rt_explore_toggle();
 	if (!rt_changes_can_show_git(path))
 	{
 		rt_chrome_set_message(dd_string_cstr("Only a file in a git repository has changes to show."));
@@ -854,23 +917,8 @@ bool rt_changes_step(bool forward)
 		                                        &starts_count);
 		if (starts != NULL && d->current_change < starts_count) d->cursor_row = starts[d->current_change];
 	}
-	rt_flow_invalidate(RT_INVALID_DOCUMENT);
+	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_TITLE);
 	return true;
-}
-
-void rt_changes_reveal(int32_t line)
-{
-	rt_changes_state* c = &rt_state()->changes;
-	if (!c->shown) return;
-	const rt_changes_model* m = rt_changes_current();
-	if (m != NULL && rt_path_compare(dd_block_string(&m->block, m->path), c->path) == 0)
-	{
-		c->reveal_pending = false;
-		rt_diffview_reveal(line);
-		return;
-	}
-	c->reveal_pending = true;
-	c->reveal_line = line;
 }
 
 void rt_changes_close(void)

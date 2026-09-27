@@ -61,8 +61,6 @@ static void should_keep_every_binding_unique(rt_test_run* run)
 		uint32_t index;
 		uint32_t key;
 	} named[] = {
-		{RT_CMD_REVIEW_NEXT_FINDING, UI_KEY_F1 + 7},
-		{RT_CMD_REVIEW_PREVIOUS_FINDING, UI_MOD_SHIFT | ((uint32_t)UI_KEY_F1 + 7u)},
 		{RT_CMD_REVIEW_ADD_NOTE, UI_MOD_CTRL | UI_MOD_SHIFT | 'N'},
 		{RT_CMD_VIEW_NEXT_RESULT, UI_KEY_F1 + 2},
 		{RT_CMD_VIEW_REFRESH_FOLDER, UI_MOD_CTRL | UI_MOD_SHIFT | 'R'},

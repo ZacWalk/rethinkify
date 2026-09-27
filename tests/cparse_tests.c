@@ -13,6 +13,7 @@
 
 #include "rt_app.h"
 #include "rt_doc.h"
+#include "rt_quick.h"
 #include "rt_seams.h"
 #include "rt_test_support.h"
 
@@ -35,7 +36,7 @@ static size_t find_text(const dd_string text, const dd_string needle)
 static bool parse_text(rt_test_run* run, const dd_string src, rt_names* names, rt_parsed_file* out)
 {
 	dd_arena* arena = rt_test_arena(run);
-	const bool ok = rt_names_init(names, arena) == DD_OK && rt_cparse_file(src, 0, names, NULL, NULL, arena, arena, out) == DD_OK;
+	const bool ok = rt_names_init(names, arena) == DD_OK && rt_cparse_file(src, TXT_LANG_CPP, 0, names, arena, arena, out) == DD_OK;
 	return rt_test_expect_true(run, ok, dd_string_cstr("the text parses"));
 }
 
@@ -749,7 +750,51 @@ static void should_not_settle_symbols_until_the_edit_is_parsed_case(dd_test* t)
 	rt_test_case(t, should_not_settle_symbols_until_the_edit_is_parsed);
 }
 
+// The document's symbols open on the one that holds the caret, until something is typed.
+static void should_list_the_symbols_on_the_one_being_read(rt_test_run* run)
+{
+	rt_app* app = rt_state();
+	const rt_docs saved_docs = app->docs;
+	app->docs = (rt_docs){.active = RT_RESIDENT_DOCUMENTS};
+	cparse_jobs cj;
+	if (!cparse_jobs_start(&cj, run))
+	{
+		app->docs = saved_docs;
+		return;
+	}
+	rt_doc* doc = open_overlay_doc(run, "read.c", "void one() {\n}\nvoid two() {\n\n}\nvoid three() {\n}\n");
+	if (rt_test_expect_true(run, doc != NULL && rt_cparse_request() == DD_OK && drain_symbols(&cj, 1),
+	                        dd_string_cstr("the document parses")))
+	{
+		const txt_location inside = {0, 3};
+		txt_buffer_select(rt_doc_buffer(doc), (txt_selection){inside, inside});
+		(void)rt_quick_query(RT_PREFIX_SYMBOL, (dd_string){0}, (dd_string){0}, 1);
+		size_t count = 0;
+		const rt_quick_row* rows = rt_quick_rows(&count);
+		uint32_t query = 0;
+		int32_t selected = -1;
+		dd_string message = {0};
+		rt_quick_answer_info(&query, &selected, &message);
+		if (rt_test_expect_true(run, count == 3 && selected >= 0, dd_string_cstr("three symbols, one of them current")))
+			rt_test_expect_equal_string(run, dd_string_cstr("two"), rt_quick_text(rows[selected].label),
+			                            dd_string_cstr("the caret's function"));
+		(void)rt_quick_query(RT_PREFIX_SYMBOL, dd_string_cstr("o"), (dd_string){0}, 2);
+		rt_quick_answer_info(&query, &selected, &message);
+		rt_test_expect_true(run, selected <= 0, dd_string_cstr("typed text goes back to the best match"));
+	}
+	rt_quick_free();
+	cparse_jobs_stop(&cj);
+	if (doc != NULL) rt_doc_free(rt_docs_remove(&app->docs, doc));
+	app->docs = saved_docs;
+}
+
+static void should_list_the_symbols_on_the_one_being_read_case(dd_test* t)
+{
+	rt_test_case(t, should_list_the_symbols_on_the_one_being_read);
+}
+
 static const dd_test_case cparse_cases[] = {
+	{"should_list_the_symbols_on_the_one_being_read", should_list_the_symbols_on_the_one_being_read_case},
 	{"should_index_namespaces_and_types", should_index_namespaces_and_types_case},
 	{"should_index_a_nested_namespace_name", should_index_a_nested_namespace_name_case},
 	{"should_index_functions_and_methods", should_index_functions_and_methods_case},

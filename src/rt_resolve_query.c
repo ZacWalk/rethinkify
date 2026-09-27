@@ -9,7 +9,8 @@
 // temporary in the query's scratch arena.
 
 #include "rt_resolve.h"
-#include "rt_lex.h"
+#include "rt_code.h"
+#include "rt_keywords.h"
 #include "rt_util.h"
 
 #include <string.h>
@@ -225,7 +226,7 @@ typedef struct rq_tok
 	dd_string text;
 	uint32_t line;
 	uint32_t column;
-	rt_token_kind kind;
+	txt_token_kind kind;
 	rt_keyword kw;
 	bool in_directive;
 } rq_tok;
@@ -238,12 +239,12 @@ typedef struct rtoks
 
 static bool is_punct(const rq_tok* t, const char* text)
 {
-	return t->kind == RT_TOK_PUNCT && is_text(t->text, text);
+	return t->kind == TXT_TOKEN_PUNCT && is_text(t->text, text);
 }
 
 static bool is_name_tok(const rq_tok* t)
 {
-	return t->kind == RT_TOK_IDENTIFIER;
+	return t->kind == TXT_TOKEN_WORD;
 }
 
 static bool is_declarator_part(const rq_tok* t)
@@ -266,7 +267,7 @@ static size_t matching(const rtoks* t, const size_t at, const size_t limit)
 	int32_t depth = 0;
 	for (size_t i = at; i < limit && i < t->n; ++i)
 	{
-		if (t->p[i].kind != RT_TOK_PUNCT) continue;
+		if (t->p[i].kind != TXT_TOKEN_PUNCT) continue;
 		if (dd_string_eq(t->p[i].text, open)) ++depth;
 		else if (is_text(t->p[i].text, pair) && --depth == 0) return i;
 	}
@@ -287,7 +288,7 @@ static size_t matching_back(const rtoks* t, const size_t at)
 	int32_t depth = 0;
 	for (size_t i = at + 1; i-- > 0;)
 	{
-		if (t->p[i].kind != RT_TOK_PUNCT) continue;
+		if (t->p[i].kind != TXT_TOKEN_PUNCT) continue;
 		if (dd_string_eq(t->p[i].text, close)) ++depth;
 		else if (is_text(t->p[i].text, pair) && --depth == 0) return i;
 	}
@@ -638,20 +639,21 @@ static rtoks scan(rq* q, const rq_text* file, const uint32_t first, const size_t
 	const size_t stop = end < file->text.len ? end : file->text.len;
 	if (stop <= begin) return out;
 	const dd_string sub = ld_string_make(file->text.p + begin, stop - begin);
-	rt_lexer lexer;
-	rt_token tok;
+	const txt_language language = rt_code_syntax_of(q->env->index.file_path(q->env->index.ctx, file->file));
+	txt_lexer lexer;
+	txt_token tok;
 	rq_list list;
 	memset(&list, 0, sizeof list);
-	rt_lex_init(&lexer, sub);
-	while (rt_lex_next(&lexer, &tok))
+	txt_lex_init(&lexer, language, 0, sub);
+	while (txt_lex_next(&lexer, &tok))
 	{
-		if (tok.kind == RT_TOK_COMMENT) continue;
+		if (tok.kind == TXT_TOKEN_COMMENT) continue;
 		rq_tok t;
-		t.text = rt_token_text(sub, &tok);
+		t.text = txt_token_text(sub, &tok);
 		t.line = tok.line + first;
 		t.column = tok.column;
 		t.kind = tok.kind;
-		t.kw = tok.keyword;
+		t.kw = tok.kind == TXT_TOKEN_WORD ? rt_keyword_of(language, t.text) : RT_KW_NONE;
 		t.in_directive = tok.in_directive;
 		if (!rq_push(q->arena, &list, sizeof t, &t))
 		{
@@ -1008,7 +1010,7 @@ static bool looks_like_template_arguments(const rtoks* t, const size_t open, con
 	{
 		if (is_punct(&t->p[k], "(")) ++nest;
 		else if (is_punct(&t->p[k], ")") && nest > 0) --nest;
-		else if (nest == 0 && t->p[k].kind == RT_TOK_PUNCT && one_of(t->p[k].text, operator_ops)) return false;
+		else if (nest == 0 && t->p[k].kind == TXT_TOKEN_PUNCT && one_of(t->p[k].text, operator_ops)) return false;
 	}
 	return true;
 }
@@ -1034,9 +1036,9 @@ static size_t type_start(const rtoks* t, const size_t d)
 // Whether the name at t[i] is declared there: a local, a parameter, a structured binding, or a type declared in the function.
 static bool declares(const rtoks* t, const size_t i, const int32_t inside, const bool after_comma)
 {
-	if (t->p[i].kind != RT_TOK_IDENTIFIER || t->p[i].kw != RT_KW_NONE || i == 0 || i + 1 >= t->n) return false;
+	if (t->p[i].kind != TXT_TOKEN_WORD || t->p[i].kw != RT_KW_NONE || i == 0 || i + 1 >= t->n) return false;
 	const rq_tok* next = &t->p[i + 1];
-	if (next->kind != RT_TOK_PUNCT) return false;
+	if (next->kind != TXT_TOKEN_PUNCT) return false;
 	const rq_tok* prev = &t->p[i - 1];
 	if ((is_punct(prev, "[") || is_punct(prev, ",")) && (is_punct(next, ",") || is_punct(next, "]")))
 	{
@@ -1044,7 +1046,7 @@ static bool declares(const rtoks* t, const size_t i, const int32_t inside, const
 		{
 			if (is_punct(&t->p[k], "["))
 				return t->p[k - 1].kw == RT_KW_AUTO || is_punct(&t->p[k - 1], "&") || is_punct(&t->p[k - 1], "&&");
-			if (t->p[k].kind != RT_TOK_IDENTIFIER && !is_punct(&t->p[k], ",")) break;
+			if (t->p[k].kind != TXT_TOKEN_WORD && !is_punct(&t->p[k], ",")) break;
 		}
 	}
 	bool follows;
@@ -1121,7 +1123,7 @@ static local_scan scan_locals(rq* q, const rtoks* t, const size_t begin, const s
 		if (tok->in_directive) continue;
 		const size_t fi = RQ_COUNT(frames, sl_frame) - 1;
 		const size_t pcount = RQ_COUNT(parens, uint8_t) - RQ_AT(frames, sl_frame, fi).paren_base;
-		if (tok->kind == RT_TOK_PUNCT)
+		if (tok->kind == TXT_TOKEN_PUNCT)
 		{
 			if (is_text(tok->text, "("))
 			{
@@ -1200,7 +1202,7 @@ static local_scan scan_locals(rq* q, const rtoks* t, const size_t begin, const s
 			}
 			continue;
 		}
-		if (tok->kind != RT_TOK_IDENTIFIER || tok->kw != RT_KW_NONE) continue;
+		if (tok->kind != TXT_TOKEN_WORD || tok->kw != RT_KW_NONE) continue;
 
 		const int32_t inside = pcount == 0 ? PK_NONE : RQ_AT(parens, uint8_t, RQ_COUNT(parens, uint8_t) - 1);
 		const bool after_comma = RQ_AT(frames, sl_frame, fi).declaring && pcount == 0 && is_punct(&t->p[i - 1], ",");
@@ -2530,30 +2532,6 @@ dd_status rt_resolve_at(const rt_resolve_env* env, const uint32_t file, const ui
 	query_init(&q, env);
 	resolve_core(&q, file, line, column, out);
 	return q.failed ? DD_NO_MEMORY : DD_OK;
-}
-
-bool rt_resolve_name(const rt_resolve_env* env, const uint32_t file, const uint32_t line, const uint32_t column,
-                     rt_resolved* out)
-{
-	memset(out, 0, sizeof *out);
-	rt_resolution res;
-	if (rt_resolve_at(env, file, line, column, &res) != DD_OK) return false;
-	out->basis = res.found;
-	if (res.found == RT_RESOLVE_LOCAL)
-	{
-		out->file = file;
-		out->line = res.local_line;
-		out->column = res.local_column;
-		out->kind = RT_SYM_VARIABLE;
-		return true;
-	}
-	if (res.candidates.len == 0) return false;
-	const rt_symbol* c = &res.candidates.p[0];
-	out->file = c->file;
-	out->line = c->line;
-	out->column = c->column;
-	out->kind = c->kind;
-	return true;
 }
 
 uint32_t rt_resolve_include(const rt_resolve_env* env, const uint32_t from, const dd_string name)

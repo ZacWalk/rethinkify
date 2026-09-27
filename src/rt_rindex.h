@@ -8,9 +8,8 @@
 // Owner: WP7. The contract drafted by the design owner (rethinkify-design.md, sections 2.1, 2.4 and 3.1). The owner
 // refines this header and keeps its functions; a change to one is asked of the design owner first.
 
-// Purpose: the reverse index (reverse_index.cpp): identifier postings and trigrams over the workspace's files, built
-// once per scan in RT_JOB_REVERSE into one packed block. Its queries name the files that hold an identifier, or that
-// may hold a text, and return views into the block.
+// Purpose: the reverse index (reverse_index.cpp): identifier postings over the workspace's files, built
+// once per scan in RT_JOB_REVERSE into one packed block. Its queries name the files that hold an identifier and return views into the block.
 
 #ifndef RT_RINDEX_H
 #define RT_RINDEX_H
@@ -46,14 +45,10 @@ void rt_source_reader_free(rt_source_reader* reader);
 typedef struct rt_rindex_worker
 {
 	rt_source_reader reader;
-	dd_arena temp;          // the parse's scratch, restored after each file
-	dd_arena file;          // the parse's names and store, restored after each file
-	dd_arena lists;         // the identifiers and trigrams of the files a build indexes
+	dd_arena lists;         // the identifiers of the files a build indexes
 	dd_arena tables;        // the stamp tables
 	uint32_t* ident_stamps; // a slot whose stamp is not the current file's is empty
 	uint64_t* ident_keys;
-	uint32_t* trigram_stamps;
-	uint32_t* trigram_keys;
 	uint32_t stamp; // the current file's stamp
 	bool ready;     // the arenas and the tables are made
 } rt_rindex_worker;
@@ -108,16 +103,10 @@ void rt_rindex_stop(void);
 // so a caller verifies. DD_INVALID_ARGUMENT for a block that is not a reverse index.
 dd_status rt_rindex_files_with_in(const dd_block* rindex, dd_string identifier, dd_arena* scratch, rt_u32_view* out);
 
-// The files that may hold text, ascending: those that hold all of its trigrams, from the twelve rarest lists. False,
-// with no narrowing, when text is under three bytes, has no trigram, or cannot be checked (no reverse index, or no
-// memory); true, with an empty view, when a trigram no file holds.
-bool rt_rindex_candidates_in(const dd_block* rindex, dd_string text, dd_arena* scratch, rt_u32_view* out);
-
 // The number of files a block was built from: every file id it names is below it. Zero for a null block.
 size_t rt_rindex_file_count_in(const dd_block* rindex);
-// The distinct identifiers and trigrams of a block (ident_term_count, trigram_term_count), for /index. Zero for null.
+// The distinct identifiers of a block, for /index. Zero for null.
 size_t rt_rindex_ident_count_in(const dd_block* rindex);
-size_t rt_rindex_trigram_count_in(const dd_block* rindex);
 
 // Null unless both builds from the current listing have landed. Retain before handing to a job. UI thread.
 rt_input* rt_rindex_input(void);

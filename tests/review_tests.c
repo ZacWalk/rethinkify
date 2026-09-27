@@ -6,7 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Owner: WP9. The review's headless cases: notes and the prompt, the packed model, the checkpoint's readers and its
-// job, the keys and test paths the review matches by, and the queue's steps through the files and their findings. The
+// job, the keys and test paths the review matches by, and the queue's steps through the files. The
 // checkpoint's job runs on the job scheduler, with git and the window's mailbox faked.
 
 #include "rt_review_model.h"
@@ -80,20 +80,7 @@ static void should_quote_open_document_edits_in_a_note(rt_test_run* run)
 	rt_review_stop();
 }
 
-static rt_signal make_signal(rt_signal_kind kind, rt_signal_level level, int32_t line, dd_string message, dd_string evidence)
-{
-	rt_signal s;
-	memset(&s, 0, sizeof s);
-	s.kind = kind;
-	s.level = level;
-	s.line = line;
-	s.other_line = -1;
-	s.message = message;
-	s.evidence = evidence;
-	return s;
-}
-
-static rev_entry make_entry(dd_string rel, dd_string key, uint64_t hash, rt_signal* signals, size_t count)
+static rev_entry make_entry(dd_string rel, dd_string key, uint64_t hash)
 {
 	rev_entry e;
 	memset(&e, 0, sizeof e);
@@ -103,33 +90,12 @@ static rev_entry make_entry(dd_string rel, dd_string key, uint64_t hash, rt_sign
 	e.repo_name = dd_string_cstr("w");
 	e.code = 'M';
 	e.text_hash = hash;
-	e.signals = signals;
-	e.signal_count = count;
 	return e;
 }
 
-static void should_write_the_prompt_for_notes_and_findings(rt_test_run* run)
+static void should_write_the_prompt_for_notes(rt_test_run* run)
 {
 	dd_arena* arena = rt_test_arena(run);
-	rt_signal c_signals[1];
-	c_signals[0] = make_signal(RT_SIG_COMPLEX_FUNCTION, RT_SIGNAL_WARNING, 9, dd_string_cstr("build complexity 41"),
-	                           dd_string_cstr("int build()"));
-	rt_signal d_signals[1];
-	d_signals[0] = make_signal(RT_SIG_MATCHER_LOOSENED, RT_SIGNAL_WARNING, 2, dd_string_cstr("the matcher loosened"),
-	                           dd_string_cstr("ASSERT_TRUE(x)"));
-	rev_entry entries[2];
-	entries[0] = make_entry(dd_string_cstr("src/c.cpp"), dd_string_cstr("/w/src/c.cpp"), 1, c_signals, 1);
-	entries[1] = make_entry(dd_string_cstr("src/d.c"), dd_string_cstr("/w/src/d.c"), 2, d_signals, 1);
-	rev_model model;
-	memset(&model, 0, sizeof model);
-	model.entries = entries;
-	model.count = 2;
-	const dd_block* block = NULL;
-	dd_status st = rev_model_pack(&model, arena, &block);
-	if (!rt_test_expect_true(run, st == DD_OK && block != NULL, dd_string_cstr("the model packs")))
-	{
-		return;
-	}
 	rt_note notes[2];
 	memset(notes, 0, sizeof notes);
 	notes[0].id = 1;
@@ -141,116 +107,53 @@ static void should_write_the_prompt_for_notes_and_findings(rt_test_run* run)
 	notes[1].rel_path = dd_string_cstr("src/b.c");
 	notes[1].line = -1;
 	notes[1].text = dd_string_cstr("Check this");
-	const bool reviewed[2] = {false, true};
 	dd_string prompt;
-	st = rev_prompt_write(block, notes, 2, dd_string_cstr("HEAD"), reviewed, arena, &prompt);
-	if (rt_test_expect_true(run, st == DD_OK, dd_string_cstr("the prompt is written")))
+	if (rt_test_expect_true(run, rev_prompt_write(notes, 2, dd_string_cstr("HEAD"), arena, &prompt) == DD_OK,
+	                        dd_string_cstr("the prompt is written")))
 	{
 		rt_test_expect_equal_string(
 		    run,
 		    dd_string_cstr("I reviewed the changes since HEAD. Please address these review notes:\n\n1. src/a.c:5 - Name the "
-		                   "constant\n   > int c = 4;\n2. src/b.c - Check this\n\nAn automated review also found:\n\n- "
-		                   "src/c.cpp:10 [complex_function] build complexity 41: `int build()`\n\nFix what is wrong rather "
-		                   "than weakening tests or silencing errors, and say which of these you changed and why.\n"),
-		    prompt, dd_string_cstr("the prompt matches the C++ prompt byte for byte"));
+		                   "constant\n   > int c = 4;\n2. src/b.c - Check this\n\nFix what is wrong rather than weakening "
+		                   "tests or silencing errors, and say which of these you changed and why.\n"),
+		    prompt, dd_string_cstr("each note names its place and quotes its line"));
 	}
-	rt_block_free(block);
-}
-
-static void should_say_nothing_needs_changing_when_there_is_nothing(rt_test_run* run)
-{
-	dd_arena* arena = rt_test_arena(run);
-	rt_signal d_signals[1];
-	d_signals[0] = make_signal(RT_SIG_MATCHER_LOOSENED, RT_SIGNAL_WARNING, 2, dd_string_cstr("the matcher loosened"),
-	                           dd_string_cstr("ASSERT_TRUE(x)"));
-	rev_entry entry = make_entry(dd_string_cstr("src/d.c"), dd_string_cstr("/w/src/d.c"), 2, d_signals, 1);
-	rev_model model;
-	memset(&model, 0, sizeof model);
-	model.entries = &entry;
-	model.count = 1;
-	const dd_block* block = NULL;
-	if (!rt_test_expect_true(run, rev_model_pack(&model, arena, &block) == DD_OK && block != NULL,
-	                         dd_string_cstr("the model packs")))
-	{
-		return;
-	}
-	const bool reviewed[1] = {true};
-	dd_string prompt;
-	const dd_status st = rev_prompt_write(block, NULL, 0, dd_string_cstr("HEAD"), reviewed, arena, &prompt);
-	if (rt_test_expect_true(run, st == DD_OK, dd_string_cstr("the prompt is written")))
+	if (rt_test_expect_true(run, rev_prompt_write(NULL, 0, dd_string_cstr("HEAD"), arena, &prompt) == DD_OK,
+	                        dd_string_cstr("the prompt without notes is written")))
 	{
 		rt_test_expect_equal_string(run, dd_string_cstr("I reviewed the changes since HEAD. Nothing needs changing.\n"), prompt,
-		                            dd_string_cstr("a review with nothing left says so on the intro line"));
+		                            dd_string_cstr("a review with no note says so on the intro line"));
 	}
-	rt_block_free(block);
 }
 
-static void should_record_the_dependency_a_manifest_adds(rt_test_run* run)
+static void expect_changed(rt_test_run* run, const char* before, const char* after, int32_t added, int32_t removed,
+                           size_t ranges, const char* what)
 {
-	dd_arena* arena = rt_test_arena(run);
 	rt_review_candidate c;
 	memset(&c, 0, sizeof c);
-	c.path = dd_string_cstr("/w/Cargo.toml");
-	c.rel_path = dd_string_cstr("Cargo.toml");
+	c.path = dd_string_cstr("/w/a.c");
+	c.rel_path = dd_string_cstr("a.c");
 	c.repo_name = dd_string_cstr("w");
 	c.code = 'M';
-	c.has_baseline = true;
-	c.baseline = dd_string_cstr("[dependencies]\n");
-	c.has_current = true;
-	c.current = dd_string_cstr("[dependencies]\nserde = \"1.0\"\n");
-	rt_signal_limits limits = rt_signal_default_limits();
-	rt_signal_work work;
-	memset(&work, 0, sizeof work);
-	rev_build_args args;
-	memset(&args, 0, sizeof args);
-	args.candidates = &c;
-	args.candidate_count = 1;
-	args.limits = &limits;
-	args.today = rt_code_today_day();
-	args.work = &work;
+	c.has_baseline = before != NULL;
+	c.baseline = dd_string_cstr(before != NULL ? before : "");
+	c.has_current = after != NULL;
+	c.current = dd_string_cstr(after != NULL ? after : "");
 	rev_model model;
 	memset(&model, 0, sizeof model);
-	dd_status st = rev_model_build(&args, arena, &model);
-	if (!rt_test_expect_true(run, st == DD_OK, dd_string_cstr("the model is built")))
-	{
-		return;
-	}
-	rt_test_expect_equal_size(run, 1, model.count, dd_string_cstr("the manifest is one entry"));
-	if (model.count != 1)
-	{
-		return;
-	}
-	const dd_block* block = NULL;
-	st = rev_model_pack(&model, arena, &block);
-	if (!rt_test_expect_true(run, st == DD_OK && block != NULL, dd_string_cstr("the model packs")))
-	{
-		return;
-	}
-	size_t entry_count = 0;
-	const rev_entry_rec* entries = rev_entries_of(block, &entry_count);
-	if (entry_count == 1)
-	{
-		size_t lines = 0;
-		const rt_line_range* added =
-		    dd_block_array(block, entries[0].added_ranges, sizeof(rt_line_range), _Alignof(rt_line_range), &lines);
-		rt_test_expect_true(run, lines == 1 && added[0].first == 1 && added[0].last == 1,
-		                    dd_string_cstr("the review retains the actual line added since the baseline"));
-	}
-	size_t signal_count = 0;
-	const rev_signal_rec* signals = rev_signals_of(block, &signal_count);
-	size_t dep_count = 0;
-	const rev_dep_rec* deps = rev_deps_of(block, &dep_count);
-	if (rt_test_expect_equal_size(run, 1, entry_count, dd_string_cstr("the packed model has its entry")) &&
-	    rt_test_expect_equal_size(run, 1, dep_count, dd_string_cstr("the packed model has the dependency")) &&
-	    entries[0].signal_count >= 1)
-	{
-		const rev_signal_rec* s = &signals[entries[0].signal_first + entries[0].signal_count - 1];
-		rt_test_expect_equal_i64(run, (int64_t)RT_SIG_DEPENDENCY_ADDED, s->kind,
-		                         dd_string_cstr("a dependency a manifest adds is recorded as added"));
-		rt_test_expect_equal_string(run, dd_string_cstr("crates.io:serde"), dd_block_string(block, deps[0].key),
-		                            dd_string_cstr("its key names the ecosystem and the lower-case name"));
-	}
-	rt_block_free(block);
+	const dd_status status = rev_model_build(&c, 1, rt_test_arena(run), &model);
+	if (!rt_test_expect_true(run, status == DD_OK && model.count == 1, dd_string_cstr(what))) return;
+	rt_test_expect_equal_i64(run, added, model.entries[0].added_lines, dd_string_cstr(what));
+	rt_test_expect_equal_i64(run, removed, model.entries[0].removed_lines, dd_string_cstr(what));
+	rt_test_expect_equal_size(run, ranges, model.entries[0].added_ranges.len, dd_string_cstr(what));
+}
+
+static void should_count_the_lines_a_change_adds_and_removes(rt_test_run* run)
+{
+	expect_changed(run, "one\ntwo\nthree\n", "one\n2\n2b\nthree\n", 2, 1, 1, "one changed place is one range");
+	expect_changed(run, NULL, "one\ntwo\n", 2, 0, 1, "every line of a new file is added");
+	expect_changed(run, "one\ntwo\n", NULL, 0, 2, 0, "every line of a deleted file is removed");
+	expect_changed(run, "one\ntwo\n", "one\r\ntwo\r\nthree\r\n", 1, 0, 1, "line endings are not a change");
 }
 
 static void should_read_a_checkpoint_by_path_ignoring_case(rt_test_run* run)
@@ -543,9 +446,9 @@ static void should_list_an_untracked_folder_on_the_checkpoint_job(rt_test_run* r
 	seams.post = checkpoint_post;
 	seams.run_process = checkpoint_git;
 	// The status takes git's path from the history's state; a path in the case's arena leaves the state's text alone
-	rt_git_state* history = &app->history;
+	rt_git_state* history = &app->git;
 	const bool located = history->located;
-	const dd_string saved_git = history->git;
+	const dd_string saved_git = history->path;
 	const uint32_t invalid = app->flow.invalid;
 	if (rt_test_expect_true(run,
 	                        sys_event_init(&fake.announced, false, false, &error) == DD_OK &&
@@ -554,14 +457,14 @@ static void should_list_an_untracked_folder_on_the_checkpoint_job(rt_test_run* r
 	                        dd_string_cstr("the scheduler starts")))
 	{
 		history->located = true;
-		history->git = git;
+		history->path = git;
 		rt_seams_set(&seams);
 		checkpoint_save_and_take(run, &fake, later);
 		// An early return leaves the strand held: the gate opens before the stop waits for it
 		sys_event_set(&fake.gate);
 		rt_jobs_stop(&app->jobs);
 		rt_seams_set(&original);
-		history->git = saved_git;
+		history->path = saved_git;
 		history->located = located;
 	}
 	sys_event_destroy(&fake.gate);
@@ -576,68 +479,6 @@ static void should_treat_a_test_path_as_one(rt_test_run* run)
 	rt_test_expect_true(run, rev_is_test_path(dd_string_cstr("src/tests/parser.c")), dd_string_cstr("a file in a tests folder"));
 	rt_test_expect_true(run, rev_is_test_path(dd_string_cstr("lib/foo_spec.ts")), dd_string_cstr("a _spec file"));
 	rt_test_expect_true(run, !rev_is_test_path(dd_string_cstr("src/main.c")), dd_string_cstr("a plain source file is not a test"));
-}
-
-static void should_key_a_dependency_by_ecosystem_and_lower_name(rt_test_run* run)
-{
-	dd_arena* arena = rt_test_arena(run);
-	const dd_string key = rev_dependency_key(arena, RT_DEPS_CRATES, dd_string_cstr("Serde"));
-	rt_test_expect_equal_string(run, dd_string_cstr("crates.io:serde"), key,
-	                            dd_string_cstr("the verdict cache names a dependency so"));
-}
-
-static void should_read_function_changes_from_review_block(rt_test_run* run)
-{
-	dd_arena* arena = rt_test_arena(run);
-	rev_entry entry = make_entry(dd_string_cstr("src/calc.c"), dd_string_cstr("/w/src/calc.c"), 1, NULL, 0);
-	rt_function_change fn;
-	memset(&fn, 0, sizeof fn);
-	fn.name = dd_string_cstr("compute");
-	fn.scope = dd_string_cstr("");
-	fn.line = 4;
-	fn.end_line = 12;
-	fn.old_complexity = 1;
-	fn.new_complexity = 4;
-	fn.old_nesting = 0;
-	fn.new_nesting = 2;
-	fn.old_lines = 3;
-	fn.new_lines = 9;
-	entry.functions = &fn;
-	entry.function_count = 1;
-	rev_model model;
-	memset(&model, 0, sizeof model);
-	model.entries = &entry;
-	model.count = 1;
-	const dd_block* block = NULL;
-	if (!rt_test_expect_true(run, rev_model_pack(&model, arena, &block) == DD_OK && block != NULL,
-	                        dd_string_cstr("model packs with function changes")))
-	{
-		return;
-	}
-	rt_app* app = rt_state();
-	const dd_block* saved_block = app->review.block;
-	const size_t saved_count = app->review.entry_count;
-	app->review.block = block;
-	app->review.entry_count = 1;
-
-	rt_test_expect_equal_size(run, 0, rt_review_functions_of(dd_string_cstr("/w/src/missing.c"), NULL, 0),
-	                          dd_string_cstr("missing file has zero functions"));
-	rt_test_expect_equal_size(run, 1, rt_review_functions_of(dd_string_cstr("/w/src/calc.c"), NULL, 0),
-	                          dd_string_cstr("reports function count"));
-	rt_function_change got;
-	memset(&got, 0, sizeof got);
-	rt_test_expect_equal_size(run, 1, rt_review_functions_of(dd_string_cstr("/w/src/calc.c"), &got, 1),
-	                          dd_string_cstr("reads one function change"));
-	rt_test_expect_equal_string(run, dd_string_cstr("compute"), got.name, dd_string_cstr("function name"));
-	rt_test_expect_equal_i64(run, 4, got.line, dd_string_cstr("function line"));
-	rt_test_expect_equal_i64(run, 1, got.old_complexity, dd_string_cstr("old complexity"));
-	rt_test_expect_equal_i64(run, 4, got.new_complexity, dd_string_cstr("new complexity"));
-	rt_test_expect_equal_i64(run, 3, got.old_lines, dd_string_cstr("old lines"));
-	rt_test_expect_equal_i64(run, 9, got.new_lines, dd_string_cstr("new lines"));
-
-	app->review.block = saved_block;
-	app->review.entry_count = saved_count;
-	rt_block_free(block);
 }
 
 // ---- Stepping through the review (rt_queue.h) -----------------------------------------------------------------------
@@ -674,8 +515,6 @@ static void reset_steps(void)
 	rt_session_free(&app->session);
 	(void)rt_session_init(&app->session);
 	memset(app->disk.marks, 0, sizeof app->disk.marks);
-	app->docview.finding_key = 0;
-	app->docview.finding_line = 0;
 	rt_chrome_set_message(dd_string_cstr(""));
 }
 
@@ -752,17 +591,6 @@ static void step_review_end(const step_review* sr)
 	app->review.entry_count = sr->saved_count;
 }
 
-static rev_entry step_entry(dd_string path, const char* rel, uint64_t hash, rt_signal* signals, size_t count)
-{
-	rev_entry e = make_entry(dd_string_cstr(rel), path, hash, signals, count);
-	for (size_t i = 0; i < count; ++i)
-	{
-		if (signals[i].level == RT_SIGNAL_WARNING) e.warnings += 1;
-		if (signals[i].level == RT_SIGNAL_CAUTION) e.cautions += 1;
-	}
-	return e;
-}
-
 static void should_mark_the_file_shown_reviewed_and_go_to_the_next(rt_test_run* run)
 {
 	reset_steps();
@@ -772,15 +600,9 @@ static void should_mark_the_file_shown_reviewed_and_go_to_the_next(rt_test_run* 
 		reset_steps();
 		return;
 	}
-	rt_signal a_signals[1];
-	a_signals[0] = make_signal(RT_SIG_COMPLEX_FUNCTION, RT_SIGNAL_WARNING, 4, dd_string_cstr("a grew"),
-	                           dd_string_cstr(""));
-	rt_signal b_signals[1];
-	b_signals[0] = make_signal(RT_SIG_COMPLEX_FUNCTION, RT_SIGNAL_WARNING, 7, dd_string_cstr("b grew"),
-	                           dd_string_cstr(""));
 	rev_entry entries[2];
-	entries[0] = step_entry(a_path, "a.c", 1, a_signals, 1);
-	entries[1] = step_entry(b_path, "b.c", 2, b_signals, 1);
+	entries[0] = make_entry(dd_string_cstr("a.c"), a_path, 1);
+	entries[1] = make_entry(dd_string_cstr("b.c"), b_path, 2);
 	step_review sr;
 	if (!step_review_begin(run, entries, 2, &sr))
 	{
@@ -791,7 +613,7 @@ static void should_mark_the_file_shown_reviewed_and_go_to_the_next(rt_test_run* 
 	rt_test_expect_true(run, rt_queue_has_target(), dd_string_cstr("the document shown is a file to mark"));
 	rt_test_expect_true(run, rt_queue_mark_reviewed_next(), dd_string_cstr("the document shown is marked"));
 	rt_test_expect_true(run, rt_review_is_reviewed(b_path), dd_string_cstr("the file marked is the one shown"));
-	rt_test_expect_true(run, !rt_review_is_reviewed(a_path), dd_string_cstr("not the first file that needs eyes"));
+	rt_test_expect_true(run, !rt_review_is_reviewed(a_path), dd_string_cstr("not the first file in the list"));
 	rt_test_expect_equal_string(run, a_path, active_path(), dd_string_cstr("the next file to review is shown"));
 
 	rt_test_expect_true(run, rt_queue_mark_reviewed_next(), dd_string_cstr("the last file is marked"));
@@ -799,64 +621,6 @@ static void should_mark_the_file_shown_reviewed_and_go_to_the_next(rt_test_run* 
 	rt_test_expect_equal_string(
 		run, dd_string_cstr("a.c reviewed: that is everything. Set a checkpoint to start the next turn from here."),
 		rt_chrome_message(), dd_string_cstr("nothing is left, and the status line says so"));
-
-	step_review_end(&sr);
-	reset_steps();
-}
-
-// One step through the findings: where it went, and what the status line says.
-static void expect_finding_step(rt_test_run* run, bool forward, dd_string path, int32_t line, const char* said)
-{
-	rt_test_expect_true(run, rt_queue_step_finding(forward), dd_string_cstr("a step goes to a finding"));
-	rt_test_expect_equal_string(run, dd_string_cstr(said), rt_chrome_message(), dd_string_cstr("the status line"));
-	rt_test_expect_equal_string(run, path, active_path(), dd_string_cstr("the finding's file is shown"));
-	const rt_docview_state* view = &rt_state()->docview;
-	rt_test_expect_true(run, view->finding_key == rt_path_key(path),
-	                    dd_string_cstr("the finding is the file's chosen one"));
-	rt_test_expect_equal_i64(run, line, view->finding_line, dd_string_cstr("on the finding's line"));
-}
-
-static void should_step_through_the_findings_a_line_at_a_time(rt_test_run* run)
-{
-	reset_steps();
-	dd_string w_path, c_path;
-	if (!step_doc(run, "c.c", &c_path) || !step_doc(run, "w.c", &w_path))
-	{
-		reset_steps();
-		return;
-	}
-	const dd_string none = dd_string_cstr("");
-	rt_signal w_signals[2];
-	w_signals[0] = make_signal(RT_SIG_COMPLEX_FUNCTION, RT_SIGNAL_WARNING, 10, dd_string_cstr("w ten"), none);
-	w_signals[1] = make_signal(RT_SIG_COMPLEX_FUNCTION, RT_SIGNAL_INFO, 2, dd_string_cstr("w info"), none);
-	rt_signal c_signals[3];
-	c_signals[0] = make_signal(RT_SIG_COMPLEX_FUNCTION, RT_SIGNAL_CAUTION, 3, dd_string_cstr("c three"), none);
-	c_signals[1] = make_signal(RT_SIG_COMPLEX_FUNCTION, RT_SIGNAL_CAUTION, 10, dd_string_cstr("c ten"), none);
-	c_signals[2] = make_signal(RT_SIG_COMPLEX_FUNCTION, RT_SIGNAL_CAUTION, 10, dd_string_cstr("c ten again"), none);
-	rev_entry entries[2];
-	entries[0] = step_entry(w_path, "w.c", 1, w_signals, 2);
-	entries[1] = step_entry(c_path, "c.c", 2, c_signals, 3);
-	step_review sr;
-	if (!step_review_begin(run, entries, 2, &sr))
-	{
-		reset_steps();
-		return;
-	}
-
-	// Info is not a stop, and a line is one stop however many findings it has
-	expect_finding_step(run, true, w_path, 10, "1 of 3: w ten");
-	expect_finding_step(run, true, c_path, 3, "2 of 3: c three");
-	expect_finding_step(run, true, c_path, 10, "3 of 3: c ten");
-	expect_finding_step(run, true, w_path, 10, "1 of 3: w ten");
-	expect_finding_step(run, false, c_path, 10, "3 of 3: c ten");
-	expect_finding_step(run, false, c_path, 3, "2 of 3: c three");
-
-	// A reviewed file has nothing left to look at
-	rt_test_expect_true(run, rt_review_set_reviewed(w_path, true) == DD_OK, dd_string_cstr("w is marked"));
-	rt_test_expect_true(run, rt_review_set_reviewed(c_path, true) == DD_OK, dd_string_cstr("c is marked"));
-	rt_test_expect_true(run, !rt_queue_step_finding(true), dd_string_cstr("no step is left"));
-	rt_test_expect_equal_string(run, dd_string_cstr("The review found nothing left to look at."), rt_chrome_message(),
-	                            dd_string_cstr("and the status line says so"));
 
 	step_review_end(&sr);
 	reset_steps();
@@ -875,14 +639,10 @@ static void should_step_through_the_changed_files_in_the_queue_order(rt_test_run
 		reset_steps();
 		return;
 	}
-	rt_signal w_signals[1];
-	w_signals[0] = make_signal(RT_SIG_COMPLEX_FUNCTION, RT_SIGNAL_WARNING, 1, dd_string_cstr("w grew"),
-	                           dd_string_cstr(""));
-	// In the model's order the file that needs eyes is in the middle; the queue shows it first
 	rev_entry entries[3];
-	entries[0] = step_entry(s_path, "s.c", 1, NULL, 0);
-	entries[1] = step_entry(w_path, "w.c", 2, w_signals, 1);
-	entries[2] = step_entry(t_path, "t.c", 3, NULL, 0);
+	entries[0] = make_entry(dd_string_cstr("s.c"), s_path, 1);
+	entries[1] = make_entry(dd_string_cstr("w.c"), w_path, 2);
+	entries[2] = make_entry(dd_string_cstr("t.c"), t_path, 3);
 	step_review sr;
 	if (!step_review_begin(run, entries, 3, &sr))
 	{
@@ -892,13 +652,11 @@ static void should_step_through_the_changed_files_in_the_queue_order(rt_test_run
 
 	// With no git repository the changes cannot be shown, and each file opens in the editor
 	rt_test_expect_true(run, rt_queue_step_changed_file(true), dd_string_cstr("a step from w"));
-	rt_test_expect_equal_string(run, s_path, active_path(), dd_string_cstr("w is followed by s"));
-	rt_test_expect_true(run, rt_queue_step_changed_file(true), dd_string_cstr("a step from s"));
-	rt_test_expect_equal_string(run, t_path, active_path(), dd_string_cstr("s is followed by t"));
+	rt_test_expect_equal_string(run, t_path, active_path(), dd_string_cstr("w is followed by t"));
 	rt_test_expect_true(run, rt_queue_step_changed_file(true), dd_string_cstr("a step from t"));
-	rt_test_expect_equal_string(run, w_path, active_path(), dd_string_cstr("t wraps to w"));
-	rt_test_expect_true(run, rt_queue_step_changed_file(false), dd_string_cstr("a step back from w"));
-	rt_test_expect_equal_string(run, t_path, active_path(), dd_string_cstr("w wraps back to t"));
+	rt_test_expect_equal_string(run, s_path, active_path(), dd_string_cstr("t wraps to s"));
+	rt_test_expect_true(run, rt_queue_step_changed_file(false), dd_string_cstr("a step back from s"));
+	rt_test_expect_equal_string(run, t_path, active_path(), dd_string_cstr("s wraps back to t"));
 
 	step_review_end(&sr);
 	reset_steps();
@@ -909,19 +667,14 @@ static void should_quote_open_document_edits_in_a_note_case(dd_test* t)
 	rt_test_case(t, should_quote_open_document_edits_in_a_note);
 }
 
-static void should_write_the_prompt_for_notes_and_findings_case(dd_test* t)
+static void should_write_the_prompt_for_notes_case(dd_test* t)
 {
-	rt_test_case(t, should_write_the_prompt_for_notes_and_findings);
+	rt_test_case(t, should_write_the_prompt_for_notes);
 }
 
-static void should_say_nothing_needs_changing_when_there_is_nothing_case(dd_test* t)
+static void should_count_the_lines_a_change_adds_and_removes_case(dd_test* t)
 {
-	rt_test_case(t, should_say_nothing_needs_changing_when_there_is_nothing);
-}
-
-static void should_record_the_dependency_a_manifest_adds_case(dd_test* t)
-{
-	rt_test_case(t, should_record_the_dependency_a_manifest_adds);
+	rt_test_case(t, should_count_the_lines_a_change_adds_and_removes);
 }
 
 static void should_read_a_checkpoint_by_path_ignoring_case_case(dd_test* t)
@@ -954,24 +707,9 @@ static void should_treat_a_test_path_as_one_case(dd_test* t)
 	rt_test_case(t, should_treat_a_test_path_as_one);
 }
 
-static void should_key_a_dependency_by_ecosystem_and_lower_name_case(dd_test* t)
-{
-	rt_test_case(t, should_key_a_dependency_by_ecosystem_and_lower_name);
-}
-
-static void should_read_function_changes_from_review_block_case(dd_test* t)
-{
-	rt_test_case(t, should_read_function_changes_from_review_block);
-}
-
 static void should_mark_the_file_shown_reviewed_and_go_to_the_next_case(dd_test* t)
 {
 	rt_test_case(t, should_mark_the_file_shown_reviewed_and_go_to_the_next);
-}
-
-static void should_step_through_the_findings_a_line_at_a_time_case(dd_test* t)
-{
-	rt_test_case(t, should_step_through_the_findings_a_line_at_a_time);
 }
 
 static void should_step_through_the_changed_files_in_the_queue_order_case(dd_test* t)
@@ -981,9 +719,8 @@ static void should_step_through_the_changed_files_in_the_queue_order_case(dd_tes
 
 static const dd_test_case cases[] = {
 	{"should_quote_open_document_edits_in_a_note", should_quote_open_document_edits_in_a_note_case},
-	{"should_write_the_prompt_for_notes_and_findings", should_write_the_prompt_for_notes_and_findings_case},
-	{"should_say_nothing_needs_changing_when_there_is_nothing", should_say_nothing_needs_changing_when_there_is_nothing_case},
-	{"should_record_the_dependency_a_manifest_adds", should_record_the_dependency_a_manifest_adds_case},
+	{"should_write_the_prompt_for_notes", should_write_the_prompt_for_notes_case},
+	{"should_count_the_lines_a_change_adds_and_removes", should_count_the_lines_a_change_adds_and_removes_case},
 	{"should_read_a_checkpoint_by_path_ignoring_case", should_read_a_checkpoint_by_path_ignoring_case_case},
 	{"should_label_the_checkpoint_in_local_time", should_label_the_checkpoint_in_local_time_case},
 	{"should_hold_no_more_however_often_the_checkpoint_is_set",
@@ -992,11 +729,8 @@ static const dd_test_case cases[] = {
 	 should_list_an_untracked_folder_on_the_checkpoint_job_case},
 	{"should_key_a_path_with_forward_slashes", should_key_a_path_with_forward_slashes_case},
 	{"should_treat_a_test_path_as_one", should_treat_a_test_path_as_one_case},
-	{"should_key_a_dependency_by_ecosystem_and_lower_name", should_key_a_dependency_by_ecosystem_and_lower_name_case},
-	{"should_read_function_changes_from_review_block", should_read_function_changes_from_review_block_case},
 	{"should_mark_the_file_shown_reviewed_and_go_to_the_next",
 	 should_mark_the_file_shown_reviewed_and_go_to_the_next_case},
-	{"should_step_through_the_findings_a_line_at_a_time", should_step_through_the_findings_a_line_at_a_time_case},
 	{"should_step_through_the_changed_files_in_the_queue_order",
 	 should_step_through_the_changed_files_in_the_queue_order_case},
 };

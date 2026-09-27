@@ -58,7 +58,6 @@ set(rethinkify_common_sources
     src/rt_address.c
     src/rt_alloc.c
     src/rt_app.c
-    src/rt_audit.c
     src/rt_calc.c
     src/rt_changes.c
     src/rt_chrome.c
@@ -68,17 +67,12 @@ set(rethinkify_common_sources
     src/rt_code.c
     src/rt_cparse.c
     src/rt_csv.c
-    src/rt_deps.c
     src/rt_diff.c
     src/rt_diffview.c
     src/rt_disk.c
     src/rt_doc.c
     src/rt_docview.c
     src/rt_edit.c
-    src/rt_explore.c
-    src/rt_explore_model.c
-    src/rt_explore_view.c
-    src/rt_explore_wire.c
     src/rt_find.c
     src/rt_flow.c
     src/rt_git.c
@@ -88,8 +82,8 @@ set(rethinkify_common_sources
     src/rt_index_build.c
     src/rt_index_query.c
     src/rt_job.c
+    src/rt_keywords.c
     src/rt_lang.c
-    src/rt_lex.c
     src/rt_main.c
     src/rt_mcp.c
     src/rt_menu.c
@@ -112,14 +106,10 @@ set(rethinkify_common_sources
     src/rt_searchview.c
     src/rt_settings.c
     src/rt_sidebar.c
-    src/rt_sig_checks.c
-    src/rt_sig_clone.c
-    src/rt_sig_scan.c
-    src/rt_signals.c
     src/rt_sort.c
     src/rt_sys.c
+    src/rt_toml.c
     src/rt_tree.c
-    src/rt_trends.c
     src/rt_ui_window.c
     src/rt_updates.c
     src/rt_util.c
@@ -174,7 +164,6 @@ if(BUILD_TESTING)
         tests/rethinkify_tests_main.c
         tests/address_tests.c
         tests/app_tests.c
-        tests/audit_tests.c
         tests/calc_tests.c
         tests/changes_tests.c
         tests/chrome_tests.c
@@ -183,13 +172,11 @@ if(BUILD_TESTING)
         tests/cmd_tests.c
         tests/code_tests.c
         tests/cparse_tests.c
-        tests/deps_tests.c
         tests/diff_tests.c
         tests/disk_tests.c
         tests/doc_tests.c
         tests/docview_tests.c
         tests/edit_tests.c
-        tests/explore_tests.c
         tests/find_tests.c
         tests/flow_tests.c
         tests/git_tests.c
@@ -198,7 +185,6 @@ if(BUILD_TESTING)
         tests/index_tests.c
         tests/job_tests.c
         tests/lang_tests.c
-        tests/lex_tests.c
         tests/main_tests.c
         tests/mcp_tests.c
         tests/menu_tests.c
@@ -216,9 +202,7 @@ if(BUILD_TESTING)
         tests/searchview_tests.c
         tests/settings_tests.c
         tests/sidebar_tests.c
-        tests/signals_tests.c
         tests/tree_tests.c
-        tests/trends_tests.c
         tests/updates_tests.c
         tests/util_tests.c
         tests/workspace_tests.c
@@ -233,10 +217,10 @@ if(BUILD_TESTING)
     set_target_properties(rethinkify_tests PROPERTIES DEBUG_POSTFIX d)
 
     set(rethinkify_suites
-        address app audit calc changes chrome cli cmake cmd code cparse deps diff disk doc docview
-        edit explore find flow git gitignore history index job lang lex main mcp menu path proc projects
+        address app calc changes chrome cli cmake cmd code cparse diff disk doc docview
+        edit find flow git gitignore history index job lang main mcp menu path proc projects
         projview quick refs resolve review reviewinputs rindex search searchview settings sidebar
-        signals tree trends updates util workspace)
+        tree updates util workspace)
     foreach(suite IN LISTS rethinkify_suites)
         set(test_name "rethinkify-${suite}")
         if(suite STREQUAL "mcp")

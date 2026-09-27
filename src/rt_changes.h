@@ -83,8 +83,6 @@ typedef struct rt_changes_state
 	bool timer;
 	uint64_t revision;   // buffer revision requested for the automatic comparison
 	bool pending;        // the file is not read yet: the run waits for its load
-	bool reveal_pending; // reveal_line waits for the path's changes to arrive
-	int32_t reveal_line; // the 0-based working line rt_changes_reveal asked for; -1 for the file
 	uint32_t generation; // the newest run started; zero when none is wanted (Changes is closed)
 	uint32_t started;    // runs accepted so far
 	rt_input model;      // shared by the source gutter and both diff layouts
@@ -126,6 +124,21 @@ void rt_changes_sync_document(void);
 void rt_changes_timer(void);
 void rt_changes_set_markers(bool markers);
 
+// How the active document's changes show: marks in the source's margin, or one of the two diffs.
+typedef enum rt_changes_layout_id
+{
+	RT_CHANGES_MARKERS,
+	RT_CHANGES_INLINE,
+	RT_CHANGES_SIDE_BY_SIDE,
+} rt_changes_layout_id;
+rt_changes_layout_id rt_changes_layout(void);
+
+// Keeps the layout in the settings and shows the document in it; a diff leaves Edit for Read.
+void rt_changes_set_layout(rt_changes_layout_id layout);
+
+// False where no layout applies: the history, a folder's list, and a file with nothing to compare.
+bool rt_changes_layout_available(void);
+
 // Starts an RT_JOB_CHANGES run for the shown file: its working text and its baseline's source. It waits for the file's
 // load when the file is not read yet (rt_changes_pending), and WP2 and WP5 call it again when the file or the repository
 // changes.
@@ -135,10 +148,6 @@ dd_status rt_changes_refresh(void);
 // Changes is not shown or the file has no change. The step to the next or previous changed file is the queue's
 // (rt_queue_step_changed_file).
 bool rt_changes_step(bool forward);
-
-// Scrolls the changes to a 0-based line of the working text: at once when the current result is the shown file's, else
-// when the shown file's result arrives. Showing another file forgets the line.
-void rt_changes_reveal(int32_t line);
 
 // RT_JOB_CHANGES, on the UI thread, for each delivery oldest first (rt_job_take has released the run's input). A result
 // whose generation is not the newest, or whose Changes is closed, is freed with ld_block_free; the newest becomes the

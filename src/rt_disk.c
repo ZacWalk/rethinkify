@@ -10,7 +10,6 @@
 #include "rt_app.h"
 #include "rt_code.h"
 #include "rt_doc.h"
-#include "rt_explore.h"
 #include "rt_flow.h"
 #include "rt_gitignore.h"
 #include "rt_index.h"
@@ -414,16 +413,21 @@ static dd_status gather(disk_walk* w, const dd_string abs, const dd_string rel, 
 	size_t n = 0;
 	const sys_entry* entries = sys_listing_entries(listing, &n);
 
-	// A .NET project's bin folder is build output (C++ load_folders)
+	// A .NET project's bin folder is build output (C++ load_folders), and so is all of a CMake build tree
 	bool dotnet = false;
+	bool cmake_cache = false;
+	bool cmake_lists = false;
 	if (mode == DISK_FULL)
 	{
-		for (size_t i = 0; i < n && !dotnet; ++i)
+		for (size_t i = 0; i < n; ++i)
 		{
 			if ((entries[i].flags & SYS_STATE_DIRECTORY) != 0) continue;
 			const dd_string name = sys_listing_name(listing, &entries[i]);
-			dotnet = ends_with_icase(name, ".csproj") || ends_with_icase(name, ".fsproj");
+			dotnet = dotnet || ends_with_icase(name, ".csproj") || ends_with_icase(name, ".fsproj");
+			cmake_cache = cmake_cache || txt_icmp(name, dd_string_cstr("CMakeCache.txt")) == 0;
+			cmake_lists = cmake_lists || txt_icmp(name, dd_string_cstr("CMakeLists.txt")) == 0;
 		}
+		if (cmake_cache && !cmake_lists) n = 0;
 	}
 
 	disk_child* kids = NULL;
@@ -783,7 +787,6 @@ void rt_disk_job_done(const rt_ticket ticket, const dd_block* result)
 		(void)rt_projects_detect();
 	}
 	rt_flow_invalidate(RT_INVALID_LISTS | RT_INVALID_STATUS);
-	rt_explore_refresh();
 }
 
 // Makes folder the workspace: scans its repositories, lists it and reads the repositories' status. An empty

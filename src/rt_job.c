@@ -67,17 +67,12 @@ static sys_priority priority_of(const rt_job_kind kind)
 	switch (kind)
 	{
 	case RT_JOB_SEARCH:
-	case RT_JOB_QUICK:
 	case RT_JOB_LOAD:
 	case RT_JOB_FORMAT:
 	case RT_JOB_TIMELINE:
 	case RT_JOB_CHANGES: return SYS_PRIORITY_INTERACTIVE;
 	case RT_JOB_INDEX:
-	case RT_JOB_REVERSE:
-	case RT_JOB_TRENDS:
-	case RT_JOB_HISTORY:
-	case RT_JOB_EXPLORE: return SYS_PRIORITY_BACKGROUND;
-	case RT_JOB_DEPENDENCIES:
+	case RT_JOB_REVERSE: return SYS_PRIORITY_BACKGROUND;
 	case RT_JOB_UPDATES:
 	case RT_JOB_CRASH: return SYS_PRIORITY_BULK;
 	case RT_JOB_SYMBOLS:

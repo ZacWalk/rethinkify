@@ -86,6 +86,61 @@ static void should_keep_the_typed_text_and_route_it_by_its_prefix(rt_test_run* r
 	rt_quick_free();
 }
 
+// The help's row pressed routes the box by its place in the list, and what the box was for goes when it closes.
+static void should_choose_a_row_by_its_place_and_clear_its_cue(rt_test_run* run)
+{
+	const rt_address_state* a = &rt_state()->address;
+	rt_address_open(RT_PREFIX_HELP);
+	ui_event e;
+	memset(&e, 0, sizeof e);
+	e.type = UI_EV_CHANGE;
+	e.id = RT_TITLE_ADDRESS;
+	e.via = UI_VIA_POINTER;
+	e.item = 3;
+	e.in.text = dd_string_cstr("Go to Line");
+	(void)rt_address_event(NULL, &e, NULL);
+	e.type = UI_EV_COMMIT;
+	(void)rt_address_event(NULL, &e, NULL);
+	rt_test_expect_true(run, a->open && a->prefix == RT_PREFIX_LINE, dd_string_cstr("the third route is the lines"));
+	rt_test_expect_equal_string(run, dd_string_cstr(":"), a->text, dd_string_cstr("the box holds the route's prefix"));
+	rt_address_open(RT_PREFIX_LINE);
+	rt_test_expect_true(run, rt_chrome_message().len != 0, dd_string_cstr("the status bar says what to type"));
+	rt_address_close();
+	rt_test_expect_equal_string(run, (dd_string){0}, rt_chrome_message(), dd_string_cstr("the hint goes with the box"));
+	rt_address_free();
+	rt_quick_free();
+}
+
+// The hint is the mode's own while only its prefix is there, and the status bar follows the prefix typed.
+static void should_say_what_the_box_is_for_until_text_is_typed(rt_test_run* run)
+{
+	rt_address_open(RT_PREFIX_FILE);
+	const dd_string files = rt_address_cue();
+	rt_test_expect_true(run, files.len != 0, dd_string_cstr("the empty box says what it searches"));
+	type_text("@");
+	const dd_string symbols = rt_address_cue();
+	rt_test_expect_true(run, symbols.len != 0 && !dd_string_eq(files, symbols),
+	                    dd_string_cstr("a prefix changes the hint"));
+	rt_test_expect_equal_string(run, symbols, rt_chrome_message(), dd_string_cstr("and the status bar with it"));
+	type_text("@run");
+	rt_test_expect_equal_string(run, (dd_string){0}, rt_address_cue(), dd_string_cstr("typed text needs no hint"));
+	rt_address_close();
+	rt_test_expect_equal_string(run, (dd_string){0}, rt_address_cue(), dd_string_cstr("nor does a closed box"));
+	rt_test_expect_equal_string(run, (dd_string){0}, rt_chrome_message(), dd_string_cstr("the status bar is cleared"));
+	rt_address_free();
+	rt_quick_free();
+}
+
+static void should_say_what_the_box_is_for_until_text_is_typed_case(dd_test* t)
+{
+	rt_test_case(t, should_say_what_the_box_is_for_until_text_is_typed);
+}
+
+static void should_choose_a_row_by_its_place_and_clear_its_cue_case(dd_test* t)
+{
+	rt_test_case(t, should_choose_a_row_by_its_place_and_clear_its_cue);
+}
+
 static void should_route_each_prefix_to_its_provider_case(dd_test* t)
 {
 	rt_test_case(t, should_route_each_prefix_to_its_provider);
@@ -102,10 +157,13 @@ static void should_keep_the_typed_text_and_route_it_by_its_prefix_case(dd_test* 
 }
 
 static const dd_test_case cases[] = {
+	{"should_say_what_the_box_is_for_until_text_is_typed", should_say_what_the_box_is_for_until_text_is_typed_case},
 	{"should_route_each_prefix_to_its_provider", should_route_each_prefix_to_its_provider_case},
 	{"should_pass_the_rest_after_the_prefix", should_pass_the_rest_after_the_prefix_case},
 	{"should_keep_the_typed_text_and_route_it_by_its_prefix",
      should_keep_the_typed_text_and_route_it_by_its_prefix_case},
+	{"should_choose_a_row_by_its_place_and_clear_its_cue",
+     should_choose_a_row_by_its_place_and_clear_its_cue_case},
 };
 
 const dd_test_suite rt_address_suite = {"address", cases, sizeof cases / sizeof cases[0]};

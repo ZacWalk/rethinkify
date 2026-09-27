@@ -31,20 +31,18 @@ typedef enum rt_spell_mode
 
 typedef struct rt_settings
 {
-	int32_t text_size;              // Font/TextSize, RT_FONT_TEXT_DEFAULT, 8..72
-	int32_t list_size;              // Font/ListSize, RT_FONT_LIST_DEFAULT, 8..72
-	double panel_ratio;             // Splitter/PanelRatio, 0.2, 0.05..0.95: the sidebar's share when it is shown
-	double review_ratio;            // Splitter/ReviewRatio, 0.28, 0.05..0.95: the same for the Review queue
-	double diff_ratio;              // Splitter/DiffRatio: the baseline's share of the split diff
-	bool inline_diff;               // View/InlineDiff: removed lines above added lines
-	bool diff_markers;              // View/DiffMarkers: keep the source view in Navigate
-	bool sidebar_overview;          // View/SidebarOverview, true
-	bool projects_expanded;         // View/ProjectsExpanded, true
-	bool check_dependencies_online; // Review/CheckDependenciesOnline, false
-	bool send_crash_reports;        // Help/SendCrashReports, true
-	bool word_wrap;                 // View/WordWrap, true
-	bool navigate;                  // View/Navigate, true: a document starts in Navigate rather than Edit
-	rt_spell_mode spell_check;      // View/SpellCheck, auto
+	int32_t text_size;         // Font/TextSize, RT_FONT_TEXT_DEFAULT, 8..72
+	int32_t list_size;         // Font/ListSize, RT_FONT_LIST_DEFAULT, 8..72
+	double panel_ratio;        // Splitter/PanelRatio, 0.2, 0.05..0.95: the sidebar's share when it is shown
+	double review_ratio;       // Splitter/ReviewRatio, 0.28, 0.05..0.95: the same for the Review queue
+	double diff_ratio;         // Splitter/DiffRatio: the baseline's share of the split diff
+	bool inline_diff;          // View/InlineDiff: removed lines above added lines
+	bool diff_markers;         // View/DiffMarkers: keep the source view in Read
+	bool projects_expanded;    // View/ProjectsExpanded, true
+	bool send_crash_reports;   // Help/SendCrashReports, true
+	bool word_wrap;            // View/WordWrap, true
+	bool navigate;             // View/Navigate, true: a document starts in Read rather than Edit
+	rt_spell_mode spell_check; // View/SpellCheck, auto
 } rt_settings;
 
 // A list of UTF-8 strings, most recent first, each copied into the list's own growable arena. The capacity is fixed when
@@ -106,25 +104,6 @@ dd_status rt_run_overrides_set(rt_run_overrides* runs, dd_string folder, dd_stri
 // The command of folder, when the project has its own: *found is false otherwise.
 dd_string rt_run_overrides_command(const rt_run_overrides* runs, dd_string folder, bool* found);
 
-// The section and key of each setting and list entry, spelled as rethinkify.ini spells them.
-typedef enum rt_key
-{
-	RT_KEY_TEXT_SIZE = 0,
-	RT_KEY_LIST_SIZE,
-	RT_KEY_PANEL_RATIO,
-	RT_KEY_REVIEW_RATIO,
-	RT_KEY_SIDEBAR_OVERVIEW,
-	RT_KEY_PROJECTS_EXPANDED,
-	RT_KEY_CHECK_DEPENDENCIES_ONLINE,
-	RT_KEY_SEND_CRASH_REPORTS,
-	RT_KEY_PROJECTS_COUNT,
-	RT_KEY_WORD_WRAP,
-	RT_KEY_NAVIGATE,
-	RT_KEY_SPELL_CHECK,
-	RT_KEY_STARTUP_FOLDER,
-	RT_KEY_STARTUP_DOCUMENT,
-} rt_key;
-
 // Loads every setting and list the store holds into settings and session. A missing or unreadable value takes its default,
 // and an out-of-range one is clamped. Paths are normalised, and a path that is not absolute is taken as none. Projects are
 // read into session->runs.
@@ -138,8 +117,5 @@ bool rt_settings_save_spell_check(sys_settings* ini, rt_spell_mode mode);
 
 // Writes Help/SendCrashReports alone. The Help menu writes it as it changes.
 bool rt_settings_save_send_crash_reports(sys_settings* ini, bool on);
-
-// Writes Review/CheckDependenciesOnline alone. The Review menu writes it as it changes.
-bool rt_settings_save_check_dependencies_online(sys_settings* ini, bool on);
 
 #endif

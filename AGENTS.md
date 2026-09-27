@@ -61,7 +61,7 @@ repo-wide DLL copies.
 ## Boundaries
 
 - **Always:** keep [MCP](docs/mcp.md) in sync with `rt_cmd_rows` and `rt_mcp_tool_table`, and [review](docs/review.md)
-  with `src/rt_signals.h`; allocate through `rt_alloc()` and release packed blocks with `rt_block_free`.
+  with `src/rt_review.h`; allocate through `rt_alloc()` and release packed blocks with `rt_block_free`.
 - **Ask first:** moving the libdesktop pin (`cmake/dd-dependencies.json`); changing a settings key
   (`src/rt_settings.c`), an MCP tool's name or schema, a command's tier, or what a crash report holds
   (`src/rt_updates.c`).
@@ -78,14 +78,15 @@ repo-wide DLL copies.
 3. Format: `.\dd.ps1 fmt`.
 4. A command, tool or tier changed: pass `rethinkify-cmd`, `rethinkify-mcp-unit`, `rethinkify-agent` and `rethinkify-mcp`
    (the last two need Python 3.9+). Threads or memory changed: `.\dd.ps1 asan`. Icons changed: run both icon checks.
-5. Report the commands you ran, what failed, and the platforms you did not check.
+5. Report the commands you ran, what failed, and the platforms you did not check. CI builds Windows Release only,
+   without the sanitizers.
 
 ## Documents
 
 | Read | When |
 | --- | --- |
 | [Design](docs/design.md), [apps](../dd/docs/apps.md#the-design-in-brief) | Architecture, views and commands |
-| [Review](docs/review.md) | Signals, levels and limits |
+| [Review](docs/review.md) | The queue, marks, notes and the checkpoint |
 | [MCP](docs/mcp.md), [libdesktop agent mode](../libdesktop/docs/mcp.md) | Tools, permissions and agent tests |
 | [Deployment](docs/deployment.md) | Packages, releases, updates and crash reports |
 | [Memory](../dd/docs/memory.md#the-rules), [threads](../dd/docs/threads.md#the-rules) | Ownership, jobs and posts |

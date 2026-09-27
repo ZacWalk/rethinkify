@@ -13,9 +13,9 @@ static const rt_scheme graphite = {
 	.panel = UINT32_C(0xFF252525),
 	.canvas = UINT32_C(0xFF1E1E1E),
 	.field = UINT32_C(0xFF161616),
-	.menu = UINT32_C(0xFF303030),
+	.menu = UINT32_C(0xFF242424),
 	.hairline = UINT32_C(0xFF3C3C3C),
-	.hover = UINT32_C(0xFF343434),
+	.hover = UINT32_C(0xFF383838),
 	.selected = UINT32_C(0xFF3E3E3E),
 	.selected_focus = UINT32_C(0xFF764A24),
 	.current_line = UINT32_C(0xFF282828),
@@ -27,9 +27,9 @@ static const rt_scheme graphite = {
 	.text_selection = UINT32_C(0xFF784F26),
 };
 
-static const ui_color finding_info = UINT32_C(0xFFDEA66E);
-static const ui_color finding_caution = UINT32_C(0xFF48ACEC);
-static const ui_color finding_warning = UINT32_C(0xFF545CE8);
+static const ui_color level_info = UINT32_C(0xFFDEA66E);
+static const ui_color level_caution = UINT32_C(0xFF48ACEC);
+static const ui_color level_warning = UINT32_C(0xFF545CE8);
 static const ui_color changed_line = UINT32_C(0xFF73B948);
 
 const rt_scheme* rt_palette_current(void)
@@ -37,19 +37,9 @@ const rt_scheme* rt_palette_current(void)
 	return &graphite;
 }
 
-ui_color rt_finding_colour(const int32_t level)
+ui_color rt_level_colour(const int32_t level)
 {
-	return level >= 2 ? finding_warning : level == 1 ? finding_caution : finding_info;
-}
-
-ui_color rt_finding_background(const rt_scheme* scheme, const int32_t level)
-{
-	return rt_colour_lerp(scheme->canvas, rt_finding_colour(level), 0.13f);
-}
-
-ui_color rt_finding_text(const rt_scheme* scheme, const int32_t level)
-{
-	return rt_colour_lerp(rt_finding_colour(level), scheme->text, 0.55f);
+	return level >= 2 ? level_warning : level == 1 ? level_caution : level_info;
 }
 
 ui_color rt_changed_line_colour(void)

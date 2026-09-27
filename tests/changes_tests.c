@@ -15,6 +15,7 @@
 
 #include "rt_app.h"
 #include "rt_diff.h"
+#include "rt_diffview.h"
 #include "rt_git.h"
 #include "rt_path.h"
 #include "rt_seams.h"
@@ -29,7 +30,7 @@ typedef struct fake_git
 {
 	const char* output; // the lines git writes, each ended by a line feed
 	int32_t exit_code;
-	dd_status status;   // what the run returns; anything but DD_OK means the program did not start
+	dd_status status; // what the run returns; anything but DD_OK means the program did not start
 	int32_t calls;
 	bool asked_for_head;
 } fake_git;
@@ -142,6 +143,69 @@ static void should_show_a_files_changes_beside_head(rt_test_run* run)
 	dd_arena_free(&proc);
 }
 
+// An allocator that adds up the bytes it is asked for.
+typedef struct counting_allocator
+{
+	const dd_allocator* inner;
+	size_t asked;
+} counting_allocator;
+
+static void* counting_alloc(void* ctx, size_t size)
+{
+	counting_allocator* c = ctx;
+	c->asked += size;
+	return dd_alloc(c->inner, size);
+}
+
+static void counting_free(void* ctx, void* p, size_t size)
+{
+	dd_free(((counting_allocator*)ctx)->inner, p, size);
+}
+
+static void should_read_a_long_text_from_git_in_linear_memory(rt_test_run* run)
+{
+	enum
+	{
+		LINES = 40000,
+		LINE_BYTES = 32,
+	};
+	const size_t size = (size_t)LINES * LINE_BYTES;
+	char* text = dd_alloc(rt_alloc(), size + 1);
+	if (text == NULL)
+	{
+		rt_test_expect_true(run, false, dd_string_cstr("the text could not be made"));
+		return;
+	}
+	for (size_t i = 0; i < LINES; ++i)
+	{
+		memset(text + i * LINE_BYTES, 'a' + (int)(i % 26), LINE_BYTES - 1);
+		text[i * LINE_BYTES + LINE_BYTES - 1] = '\n';
+	}
+	text[size] = 0;
+	fake_git fake = {text, 0, DD_OK, 0, false};
+	seam_guard guard;
+	install_fake(&guard, &fake);
+	counting_allocator counted = {rt_alloc(), 0};
+	const dd_allocator counting = {counting_alloc, counting_free, &counted};
+	dd_arena scratch;
+	dd_arena proc;
+	dd_arena_init_growable(&scratch, &counting, 64 * 1024);
+	dd_arena_init_growable(&proc, rt_alloc(), 64 * 1024);
+	const dd_block* result = NULL;
+	const rt_changes_input in = head_input(ld_string_make((const uint8_t*)text, size));
+	const rt_changes_model* m = run_request(run, &in, &scratch, &proc, &result);
+	restore_seams(&guard);
+	if (m != NULL)
+	{
+		rt_test_expect_equal_size(run, 0, m->change_count, dd_string_cstr("the whole text came back"));
+		rt_test_expect_true(run, counted.asked < size * 40, dd_string_cstr("the memory asked for stays near the text's size"));
+	}
+	rt_block_free(result);
+	dd_arena_free(&scratch);
+	dd_arena_free(&proc);
+	dd_free(rt_alloc(), text, size + 1);
+}
+
 static void should_say_a_file_head_lacks_is_all_new(rt_test_run* run)
 {
 	fake_git fake = {"", 128, DD_OK, 0, false};
@@ -207,9 +271,11 @@ static void should_compare_with_the_checkpoint_text(rt_test_run* run)
 	restore_seams(&guard);
 	if (m != NULL)
 	{
-		rt_test_expect_equal_size(run, 0, (size_t)fake.calls, dd_string_cstr("git is not asked when the checkpoint kept the text"));
+		rt_test_expect_equal_size(run, 0, (size_t)fake.calls,
+		                          dd_string_cstr("git is not asked when the checkpoint kept the text"));
 		rt_test_expect_true(run, m->against == RT_CHANGES_AGAINST_CHECKPOINT, dd_string_cstr("named the checkpoint"));
-		rt_test_expect_equal_size(run, 1, m->added, dd_string_cstr("one line added, read without its carriage returns"));
+		rt_test_expect_equal_size(run, 1, m->added,
+		                          dd_string_cstr("one line added, read without its carriage returns"));
 		rt_test_expect_equal_size(run, 1, m->removed, dd_string_cstr("one line removed"));
 	}
 	rt_block_free(result);
@@ -310,7 +376,8 @@ static void should_say_a_deleted_file_is_no_longer_on_disk(rt_test_run* run)
 	const dd_block* result = NULL;
 	const rt_changes_model* m = run_request(run, &in, &scratch, &proc, &result);
 	restore_seams(&guard);
-	if (m != NULL) rt_test_expect_true(run, (m->flags & RT_CHANGES_HEAD_MISSING) != 0, dd_string_cstr("the file is gone"));
+	if (m != NULL)
+		rt_test_expect_true(run, (m->flags & RT_CHANGES_HEAD_MISSING) != 0, dd_string_cstr("the file is gone"));
 	rt_block_free(result);
 	dd_arena_free(&scratch);
 	dd_arena_free(&proc);
@@ -333,9 +400,9 @@ static void should_show_a_git_deletion_without_opening_a_document(rt_test_run* r
 {
 	dd_string marker;
 	dd_string path;
-	if (!rt_test_file(run, dd_string_cstr(".git"), &marker) ||
-	    !rt_test_file(run, dd_string_cstr("deleted.c"), &path) ||
-	    !rt_test_write_file(run, marker, dd_string_bytes(dd_string_cstr("gitdir: elsewhere\n")))) return;
+	if (!rt_test_file(run, dd_string_cstr(".git"), &marker) || !rt_test_file(run, dd_string_cstr("deleted.c"), &path) ||
+	    !rt_test_write_file(run, marker, dd_string_bytes(dd_string_cstr("gitdir: elsewhere\n"))))
+		return;
 
 	dd_test* t = rt_test_of(run);
 	deleted_fixture fixture = {.git = {"one\ntwo\n", 0, DD_OK, 0, false}};
@@ -350,8 +417,8 @@ static void should_show_a_git_deletion_without_opening_a_document(rt_test_run* r
 		seams.run_process = fake_run_process;
 		seams.post = changes_post;
 		rt_seams_set(&seams);
-		const dd_string saved_git = app->history.git;
-		app->history.git = dd_string_cstr("fake-git");
+		const dd_string saved_git = app->git.path;
+		app->git.path = dd_string_cstr("fake-git");
 		if (DD_EXPECT_OK(t, rt_changes_show(path, false)) && DD_EXPECT(t, !rt_changes_pending()) &&
 		    DD_EXPECT_OK(t, sys_event_wait(&fixture.delivered, 5000)))
 		{
@@ -378,7 +445,7 @@ static void should_show_a_git_deletion_without_opening_a_document(rt_test_run* r
 			}
 		}
 		rt_jobs_stop(&app->jobs);
-		app->history.git = saved_git;
+		app->git.path = saved_git;
 		rt_seams_set(&original);
 	}
 	rt_changes_close();
@@ -390,6 +457,11 @@ static void should_show_a_git_deletion_without_opening_a_document(rt_test_run* r
 static void should_show_a_files_changes_beside_head_case(dd_test* t)
 {
 	rt_test_case(t, should_show_a_files_changes_beside_head);
+}
+
+static void should_read_a_long_text_from_git_in_linear_memory_case(dd_test* t)
+{
+	rt_test_case(t, should_read_a_long_text_from_git_in_linear_memory);
 }
 
 static void should_say_a_file_head_lacks_is_all_new_case(dd_test* t)
@@ -427,15 +499,73 @@ static void should_show_a_git_deletion_without_opening_a_document_case(dd_test* 
 	rt_test_case(t, should_show_a_git_deletion_without_opening_a_document);
 }
 
+// A removed row has no working line, so the line that follows it stands for it, and the one before at the end.
+static void should_name_the_working_line_at_the_diffs_cursor(rt_test_run* run)
+{
+	static const rt_diff_row rows[] = {{0, 0, RT_DIFF_SAME},
+	                                   {1, -1, RT_DIFF_REMOVED},
+	                                   {2, 1, RT_DIFF_SAME},
+	                                   {3, -1, RT_DIFF_REMOVED}};
+	rt_diff_state* d = &rt_state()->diff;
+	const rt_diff_state saved = *d;
+	d->rows = (rt_diff_rows){rows, sizeof rows / sizeof rows[0]};
+	d->cursor_row = RT_DIFF_NO_CHANGE;
+	rt_test_expect_true(run, rt_diffview_line() == -1, dd_string_cstr("no cursor, no line"));
+	d->cursor_row = 1;
+	rt_test_expect_true(run, rt_diffview_line() == 1, dd_string_cstr("the line after a removed one"));
+	d->cursor_row = 3;
+	rt_test_expect_true(run, rt_diffview_line() == 1, dd_string_cstr("the line before one removed at the end"));
+	*d = saved;
+}
+
+// Inline rows show what a change removes above what it adds, side by side rows pair them.
+static void should_name_the_working_line_a_shown_row_stands_for(rt_test_run* run)
+{
+	static const ui_hunk hunks[] =
+		{{.left_first = 0, .left_count = 2, .right_first = 0, .right_count = 2, .kind = UI_HUNK_SAME},
+	     {.left_first = 2, .left_count = 3, .right_first = 2, .right_count = 1, .kind = UI_HUNK_CHANGED},
+	     {.left_first = 5, .left_count = 2, .right_first = 3, .right_count = 0, .kind = UI_HUNK_REMOVED},
+	     {.left_first = 7, .left_count = 1, .right_first = 3, .right_count = 1, .kind = UI_HUNK_SAME},
+	     {.left_first = 8, .left_count = 1, .right_first = 4, .right_count = 0, .kind = UI_HUNK_REMOVED}};
+	static const int32_t inline_lines[] = {0, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3};
+	static const int32_t side_lines[] = {0, 1, 2, 2, 2, 3, 3, 3, 3, 3};
+	ui_diff_state st = {.unified = 1};
+	st.diff.hunks = hunks;
+	st.diff.hunk_count = sizeof hunks / sizeof hunks[0];
+	for (size_t i = 0; i < sizeof inline_lines / sizeof inline_lines[0]; ++i)
+		rt_test_expect_true(run, rt_diffview_line_at(&st, i) == inline_lines[i],
+		                    dd_string_cstr("an inline row's line"));
+	st.unified = 0;
+	for (size_t i = 0; i < sizeof side_lines / sizeof side_lines[0]; ++i)
+		rt_test_expect_true(run, rt_diffview_line_at(&st, i) == side_lines[i],
+		                    dd_string_cstr("a side by side row's line"));
+	st.diff.hunk_count = 0;
+	rt_test_expect_true(run, rt_diffview_line_at(&st, 0) == -1, dd_string_cstr("no rows, no line"));
+}
+
+static void should_name_the_working_line_a_shown_row_stands_for_case(dd_test* t)
+{
+	rt_test_case(t, should_name_the_working_line_a_shown_row_stands_for);
+}
+
+static void should_name_the_working_line_at_the_diffs_cursor_case(dd_test* t)
+{
+	rt_test_case(t, should_name_the_working_line_at_the_diffs_cursor);
+}
+
 static const dd_test_case cases[] = {
+	{"should_name_the_working_line_a_shown_row_stands_for", should_name_the_working_line_a_shown_row_stands_for_case},
+	{"should_name_the_working_line_at_the_diffs_cursor", should_name_the_working_line_at_the_diffs_cursor_case},
 	{"should_show_a_files_changes_beside_head", should_show_a_files_changes_beside_head_case},
+	{"should_read_a_long_text_from_git_in_linear_memory", should_read_a_long_text_from_git_in_linear_memory_case},
 	{"should_say_a_file_head_lacks_is_all_new", should_say_a_file_head_lacks_is_all_new_case},
 	{"should_say_when_git_cannot_start", should_say_when_git_cannot_start_case},
 	{"should_compare_with_the_checkpoint_text", should_compare_with_the_checkpoint_text_case},
 	{"should_show_the_same_rows_for_a_fixed_pair_of_texts", should_show_the_same_rows_for_a_fixed_pair_of_texts_case},
 	{"should_compare_a_file_with_the_disk", should_compare_a_file_with_the_disk_case},
 	{"should_say_a_deleted_file_is_no_longer_on_disk", should_say_a_deleted_file_is_no_longer_on_disk_case},
-	{"should_show_a_git_deletion_without_opening_a_document", should_show_a_git_deletion_without_opening_a_document_case},
+	{"should_show_a_git_deletion_without_opening_a_document",
+     should_show_a_git_deletion_without_opening_a_document_case},
 };
 
 const dd_test_suite rt_changes_suite = {"changes", cases, sizeof cases / sizeof cases[0]};

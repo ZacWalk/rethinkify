@@ -8,7 +8,6 @@
 #include "rt_sidebar.h"
 
 #include "rt_app.h"
-#include "rt_code.h"
 #include "rt_flow.h"
 #include "rt_queue.h"
 #include "rt_search.h"
@@ -19,7 +18,6 @@
 #include "libdesktop/sys/log.h"
 
 #include <stddef.h>
-#include <stdio.h>
 #include <string.h>
 
 // clang-format off
@@ -29,18 +27,9 @@ static const ui_def sidebar_def[] = {
 	{.kind = UI_LABEL, .id = RT_SIDE_TAB_FILES, .text = DD_STR("Files")},
 	{.kind = UI_LABEL, .id = RT_SIDE_TAB_SEARCH, .text = DD_STR("Search")},
 	{.kind = UI_SWITCH, .children = 3, .id = RT_SIDE_PAGES, .grow = 1, .state = offsetof(rt_sidebar_view, pages)},
-	// RT_TAB_FILES: optional filter chip and workspace tree
+	// RT_TAB_FILES: the workspace tree
 	{.kind = UI_SCROLL, .children = 1, .id = RT_SIDE_FILES_SCROLL, .grow = 1,
 	 .state = offsetof(rt_sidebar_view, files_scroll), .text = DD_STR("Files panel"), .flags = UI_SCROLL_SPLIT_RAIL},
-	{.kind = UI_COLUMN, .children = 2},
-	{.kind = UI_ROW, .children = 2, .id = RT_SIDE_FILTER, .height = 24, .pad_x = 8, .gap = 4, .align = UI_ALIGN_CENTRE,
-	 .state = offsetof(rt_sidebar_view, filter_row), .flags = UI_PANEL | UI_HIDDEN},
-	{.kind = UI_LABEL, .id = RT_SIDE_FILTER_LABEL, .grow = 1, .state = offsetof(rt_sidebar_view, filter_label),
-	 .buffer = offsetof(rt_sidebar_view, filter_text), .capacity = sizeof(((rt_sidebar_view*)0)->filter_text),
-	 .style = UI_TEXT_SMALL},
-	{.kind = UI_BUTTON, .id = RT_SIDE_FILTER_CLEAR, .width = 20, .height = 20,
-	 .state = offsetof(rt_sidebar_view, filter_clear), .icon = RT_ICON_CLOSE, .style = UI_BUTTON_ICON,
-	 .flags = UI_NO_FOCUS},
 	{.kind = UI_LIST, .id = RT_SIDE_FILES, .style = UI_LIST_TREE, .state = offsetof(rt_sidebar_view, files),
 	 .text = DD_STR("Files"), .flags = UI_SCROLL_CONTENT},
 	// RT_TAB_SEARCH: the query, the mode switch, the count and the results
@@ -221,35 +210,6 @@ static uint32_t tab_id(rt_sidebar_tab tab)
 	return RT_SIDE_TAB_FILES;
 }
 
-static void sync_filter_label(const rt_sidebar_state* s, rt_sidebar_view* v)
-{
-	v->filter_text[0] = '\0';
-	const bool has_cat = s->filter_category < RT_CODE_COUNT;
-	const bool has_day = s->filter_day != 0;
-	if (!has_cat && !has_day) return;
-
-	uint8_t buffer[256];
-	dd_arena arena;
-	dd_arena_init(&arena, dd_slice_of(buffer, sizeof buffer));
-	dd_string day_str = dd_string_make(NULL, 0);
-	if (has_day) (void)rt_code_format_short_day(s->filter_day, &arena, &day_str);
-	const dd_string cat_str = has_cat ? rt_code_category_short_name(s->filter_category) : dd_string_make(NULL, 0);
-
-	if (has_cat && has_day)
-	{
-		(void)snprintf(v->filter_text, sizeof v->filter_text, "Filter: %.*s \xC2\xB7 %.*s", (int)cat_str.len,
-		               (const char*)cat_str.p, (int)day_str.len, (const char*)day_str.p);
-	}
-	else if (has_cat)
-	{
-		(void)snprintf(v->filter_text, sizeof v->filter_text, "Filter: %.*s", (int)cat_str.len, (const char*)cat_str.p);
-	}
-	else
-	{
-		(void)snprintf(v->filter_text, sizeof v->filter_text, "Filter: %.*s", (int)day_str.len, (const char*)day_str.p);
-	}
-}
-
 void rt_sidebar_sync(uint32_t bits)
 {
 	rt_sidebar_state* s = &rt_state()->sidebar;
@@ -257,19 +217,19 @@ void rt_sidebar_sync(uint32_t bits)
 	if ((bits & (RT_INVALID_LISTS | RT_INVALID_REVIEW)) == 0) return;
 	// Search mode shows the Search page over the tab the user chose, as C++'s search panel takes the list's place
 	const rt_sidebar_tab shown = rt_state()->flow.mode.search ? RT_TAB_SEARCH : s->tab;
+	// The page that goes takes the keyboard with it, so the page that comes gets it.
+	const bool keyboard_moves = s->keyboard && v->pages.shown != (uint32_t)shown;
 	v->tabs.selected = tab_id(shown);
 	v->pages.shown = (uint32_t)shown;
 	if (!ui_view_shown(&v->view)) return;
 	if ((bits & RT_INVALID_LISTS) != 0)
 	{
-		const bool filter_on = s->filter_category < RT_CODE_COUNT || s->filter_day != 0;
-		sync_filter_label(s, v);
-		ui_show(&v->view, RT_SIDE_FILTER, filter_on);
 		rt_tree_bind();
 		rt_searchview_bind();
 	}
 	rt_queue_bind();
 	ui_update_view(&v->view);
+	if (keyboard_moves) rt_sidebar_focus();
 }
 
 uint32_t rt_sidebar_fn(void* app, ui_view* view, const ui_event* e, ui_reply* reply)
@@ -278,11 +238,6 @@ uint32_t rt_sidebar_fn(void* app, ui_view* view, const ui_event* e, ui_reply* re
 	if (e->type == UI_EV_OPENED)
 	{
 		rt_flow_invalidate(RT_INVALID_LISTS | RT_INVALID_REVIEW);
-		return UI_DONE;
-	}
-	if (e->type == UI_EV_PRESS && e->id == RT_SIDE_FILTER_CLEAR)
-	{
-		rt_sidebar_clear_filter();
 		return UI_DONE;
 	}
 	if (e->type == UI_EV_SELECT && e->id == RT_SIDE_TABS)
@@ -308,6 +263,11 @@ uint32_t rt_sidebar_fn(void* app, ui_view* view, const ui_event* e, ui_reply* re
 		default: break;
 		}
 		return UI_DONE;
+	}
+	if (e->type == UI_EV_FOCUS &&
+	    (e->id == RT_SIDE_FILES || e->id == RT_SIDE_QUERY || e->id == RT_SIDE_RESULTS || e->id == RT_SIDE_REVIEW))
+	{
+		rt_state()->sidebar.keyboard = e->in.value == 1;
 	}
 	if (e->type == UI_EV_FOCUS && e->in.value == 1 &&
 	    (e->id == RT_SIDE_FILES || e->id == RT_SIDE_QUERY || e->id == RT_SIDE_RESULTS || e->id == RT_SIDE_REVIEW))
@@ -336,22 +296,20 @@ uint32_t rt_sidebar_fn(void* app, ui_view* view, const ui_event* e, ui_reply* re
 	return rt_ui_common(view, e, reply);
 }
 
-void rt_sidebar_clear_filter(void)
-{
-	rt_sidebar_state* s = &rt_state()->sidebar;
-	s->filter_category = RT_CODE_COUNT;
-	s->filter_day = 0;
-	rt_flow_invalidate(RT_INVALID_LISTS);
-}
-
 void rt_sidebar_reset(void)
 {
 	rt_sidebar_state* s = &rt_state()->sidebar;
 	s->tab = RT_TAB_FILES;
-	s->filter_category = RT_CODE_COUNT; // no category: zero is C++ source
-	s->filter_day = 0;
 	s->projects_expanded = true;
 	rt_flow_invalidate(RT_INVALID_LISTS);
+}
+
+void rt_sidebar_focus(void)
+{
+	const uint32_t id = rt_state()->flow.mode.search               ? RT_SIDE_QUERY
+	                    : rt_state()->sidebar.tab == RT_TAB_REVIEW ? RT_SIDE_REVIEW
+	                                                               : RT_SIDE_FILES;
+	(void)ui_focus(&rt_state()->sidebar.view.view, id);
 }
 
 void rt_sidebar_select(rt_sidebar_tab tab)
@@ -378,9 +336,6 @@ void rt_sidebar_menu_run(rt_side_op op, uint32_t side, uint64_t item)
 	case RT_SIDE_FILES_SCROLL:
 	case RT_SIDE_RESULTS_SCROLL:
 	case RT_SIDE_REVIEW_SCROLL:
-	case RT_SIDE_FILTER:
-	case RT_SIDE_FILTER_LABEL:
-	case RT_SIDE_FILTER_CLEAR:
 	case RT_SIDE_QUERY:
 	case RT_SIDE_SEARCH_MODE:
 	case RT_SIDE_MODE_TEXT:
@@ -389,33 +344,4 @@ void rt_sidebar_menu_run(rt_side_op op, uint32_t side, uint64_t item)
 	case RT_SIDE_SEARCH_COUNT:
 	case RT_SIDE_REVIEW_SUMMARY: break;
 	}
-}
-
-dd_string rt_sidebar_record_path(uint32_t side, uint64_t item)
-{
-	switch ((rt_side_id)side)
-	{
-	case RT_SIDE_FILES: return rt_tree_path_of(item);
-	case RT_SIDE_RESULTS: return rt_searchview_path_of(item);
-	case RT_SIDE_REVIEW: return rt_queue_path_of(item);
-	case RT_SIDE_COLUMN:
-	case RT_SIDE_TABS:
-	case RT_SIDE_TAB_FILES:
-	case RT_SIDE_TAB_SEARCH:
-	case RT_SIDE_PAGES:
-	case RT_SIDE_FILES_SCROLL:
-	case RT_SIDE_RESULTS_SCROLL:
-	case RT_SIDE_REVIEW_SCROLL:
-	case RT_SIDE_FILTER:
-	case RT_SIDE_FILTER_LABEL:
-	case RT_SIDE_FILTER_CLEAR:
-	case RT_SIDE_QUERY:
-	case RT_SIDE_SEARCH_MODE:
-	case RT_SIDE_MODE_TEXT:
-	case RT_SIDE_MODE_WORD:
-	case RT_SIDE_MODE_REFS:
-	case RT_SIDE_SEARCH_COUNT:
-	case RT_SIDE_REVIEW_SUMMARY: break;
-	}
-	return (dd_string){0};
 }

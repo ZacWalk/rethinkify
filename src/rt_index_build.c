@@ -225,19 +225,14 @@ dd_status rt_index_read_source(const dd_string path, const uint64_t max_bytes, r
 dd_status rt_index_worker_parse(rt_index_worker* worker, const uint32_t file, const dd_string path,
                                 const dd_string text, rt_index_record* out)
 {
-	const rt_language language = rt_code_language_of(path);
-	const rt_language parser = language == RT_LANG_NONE ? RT_LANG_CPP
-	                                                    : language; // cpp_index.cpp reads an unknown file as C++
 	rt_parsed_file parsed;
 	memset(&parsed, 0, sizeof parsed);
-	const dd_status st = parser == RT_LANG_CPP ? rt_cparse_file(text, file, &worker->names, NULL, NULL,
-	                                                            &worker->scratch, &worker->store, &parsed)
-	                                           : rt_lang_parse(parser, text, file, &worker->names, NULL, NULL,
-	                                                           &worker->scratch, &worker->store, &parsed);
+	const dd_status st = rt_lang_parse(rt_code_syntax_of(path), text, file, &worker->names, &worker->scratch,
+	                                   &worker->store, &parsed);
 
 	memset(out, 0, sizeof *out);
 	out->file = file;
-	out->language = language;
+	out->language = rt_code_language_of(path);
 	if (st != DD_OK)
 	{
 		worker->failed = true;

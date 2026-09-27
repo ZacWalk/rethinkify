@@ -8,7 +8,6 @@
 #include "rt_chrome.h"
 
 #include "rt_app.h"
-#include "rt_explore_view.h"
 #include "rt_test_support.h"
 #include "rt_ui.h"
 
@@ -113,28 +112,23 @@ static void should_fit_the_bars_without_losing_the_active_input(rt_test_run* run
 	if (rt_test_expect_true(run, pf_window_open(RT_WINDOW_MAIN, &desc) == DD_OK, dd_string_cstr("window opens")))
 	{
 		static const ui_slot slots[] = {{.slot = RT_SLOT_TITLE, .dock = UI_TOP},
-		                                {.slot = RT_SLOT_STATUS, .dock = UI_BOTTOM},
-		                                {.slot = RT_SLOT_DOCS, .dock = UI_FILL}};
+		                                {.slot = RT_SLOT_STATUS, .dock = UI_BOTTOM}};
 		ui_window* w = pf_window_ui(RT_WINDOW_MAIN);
-		ui_window_set_slots(w, (ui_slot_list){slots, 3});
+		ui_window_set_slots(w, (ui_slot_list){slots, 2});
 		rt_chrome_init();
-		rt_explore_view_init();
 		rt_app* state = rt_state();
 		rt_title_view* title = &state->chrome.title;
 		rt_status_view* status = &state->chrome.status;
-		rt_explore_view_block* explore = (rt_explore_view_block*)rt_explore_view_view();
 		const rt_view_content content = state->flow.mode.content;
 		const bool navigate = state->settings.navigate;
 		state->settings.navigate = true;
 		const dd_string update = state->updates.available;
-		const rt_explore_lens lens = state->explore.lens;
 		const uint32_t invalid = state->flow.invalid;
 		const dd_string message = rt_chrome_message();
 		char saved_message[RT_CHROME_TEXT];
 		if (message.len != 0) memcpy(saved_message, message.p, message.len);
 		rt_chrome_set_message(dd_string_cstr("Loading the selected document"));
 		state->updates.available = dd_string_cstr("2.0");
-		state->explore.lens = RT_LENS_MAP;
 		state->flow.mode.content = RT_VIEW_EDIT_TEXT;
 		rt_doc* doc = NULL;
 		if (rt_test_expect_true(run, rt_doc_new(dd_string_cstr("bars.c"), &doc) == DD_OK,
@@ -145,7 +139,6 @@ static void should_fit_the_bars_without_losing_the_active_input(rt_test_run* run
 		}
 		DD_EXPECT(t, ui_window_set_view(w, RT_SLOT_TITLE, &title->view, rt_chrome_title_fn, NULL) == DD_OK);
 		DD_EXPECT(t, ui_window_set_view(w, RT_SLOT_STATUS, &status->view, rt_chrome_status_fn, NULL) == DD_OK);
-		DD_EXPECT(t, ui_window_set_view(w, RT_SLOT_DOCS, &explore->view, rt_explore_view_fn, NULL) == DD_OK);
 		state->address.open = true;
 		rt_chrome_sync_title();
 		DD_EXPECT(t, ui_set_text(&title->view, RT_TITLE_ADDRESS, dd_string_cstr("needle")) == DD_OK);
@@ -158,28 +151,23 @@ static void should_fit_the_bars_without_losing_the_active_input(rt_test_run* run
 		DD_EXPECT(t, title->forward.control.bounds.width == 0 && title->new_version.control.bounds.width == 0);
 		DD_EXPECT(t, title->compact_view.control.bounds.width > 0 && title->menu.control.bounds.width > 0);
 		DD_EXPECT(t, title->close.control.bounds.x + title->close.control.bounds.width <= 480);
-		DD_EXPECT(t, status->markers.control.bounds.width == 0 && status->wrap.control.bounds.width == 0);
+		DD_EXPECT(t, status->cursor.control.bounds.width == 0);
 		DD_EXPECT(t, status->message.control.bounds.width >= 200 && status->compact_mode.control.bounds.width > 0);
-		DD_EXPECT(t, explore->lens_picker.key == RT_EXPLORE_TAB_MAP && explore->lens_picker.control.bounds.width > 0);
-		DD_EXPECT(t, explore->option_picker.binding.count == 5 && explore->legend.control.bounds.width == 0);
-		const ui_event choose = {.type = UI_EV_SELECT, .id = RT_EXPLORE_LENS_PICKER, .item = RT_EXPLORE_TAB_CHANGES};
-		DD_EXPECT(t, rt_explore_view_fn(NULL, &explore->view, &choose, NULL) == UI_DONE);
-		rt_explore_view_sync(RT_INVALID_EXPLORE);
-		DD_EXPECT(t, explore->option_picker.binding.count == 2);
 		resize_bars(run, w, 380);
 		DD_EXPECT(t, title->address.control.bounds.width >= 80 && title->view.focus == RT_TITLE_ADDRESS);
 		resize_bars(run, w, 1280);
 		DD_EXPECT(t, title->view.focus == RT_TITLE_ADDRESS && title->forward.control.bounds.width > 0);
 		rt_test_expect_equal_string(run, dd_string_cstr("needle"), dd_string_cstr(title->address_text),
 		                            dd_string_cstr("resizing keeps the typed text"));
-		DD_EXPECT(t, status->wrap.control.bounds.width > 0 && explore->legend.control.bounds.width > 0);
-		DD_EXPECT(t, explore->lenses.control.bounds.width > 0 && explore->changes_mode.control.bounds.width > 0);
+		DD_EXPECT(t, status->changes.control.bounds.width > 0 && status->cursor.control.bounds.width > 0);
 		const ld_point middle = {640, 24};
 		DD_EXPECT(t, ui_window_hit(w, middle) == UI_HIT_CLIENT);
 		state->address.open = false;
 		rt_chrome_sync_title();
 		resize_bars(run, w, 1280);
-		DD_EXPECT(t, ui_window_hit(w, middle) == UI_HIT_CAPTION);
+		const ld_rectf search = title->search.control.bounds;
+		DD_EXPECT(t, search.width > 0 && ui_window_hit(w, middle) == UI_HIT_CLIENT);
+		DD_EXPECT(t, ui_window_hit(w, (ld_point){640, 2}) == UI_HIT_CAPTION);
 		const ld_rectf crumbs = title->crumbs.control.bounds;
 		DD_EXPECT(t, crumbs.width > 0 && ui_window_hit(w, (ld_point){(int32_t)crumbs.x + 8, 24}) == UI_HIT_CLIENT);
 		DD_EXPECT(t, title->crumbs.count >= 1 && (title->crumb_items[0].flags & UI_CRUMB_DIVIDER) != 0);
@@ -194,11 +182,9 @@ static void should_fit_the_bars_without_losing_the_active_input(rt_test_run* run
 		state->flow.mode.content = content;
 		state->settings.navigate = navigate;
 		state->updates.available = update;
-		state->explore.lens = lens;
 		(void)pf_window_close(RT_WINDOW_MAIN);
 		rt_chrome_set_message(dd_string_make((const uint8_t*)saved_message, message.len));
 		state->flow.invalid = invalid;
-		rt_explore_view_free();
 		if (doc != NULL) rt_doc_free(rt_docs_remove(&state->docs, doc));
 	}
 	(void)pf_end();

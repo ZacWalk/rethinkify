@@ -11,6 +11,7 @@
 
 #include "rt_app.h"
 #include "rt_changes.h"
+#include "rt_code.h"
 #include "rt_diff.h"
 #include "rt_docview.h"
 #include "rt_flow.h"
@@ -27,7 +28,12 @@ typedef struct diffview_cache
 	txt_buffer* left;
 	txt_buffer* right;
 	const rt_changes_model* bound_model;
+	uint64_t key; // the file the bound rows are of
 	uint32_t generation;
+	bool kept; // the next model is the same file's: its rows show where these did
+	ui_scroll_point kept_offset;
+	int32_t kept_line;
+	size_t kept_change;
 	dd_arena arena;
 	dd_arena_mark mark;
 	bool ready;
@@ -168,6 +174,25 @@ static size_t map_row(const ui_diff_state* st, size_t row, bool to_model, size_t
 	return RT_DIFF_NO_CHANGE;
 }
 
+// Scrolls to the cursor's row with a few lines about it. What a change takes away has no line to name, so the line before
+// the change is what shows, with the change below it.
+static void reveal_cursor(ui_view* view, uint32_t id)
+{
+	enum
+	{
+		ABOVE = 3,
+		BELOW = 8,
+	};
+	const rt_diff_state* d = &rt_state()->diff;
+	if (d->cursor_row >= d->rows.len) return;
+	size_t row = d->cursor_row;
+	if (d->rows.p[row].kind != RT_DIFF_SAME && row > 0) --row;
+	while (row > 0 && d->rows.p[row].right < 0) --row;
+	const int32_t line = d->rows.p[row].right > 0 ? d->rows.p[row].right : 0;
+	ui_reveal(view, id, (uint64_t)line + 1 + BELOW);
+	ui_reveal(view, id, (uint64_t)(line > ABOVE ? line - ABOVE : 0) + 1);
+}
+
 void rt_diffview_sync(ui_view* view, uint32_t id)
 {
 	if (view == NULL || !ui_view_shown(view)) return;
@@ -180,6 +205,7 @@ void rt_diffview_sync(ui_view* view, uint32_t id)
 			ui_unbind(view, id);
 			dv.bound_model = NULL;
 		}
+		dv.kept = false;
 		return;
 	}
 	ui_diff_state* st = (ui_diff_state*)ui_state(view, id);
@@ -209,19 +235,24 @@ void rt_diffview_sync(ui_view* view, uint32_t id)
 		diff.right = dv.right;
 		diff.hunks = hunks;
 		diff.hunk_count = hunk_count;
-		diff.language = (uint32_t)txt_language_from_extension(rt_path_extension(rt_path_leaf(path)));
+		diff.language = (uint32_t)rt_code_syntax_of(path);
 		diff.generation = ++dv.generation;
 		if (ui_bind_diff(view, id, diff) != DD_OK) return;
 		dv.bound_model = m;
+		dv.key = rt_path_key(path);
+		if (dv.kept) st->scroll.offset = dv.kept_offset;
 	}
 	else if (switched && ui_bind_diff(view, id, st->diff) != DD_OK) return;
+	const bool kept = dv.kept;
+	dv.kept = false;
 	if (app->diff.cursor_row == RT_DIFF_NO_CHANGE) return;
 	const size_t row = map_row(st, app->diff.cursor_row, false, NULL);
 	if (row < st->rows && (switched || st->caret_row != row))
 	{
 		st->caret_row = (uint32_t)row;
 		st->anchor_row = st->caret_row;
-		ui_reveal(view, id, 0);
+		if (!kept) reveal_cursor(view, id);
+		rt_flow_invalidate(RT_INVALID_TITLE);
 	}
 }
 
@@ -235,6 +266,7 @@ uint32_t rt_diffview_event(ui_view* view, const ui_event* e, ui_reply* reply)
 	case UI_EV_SELECT:
 		app->diff.cursor_row = map_row(&app->docview.view.diff, (size_t)e->in.selection.focus, true,
 		                               &app->diff.current_change);
+		rt_flow_invalidate(RT_INVALID_TITLE);
 		return UI_DONE;
 	case UI_EV_OPEN:
 	{
@@ -257,26 +289,93 @@ uint32_t rt_diffview_event(ui_view* view, const ui_event* e, ui_reply* reply)
 		rt_flow_set_focus(RT_FOCUS_DIFF);
 		rt_menu_open_context(RT_VIEW_NONE, e->in.point);
 		return UI_DONE;
-	case UI_EV_VIEW: return UI_DONE;
+	case UI_EV_VIEW: rt_flow_invalidate(RT_INVALID_TITLE); return UI_DONE;
 	default: return UI_DEFAULT;
 	}
 }
 
-void rt_diffview_reveal(int32_t line)
+static void put_cursor(int32_t line)
 {
-	rt_app* app = rt_state();
-	const rt_diff_rows rows = app->diff.rows;
-	for (size_t i = 0; i < rows.len; ++i)
+	rt_diff_state* d = &rt_state()->diff;
+	for (size_t i = 0; i < d->rows.len; ++i)
 	{
-		if (rows.p[i].right >= line)
+		if (d->rows.p[i].right >= line)
 		{
-			app->diff.cursor_row = i;
+			d->cursor_row = i;
 			break;
 		}
 	}
+}
+
+void rt_diffview_keep(void)
+{
+	const rt_app* app = rt_state();
+	dv.kept = dv.bound_model != NULL && dv.bound_model == rt_changes_current();
+	dv.kept_offset = app->docview.view.diff.scroll.offset;
+	dv.kept_line = rt_diffview_line();
+	dv.kept_change = app->diff.current_change;
+}
+
+void rt_diffview_restore(void)
+{
+	rt_diff_state* d = &rt_state()->diff;
+	if (dv.kept_line >= 0) put_cursor(dv.kept_line);
+	if (dv.kept_change < d->change_count) d->current_change = dv.kept_change;
+}
+
+void rt_diffview_reveal(int32_t line)
+{
+	dv.kept = false;
+	put_cursor(line);
 	ui_view* docs = rt_docview_view();
 	if (line >= 0 && ui_view_shown(docs)) ui_reveal(docs, RT_DOCVIEW_DIFF, (uint64_t)line + 1);
-	rt_flow_invalidate(RT_INVALID_DOCUMENT);
+	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_TITLE);
+}
+
+int32_t rt_diffview_line(void)
+{
+	const rt_diff_state* d = &rt_state()->diff;
+	if (d->cursor_row >= d->rows.len) return -1;
+	// A removed row has no working line: the line after it is where it was, else the last one before.
+	for (size_t i = d->cursor_row; i < d->rows.len; ++i)
+	{
+		if (d->rows.p[i].right >= 0) return d->rows.p[i].right;
+	}
+	for (size_t i = d->cursor_row; i > 0; --i)
+	{
+		if (d->rows.p[i - 1].right >= 0) return d->rows.p[i - 1].right;
+	}
+	return -1;
+}
+
+int32_t rt_diffview_line_at(const ui_diff_state* st, size_t row)
+{
+	size_t shown = 0;
+	int32_t last = -1;
+	for (uint32_t i = 0; i < st->diff.hunk_count; ++i)
+	{
+		const ui_hunk* h = &st->diff.hunks[i];
+		const size_t above = st->unified != 0 && h->kind != UI_HUNK_SAME ? h->left_count : 0;
+		const size_t beside = above == 0 && h->left_count > h->right_count ? h->left_count : h->right_count;
+		if (row < shown + above + beside && h->right_count != 0)
+		{
+			const size_t offset = row > shown + above ? row - shown - above : 0;
+			return (int32_t)(h->right_first + (offset < h->right_count ? offset : h->right_count - 1u));
+		}
+		if (h->right_count != 0) last = (int32_t)(h->right_first + h->right_count) - 1;
+		shown += above + beside;
+	}
+	return last;
+}
+
+int32_t rt_diffview_shown_line(uint64_t key)
+{
+	const ui_diff_state* st = &rt_state()->docview.view.diff;
+	if (dv.bound_model == NULL || dv.key != key || st->diff.hunks == NULL || st->row_height <= 0.0f) return -1;
+	const double top = st->scroll.offset.y / (double)st->row_height;
+	const double shown = (double)st->scroll.viewport.height / (double)st->row_height;
+	const bool caret = (double)st->caret_row + 1.0 > top && (double)st->caret_row < top + shown;
+	return rt_diffview_line_at(st, caret ? st->caret_row : (size_t)top);
 }
 
 void rt_diffview_free(void)

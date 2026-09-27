@@ -5,10 +5,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Owner: WP4. The Review queue (view_list_changes.h): the files the review sorts into three groups - what needs eyes, what
-// to skim, and what is reviewed - as a tree over rt_review's entries, under the review's summary line. The queue keeps
-// which groups are folded (the reviewed one starts folded), the cursor, and the records of its last bind. Its findings
-// rows and notes are not drawn; the counts are the records' badges, without their colours.
+// Purpose: the Review queue: the changed files in two groups - what is still to review, and what is reviewed - as a tree over
+// rt_review's entries, under the review's summary line. A group with no files has no row. The queue keeps which groups are folded
+// (the reviewed one starts folded), the cursor, and the records of its last bind.
 #include "rt_queue.h"
 
 #include "rt_app.h"
@@ -37,7 +36,7 @@ typedef struct queue_state
 	bool ready;
 } queue_state;
 
-static queue_state queue = {.folded = {false, false, true}};
+static queue_state queue = {.folded = {false, true}};
 
 // A group's header key: a key no path takes, since a path's key is a hash of it.
 static uint64_t group_key(size_t group)
@@ -104,7 +103,7 @@ static void write_summary(char* out, size_t capacity, size_t total, size_t left)
 	out[ld_string_buf_text(&b).len] = 0;
 }
 
-// A file's badge: its git counts and its finding chips, as the view's trailing cells.
+// A file's badge: the lines it added and removed.
 static dd_string badge_text(dd_arena* arena, const rt_review_entry_view* view)
 {
 	ld_string_buf b = ld_string_buf_make(dd_arena_bytes(arena, 64));
@@ -118,16 +117,6 @@ static dd_string badge_text(dd_arena* arena, const rt_review_entry_view* view)
 		if (ld_string_buf_text(&b).len > 0) ld_string_buf_add(&b, dd_string_cstr(" "));
 		ld_string_buf_add(&b, dd_string_cstr("\xE2\x88\x92"));
 		ld_string_buf_add_u64(&b, (uint64_t)view->removed_lines);
-	}
-	if (view->warnings > 0)
-	{
-		ld_string_buf_add(&b, dd_string_cstr(" W"));
-		ld_string_buf_add_u64(&b, (uint64_t)view->warnings);
-	}
-	if (view->cautions > 0)
-	{
-		ld_string_buf_add(&b, dd_string_cstr(" C"));
-		ld_string_buf_add_u64(&b, (uint64_t)view->cautions);
 	}
 	return ld_string_buf_text(&b);
 }
@@ -154,6 +143,7 @@ void rt_queue_bind(void)
 	uint32_t n = 0;
 	for (size_t g = 0; g < RT_REVIEW_GROUP_COUNT; ++g)
 	{
+		if (counts[g] == 0) continue;
 		rt_side_record* header = &records[n++];
 		memset(header, 0, sizeof *header);
 		header->key = group_key(g);
@@ -162,7 +152,7 @@ void rt_queue_bind(void)
 		ld_string_buf_add(&b, dd_string_cstr("  "));
 		ld_string_buf_add_u64(&b, counts[g]);
 		header->title = ld_string_buf_text(&b);
-		header->has_children = counts[g] > 0;
+		header->has_children = true;
 		header->state = rt_sidebar_item_state(queue.cursor == header->key, queue.cursor == header->key,
 		                                      !queue.folded[g]);
 		for (size_t i = 0; i < total; ++i)
@@ -274,15 +264,6 @@ void rt_queue_menu_run(uint32_t op, uint64_t key)
 
 // ---- Stepping through the review ------------------------------------------------------------------------------------
 
-// One stop of the steps through the findings: a line of a file still to review with a finding above info, and the first
-// such finding's message, in report order.
-typedef struct finding_stop
-{
-	size_t entry;      // the entry's index in the model
-	int32_t line;      // 0-based; -1 for the file
-	dd_string message; // a view into the review's block
-} finding_stop;
-
 // Whether the queue is the sidebar page shown: search mode shows the Search page over it.
 static bool queue_on_screen(void)
 {
@@ -348,7 +329,7 @@ static void go_to_file(const rt_review_entry_view* view, bool changes)
 	dd_arena_free(&scratch);
 }
 
-// The entries' indexes in the queue's order: what needs eyes, then what to skim, then what is reviewed, each group in
+// The entries' indexes in the queue's order: what is still to review, then what is reviewed, each group in
 // the model's order. Null when there are none, or when arena refuses.
 static size_t* queue_order(dd_arena* arena, size_t* count)
 {
@@ -367,14 +348,13 @@ static size_t* queue_order(dd_arena* arena, size_t* count)
 	return order;
 }
 
-// The first file the queue holds that is not reviewed: what needs eyes first, then what to skim. Once a file is marked
-// it sits in the last group, so this is the file Mark Reviewed and Next goes to after it.
+// The first file the queue holds that is not reviewed. Once a file is marked it sits in the last group, so this is the file Mark
+// Reviewed and Next goes to after it.
 static bool first_to_review(rt_review_entry_view* out)
 {
 	const size_t total = rt_review_entry_count();
-	for (size_t g = RT_REVIEW_NEEDS_EYES; g < RT_REVIEW_REVIEWED; ++g)
-		for (size_t i = 0; i < total; ++i)
-			if (rt_review_entry_at(i, out) && (size_t)out->group == g) return true;
+	for (size_t i = 0; i < total; ++i)
+		if (rt_review_entry_at(i, out) && out->group != RT_REVIEW_REVIEWED) return true;
 	return false;
 }
 
@@ -443,122 +423,6 @@ bool rt_queue_step_changed_file(bool forward)
 	else rt_flow_message(dd_string_cstr("The changed files could not be listed."));
 	dd_arena_free(&scratch);
 	return moved;
-}
-
-// Every stop of the files still to review, in the queue's order and each file's report order, one per line: the first
-// finding above info on a line is its stop. False when arena refuses; *stops is null when there are none.
-static bool finding_stops(dd_arena* arena, finding_stop** stops, size_t* count)
-{
-	*stops = NULL;
-	*count = 0;
-	size_t order_count = 0;
-	const size_t* order = queue_order(arena, &order_count);
-	if (order == NULL) return rt_review_entry_count() == 0;
-	size_t total = 0;
-	size_t most = 0;
-	rt_review_entry_view view;
-	for (size_t i = 0; i < order_count; ++i)
-	{
-		if (!rt_review_entry_at(order[i], &view) || view.group == RT_REVIEW_REVIEWED) continue;
-		const size_t n = rt_review_findings_of(view.path, NULL, 0);
-		if (!dd_add_size(total, n, &total)) return false;
-		if (n > most) most = n;
-	}
-	if (total == 0) return true;
-	finding_stop* out = dd_arena_array(arena, total, sizeof *out, _Alignof(finding_stop));
-	rt_review_finding_view* findings = dd_arena_array(arena, most, sizeof *findings, _Alignof(rt_review_finding_view));
-	if (out == NULL || findings == NULL) return false;
-	size_t n = 0;
-	for (size_t i = 0; i < order_count; ++i)
-	{
-		if (!rt_review_entry_at(order[i], &view) || view.group == RT_REVIEW_REVIEWED) continue;
-		size_t got = rt_review_findings_of(view.path, findings, most);
-		if (got > most) got = most;
-		const size_t first = n;
-		for (size_t f = 0; f < got && n < total; ++f)
-		{
-			const rt_signal* signal = &findings[f].signal;
-			if (signal->level == RT_SIGNAL_INFO) continue;
-			bool seen = false;
-			for (size_t k = first; k < n && !seen; ++k) seen = out[k].line == signal->line;
-			if (!seen) out[n++] = (finding_stop){.entry = order[i], .line = signal->line, .message = signal->message};
-		}
-	}
-	*stops = out;
-	*count = n;
-	return true;
-}
-
-bool rt_queue_step_finding(bool forward)
-{
-	dd_arena scratch;
-	dd_arena_init_growable(&scratch, rt_alloc(), 16 * 1024);
-	finding_stop* stops = NULL;
-	size_t count = 0;
-	if (!finding_stops(&scratch, &stops, &count))
-	{
-		dd_arena_free(&scratch);
-		rt_flow_message(dd_string_cstr("The review's findings could not be listed."));
-		return false;
-	}
-	if (count == 0)
-	{
-		dd_arena_free(&scratch);
-		rt_flow_message(dd_string_cstr(git_status_failed() ? "Git status is unavailable; the review may be incomplete."
-		                                                   : "The review found nothing left to look at."));
-		return false;
-	}
-
-	// From the finding chosen in the file shown; from the first or the last when none is chosen there
-	rt_app* app = rt_state();
-	const dd_string shown = shown_path();
-	const uint64_t shown_key = shown.len > 0 ? rt_path_key(shown) : 0;
-	rt_review_entry_view view;
-	size_t at = count;
-	if (shown_key != 0 && app->docview.finding_key == shown_key)
-		for (size_t i = 0; i < count && at == count; ++i)
-			if (stops[i].line == app->docview.finding_line && rt_review_entry_at(stops[i].entry, &view) &&
-			    rt_path_compare(view.path, shown) == 0)
-				at = i;
-	const size_t next = at == count ? (forward ? 0 : count - 1)
-	                                : (forward ? (at + 1) % count : (at + count - 1) % count);
-	const finding_stop stop = stops[next];
-
-	char said[RT_CHROME_TEXT];
-	ld_string_buf b = ld_string_buf_make(dd_slice_u8_make((uint8_t*)said, sizeof said));
-	ld_string_buf_add_u64(&b, (uint64_t)next + 1);
-	ld_string_buf_add(&b, dd_string_cstr(" of "));
-	ld_string_buf_add_u64(&b, (uint64_t)count);
-	ld_string_buf_add(&b, dd_string_cstr(": "));
-	ld_string_buf_add(&b, stop.message);
-	const dd_string message = ld_string_buf_text(&b);
-
-	const dd_string path = rt_review_entry_at(stop.entry, &view) ? dd_arena_string(&scratch, view.path)
-	                                                             : (dd_string){0};
-	if (path.p == NULL)
-	{
-		dd_arena_free(&scratch);
-		return false;
-	}
-	const uint64_t row_key = key_of_rel(view.rel_path);
-	const size_t row_group = (size_t)view.group;
-	// The stop is the chosen finding: the editor shows its message over its line, and the next step goes on from it
-	app->docview.finding_key = rt_path_key(path);
-	app->docview.finding_line = stop.line;
-	if (view.is_deleted || (rt_changes_shown() && !app->changes.against_disk))
-	{
-		// The changes stay the changes, revealed at the line once they are the file's
-		rt_flow_record();
-		if (rt_path_compare(rt_changes_path(), path) == 0) rt_changes_reveal(stop.line);
-		else if (rt_changes_show(path, false) == DD_OK) rt_changes_reveal(stop.line);
-		else if (!view.is_deleted) (void)rt_flow_open_path(path, stop.line < 0 ? 0 : stop.line, 0);
-	}
-	else (void)rt_flow_open_path(path, stop.line < 0 ? 0 : stop.line, 0);
-	select_row(row_key, row_group);
-	rt_flow_message(message);
-	rt_flow_invalidate(RT_INVALID_DOCUMENT);
-	dd_arena_free(&scratch);
-	return true;
 }
 
 void rt_queue_toggle(void)

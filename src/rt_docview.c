@@ -41,7 +41,6 @@
 
 enum
 {
-	RT_DOCVIEW_ANNOTATIONS = 3,
 	RT_DOC_PAGE_EMPTY = 0,
 	RT_DOC_PAGE_CODE = 1,
 	RT_DOC_PAGE_MARKDOWN = 2,
@@ -54,7 +53,18 @@ enum
 // clang-format off
 static const ui_def docview_def[] = {
 	{.kind = UI_SWITCH, .children = 7, .id = RT_DOCVIEW_SWITCH, .grow = 1, .state = offsetof(rt_docview_block, pages)},
-	{.kind = UI_COLUMN, .id = RT_DOCVIEW_EMPTY, .grow = 1, .state = offsetof(rt_docview_block, empty)},
+	{.kind = UI_COLUMN, .children = 4, .id = RT_DOCVIEW_EMPTY, .grow = 1, .pad = 24, .gap = 12,
+	 .state = offsetof(rt_docview_block, empty)},
+	{.kind = UI_LABEL, .id = RT_DOCVIEW_EMPTY_HEADING, .style = UI_TEXT_HEADING,
+	 .state = offsetof(rt_docview_block, empty_heading), .buffer = offsetof(rt_docview_block, empty_text),
+	 .capacity = sizeof(((rt_docview_block*)0)->empty_text)},
+	{.kind = UI_BUTTON, .id = RT_DOCVIEW_OPEN_FOLDER, .align = UI_ALIGN_START, .icon = RT_ICON_OPEN_FOLDER,
+	 .text = DD_STR("Open Folder"), .command = RT_CMD_ID_BASE + RT_CMD_FILE_OPEN_FOLDER,
+	 .state = offsetof(rt_docview_block, open_folder)},
+	{.kind = UI_LABEL, .id = RT_DOCVIEW_RECENT_HEADING, .style = UI_TEXT_MUTED, .text = DD_STR("Recent folders"),
+	 .state = offsetof(rt_docview_block, recent_heading), .flags = UI_HIDDEN},
+	{.kind = UI_LIST, .id = RT_DOCVIEW_RECENT, .grow = 1, .text = DD_STR("Recent folders"),
+	 .state = offsetof(rt_docview_block, recent), .flags = UI_LIST_LINKS | UI_HIDDEN},
 	{.kind = UI_COLUMN, .children = 2, .id = RT_DOCVIEW_CODE_PAGE, .grow = 1, .state = offsetof(rt_docview_block, code_page)},
 	{.kind = UI_COLUMN, .children = 1, .id = RT_DOCVIEW_SCOPE_STRIP, .height = 25,
 	 .state = offsetof(rt_docview_block, scope_strip), .flags = UI_HIDDEN},
@@ -99,7 +109,7 @@ static bool text_focused(const rt_app* app)
 	       app->flow.changes_folder.len == 0;
 }
 
-// Typing changes the document: an editor, not Navigate, and a document the buffer lets change.
+// Typing changes the document: an editor, not Read, and a document the buffer lets change.
 static bool editable_here(const rt_app* app, rt_doc* doc)
 {
 	return doc != NULL && app->flow.mode.content == RT_VIEW_EDIT_TEXT && !app->settings.navigate &&
@@ -111,17 +121,6 @@ static txt_buffer* focused_buffer(rt_app* app)
 	return text_focused(app) ? rt_doc_buffer(active_doc(app)) : NULL;
 }
 
-static int finding_order(const void* a, const void* b)
-{
-	const rt_mark* first = a;
-	const rt_mark* second = b;
-	if (first->line != second->line)
-	{
-		return first->line < second->line ? -1 : 1;
-	}
-	return (int)second->level - (int)first->level;
-}
-
 static int range_order(const void* a, const void* b)
 {
 	const ui_text_range* l = a;
@@ -131,112 +130,6 @@ static int range_order(const void* a, const void* b)
 	if (l->to.y != r->to.y) return l->to.y < r->to.y ? -1 : 1;
 	if (l->to.x != r->to.x) return l->to.x < r->to.x ? -1 : 1;
 	return 0;
-}
-
-static dd_status finding_marks(const dd_string path, dd_arena* arena, rt_mark** out, size_t* count,
-                               rt_review_finding_view** findings, size_t* finding_count)
-{
-	const size_t max = rt_review_findings_of(path, NULL, 0);
-	*count = 0;
-	*finding_count = 0;
-	*out = NULL;
-	*findings = NULL;
-	if (max == 0)
-	{
-		return DD_OK;
-	}
-	rt_review_finding_view* list = dd_arena_array(arena, max, sizeof *list, _Alignof(rt_review_finding_view));
-	rt_mark* marks = dd_arena_array(arena, max, sizeof *marks, _Alignof(rt_mark));
-	if (list == NULL || marks == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
-	(void)rt_review_findings_of(path, list, max);
-	size_t n = 0;
-	for (size_t i = 0; i < max; ++i)
-	{
-		const rt_signal signal = list[i].signal;
-		if (signal.line >= 0)
-		{
-			marks[n++] = (rt_mark){.line = signal.line, .kind = 1, .level = (uint8_t)signal.level};
-		}
-	}
-	qsort(marks, n, sizeof *marks, finding_order);
-	for (size_t i = 0; i < n; ++i)
-	{
-		if (i == 0 || marks[i].line != marks[*count - 1].line)
-		{
-			marks[(*count)++] = marks[i];
-		}
-	}
-	*out = marks;
-	*findings = list;
-	*finding_count = max;
-	return DD_OK;
-}
-
-static dd_status doc_findings(const rt_docview_state* view, const dd_string path, uint64_t key, ui_document* doc,
-                              dd_arena* arena)
-{
-	rt_mark* marks = NULL;
-	rt_review_finding_view* findings = NULL;
-	size_t count = 0;
-	size_t finding_count = 0;
-	const dd_status loaded = finding_marks(path, arena, &marks, &count, &findings, &finding_count);
-	if (loaded != DD_OK || count == 0)
-	{
-		return loaded;
-	}
-	ui_gutter_mark* dots = dd_arena_array(arena, count, sizeof *dots, _Alignof(ui_gutter_mark));
-	if (dots == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
-	for (size_t i = 0; i < count; ++i)
-	{
-		dots[i] = (ui_gutter_mark){
-			.line = (uint32_t)marks[i].line,
-			.color = rt_finding_colour(marks[i].level),
-			.value = (uint32_t)marks[i].line + 1,
-		};
-	}
-	doc->marks = dots;
-	doc->mark_count = (uint32_t)count;
-	if (view->finding_key == 0 || view->finding_key != key)
-	{
-		return DD_OK;
-	}
-	ui_annotation* rows = dd_arena_array(arena, RT_DOCVIEW_ANNOTATIONS, sizeof *rows, _Alignof(ui_annotation));
-	if (rows == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
-	size_t n = 0;
-	for (size_t i = 0; i < finding_count && n < RT_DOCVIEW_ANNOTATIONS; ++i)
-	{
-		const rt_signal* signal = &findings[i].signal;
-		// A file-level finding (line -1) has no line to annotate
-		if (signal->line < 0 || signal->line != view->finding_line)
-		{
-			continue;
-		}
-		dd_string text;
-		const dd_status formatted = rt_signal_message_line(signal, arena, &text);
-		if (formatted != DD_OK)
-		{
-			return formatted;
-		}
-		const int32_t level = (int32_t)signal->level;
-		rows[n++] = (ui_annotation){
-			.line = (uint32_t)signal->line,
-			.color = rt_finding_colour(level),
-			.text = text,
-			.value = (uint32_t)signal->line + 1,
-		};
-	}
-	doc->annotations = rows;
-	doc->annotation_count = (uint32_t)n;
-	return DD_OK;
 }
 
 static size_t margin_lines(rt_range_view ranges, size_t line_count, ui_text_range* out)
@@ -313,12 +206,6 @@ static dd_status doc_ranges(const rt_doc* doc, ui_document* out, dd_arena* arena
 	return DD_OK;
 }
 
-txt_language rt_docview_syntax(dd_string path)
-{
-	if (rt_code_language_of(path) == RT_LANG_CPP) return TXT_LANG_CPP;
-	return txt_language_from_extension(rt_path_extension(path));
-}
-
 static void bind_code(rt_app* app, rt_doc* doc, bool plain_csv)
 {
 	rt_docview_state* d = &app->docview;
@@ -336,7 +223,7 @@ static void bind_code(rt_app* app, rt_doc* doc, bool plain_csv)
 	ui_document document;
 	memset(&document, 0, sizeof document);
 	document.buffer = buffer;
-	document.language = plain_csv ? (uint32_t)TXT_LANG_PLAIN : (uint32_t)rt_docview_syntax(path);
+	document.language = plain_csv ? (uint32_t)TXT_LANG_PLAIN : (uint32_t)rt_code_syntax_of(path);
 	document.flags = UI_DOC_NUMBERS | UI_DOC_MINIMAP | UI_DOC_CURRENT;
 	if (app->settings.word_wrap) document.flags |= UI_DOC_WRAP;
 	if (txt_buffer_spell_check(buffer)) document.flags |= UI_DOC_SPELL;
@@ -361,11 +248,6 @@ static void bind_code(rt_app* app, rt_doc* doc, bool plain_csv)
 	{
 		sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("document ranges"), dd_status_name(range_status));
 	}
-	const dd_status mark_status = doc_findings(d, path, key, &document, arena);
-	if (mark_status != DD_OK)
-	{
-		sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("document findings"), dd_status_name(mark_status));
-	}
 	const bool new_buffer = v->code.document.buffer != buffer || v->code.document.generation != document.generation;
 	(void)ui_bind_document(&v->view, RT_DOCVIEW_CODE, document);
 	if (d->reveal_key == key && d->reveal_at.y >= 0)
@@ -373,7 +255,7 @@ static void bind_code(rt_app* app, rt_doc* doc, bool plain_csv)
 		ui_reveal(&v->view, RT_DOCVIEW_CODE, (uint64_t)d->reveal_at.y + 1);
 		d->reveal_key = 0;
 	}
-	else if (new_buffer) ui_reveal(&v->view, RT_DOCVIEW_CODE, 1);
+	else if (new_buffer) ui_reveal(&v->view, RT_DOCVIEW_CODE, (uint64_t)txt_buffer_cursor(buffer).y + 1);
 }
 
 static void bind_markdown(rt_app* app, rt_doc* doc)
@@ -538,6 +420,36 @@ static void bind_folder(rt_docview_state* d, dd_string folder)
 	d->folder_arena = next;
 }
 
+// The start of an empty view: what is missing, and the recent folders other than the open one.
+static void bind_empty(rt_app* app)
+{
+	rt_docview_state* d = &app->docview;
+	rt_docview_block* v = &d->view;
+	const rt_text_list* folders = &app->session.recent_folders;
+	const dd_string root = rt_flow_root();
+	(void)snprintf(v->empty_text, sizeof v->empty_text, "%s", root.len != 0 ? "No file is open" : "No folder is open");
+
+	dd_arena next;
+	dd_arena_init_growable(&next, rt_alloc(), 4096);
+	rt_side_record* rows = dd_arena_array(&next, folders->count + 1, sizeof *rows, _Alignof(rt_side_record));
+	uint32_t count = 0;
+	for (size_t i = 0; rows != NULL && i < folders->count; ++i)
+	{
+		const dd_string folder = rt_text_list_get(folders, i);
+		if (folder.len == 0 || (root.len != 0 && rt_path_compare(folder, root) == 0)) continue;
+		rows[count++] = (rt_side_record){.key = i + 1, .title = dd_arena_string(&next, folder), .icon = RT_ICON_FOLDER};
+	}
+	if (next.failed || ui_bind(&v->view, RT_DOCVIEW_RECENT, rt_file_binding(rows, count)) != DD_OK)
+	{
+		ui_unbind(&v->view, RT_DOCVIEW_RECENT);
+		count = 0;
+	}
+	ui_show(&v->view, RT_DOCVIEW_RECENT_HEADING, count != 0);
+	ui_show(&v->view, RT_DOCVIEW_RECENT, count != 0);
+	dd_arena_free(&d->recent_arena);
+	d->recent_arena = next;
+}
+
 static void open_folder_file(rt_app* app, uint64_t key)
 {
 	const ui_binding* binding = &app->docview.view.folder_files.items.binding;
@@ -622,6 +534,15 @@ void rt_docview_sync(uint32_t bits)
 	const bool page_changed = d->bound_page != page;
 	if (page_changed)
 	{
+		if (d->bound_page == RT_DOC_PAGE_DIFF && !doc_changed && doc != NULL && d->reveal_key != key)
+		{
+			const int32_t line = rt_diffview_shown_line(key);
+			if (line >= 0)
+			{
+				d->reveal_at = (txt_location){0, line};
+				d->reveal_key = key;
+			}
+		}
 		if (d->bound_page == RT_DOC_PAGE_CODE)
 		{
 			d->hover_key = 0;
@@ -636,7 +557,14 @@ void rt_docview_sync(uint32_t bits)
 			ui_unbind(&v->view, RT_DOCVIEW_FOLDER_FILES);
 			dd_arena_free(&d->folder_arena);
 		}
+		else if (d->bound_page == RT_DOC_PAGE_EMPTY)
+		{
+			ui_unbind(&v->view, RT_DOCVIEW_RECENT);
+			dd_arena_free(&d->recent_arena);
+		}
 		d->bound_page = page;
+		ui_update_view(&v->view); // the page needs its size before anything is revealed on it
+		rt_flow_invalidate(RT_INVALID_TITLE);
 	}
 	if (app->flow.mode.content != RT_VIEW_CSV || page == RT_DOC_PAGE_DIFF || doc == NULL) clear_csv(d);
 
@@ -666,21 +594,60 @@ void rt_docview_sync(uint32_t bits)
 		}
 		break;
 	case RT_DOC_PAGE_EMPTY:
-	default: break;
+	default: bind_empty(app); break;
 	}
 	ui_update_view(&v->view);
-	if (page_changed && page == RT_DOC_PAGE_DIFF && app->flow.focus == RT_FOCUS_DIFF)
-		(void)ui_focus(&v->view, RT_DOCVIEW_DIFF);
-	if ((d->focus_text || page_changed) && app->flow.focus == RT_FOCUS_TEXT)
-	{
-		const uint32_t id = page == RT_DOC_PAGE_CODE       ? RT_DOCVIEW_CODE
-		                    : page == RT_DOC_PAGE_MARKDOWN ? RT_DOCVIEW_MARKDOWN
-		                    : page == RT_DOC_PAGE_HEX      ? RT_DOCVIEW_HEX
-		                    : page == RT_DOC_PAGE_CSV      ? RT_DOCVIEW_CSV
-		                                                   : 0;
-		if (id != 0) (void)ui_focus(&v->view, id);
-	}
+	if (page_changed && page == RT_DOC_PAGE_DIFF && app->flow.focus == RT_FOCUS_DIFF) rt_docview_focus();
+	if ((d->focus_text || page_changed) && app->flow.focus == RT_FOCUS_TEXT) rt_docview_focus();
 	d->focus_text = false;
+}
+
+void rt_docview_focus(void)
+{
+	const rt_docview_state* d = &rt_state()->docview;
+	uint32_t id = 0;
+	switch (d->bound_page)
+	{
+	case RT_DOC_PAGE_CODE: id = RT_DOCVIEW_CODE; break;
+	case RT_DOC_PAGE_MARKDOWN: id = RT_DOCVIEW_MARKDOWN; break;
+	case RT_DOC_PAGE_HEX: id = RT_DOCVIEW_HEX; break;
+	case RT_DOC_PAGE_CSV: id = RT_DOCVIEW_CSV; break;
+	case RT_DOC_PAGE_DIFF: id = RT_DOCVIEW_DIFF; break;
+	default: break;
+	}
+	if (id != 0) (void)ui_focus(&rt_state()->docview.view.view, id);
+}
+
+// The declarations that enclose a 0-based line, outermost first, as "outer > inner  (line 12)", and the innermost one's line.
+static bool enclosing_scopes(const rt_doc* doc, const int32_t line, char* text, const size_t cap, int32_t* scope_line)
+{
+	*scope_line = -1;
+	const dd_string path = rt_doc_path(doc);
+	uint32_t file = 0;
+	if (line <= 0 || path.len == 0 || rt_code_language_of(path) == RT_LANG_NONE || !rt_index_find_file(path, &file))
+		return false;
+
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, rt_alloc(), 4096);
+	rt_symbol_view scopes = {NULL, 0};
+	const dd_status status = rt_index_enclosing_all(file, (uint32_t)line, &scratch, &scopes);
+	char tail[32];
+	enum
+	{
+		TAIL_ROOM = sizeof tail
+	};
+	ld_string_buf b = ld_string_buf_make(dd_slice_u8_make((uint8_t*)text, cap - TAIL_ROOM));
+	for (size_t i = 0; status == DD_OK && i < scopes.len; ++i)
+	{
+		if (scopes.p[i].line >= (uint32_t)line) continue;
+		if (*scope_line >= 0) ld_string_buf_add(&b, dd_string_cstr(" \xE2\x80\xBA "));
+		ld_string_buf_add(&b, rt_index_name(scopes.p[i].name));
+		*scope_line = (int32_t)scopes.p[i].line;
+	}
+	dd_arena_free(&scratch);
+	const size_t len = ld_string_buf_text(&b).len;
+	(void)snprintf(text + len, cap - len, "  (line %d)", (int)*scope_line + 1);
+	return *scope_line >= 0;
 }
 
 void rt_docview_sync_scope(void)
@@ -697,13 +664,10 @@ void rt_docview_sync_scope(void)
 		return;
 	}
 	const rt_input* index = rt_index_input();
-	const rt_input* reverse = rt_rindex_input();
 	const dd_block* index_block = index != NULL ? index->block : NULL;
-	const dd_block* reverse_block = reverse != NULL ? reverse->block : NULL;
 	const uint32_t top = v->code.first_line;
 	if (d->scope_cached && d->scope_document == d->doc_generation && d->scope_revision == d->bound_rev &&
-	    d->scope_top == top && d->scope_index == index_block && d->scope_reverse == reverse_block &&
-	    d->scope_overlay == app->symbols.symbols)
+	    d->scope_top == top && d->scope_index == index_block && d->scope_overlay == app->symbols.symbols)
 		return;
 
 	d->scope_cached = true;
@@ -711,11 +675,10 @@ void rt_docview_sync_scope(void)
 	d->scope_revision = d->bound_rev;
 	d->scope_top = top;
 	d->scope_index = index_block;
-	d->scope_reverse = reverse_block;
 	d->scope_overlay = app->symbols.symbols;
-	dd_string text;
-	const bool shown = rt_explore_wire_sticky_scope((int32_t)top, &text, &d->scope_line);
-	if (shown) (void)ui_set_text(&v->view, RT_DOCVIEW_SCOPE, text);
+	char text[sizeof v->scope_text];
+	const bool shown = enclosing_scopes(doc, (int32_t)top, text, sizeof text, &d->scope_line);
+	if (shown) (void)ui_set_text(&v->view, RT_DOCVIEW_SCOPE, dd_string_cstr(text));
 	ui_show(&v->view, RT_DOCVIEW_SCOPE, shown);
 }
 
@@ -740,11 +703,16 @@ static bool starts_with(dd_string text, const char* prefix)
 }
 
 // A Markdown link: a web address opens in the browser, and any other target is a file beside the document.
-static void open_link(rt_app* app, dd_string target)
+static void open_link(rt_app* app, dd_string target, uint16_t via)
 {
 	if (target.len == 0) return;
 	if (starts_with(target, "http://") || starts_with(target, "https://"))
 	{
+		if (via == UI_VIA_AGENT && !ui_agent_allows(&app->agent.allow, UI_AGENT_TIER_LAUNCH))
+		{
+			rt_chrome_set_message(dd_string_cstr("A web page needs the launch tier: -mcp-allow:launch"));
+			return;
+		}
 		dd_error error;
 		memset(&error, 0, sizeof error);
 		(void)sys_open_url(target, &error);
@@ -776,6 +744,7 @@ uint32_t rt_docview_fn(void* app_ctx, ui_view* view, const ui_event* e, ui_reply
 		dd_arena_free(&app->docview.md_arena);
 		dd_arena_free(&app->docview.hex_arena);
 		dd_arena_free(&app->docview.folder_arena);
+		dd_arena_free(&app->docview.recent_arena);
 		clear_csv(&app->docview);
 		dd_arena_free(&app->docview.hooks);
 		app->docview.scope_cached = false;
@@ -787,6 +756,12 @@ uint32_t rt_docview_fn(void* app_ctx, ui_view* view, const ui_event* e, ui_reply
 	    (e->type == UI_EV_SELECT || e->type == UI_EV_OPEN))
 	{
 		open_folder_file(app, e->type == UI_EV_SELECT && e->in.selection.focus != 0 ? e->in.selection.focus : e->item);
+		return UI_DONE;
+	}
+	if (e->id == RT_DOCVIEW_RECENT && e->type == UI_EV_OPEN)
+	{
+		if (e->item != 0)
+			(void)rt_flow_open_folder(rt_text_list_get(&app->session.recent_folders, (size_t)e->item - 1));
 		return UI_DONE;
 	}
 	if (e->type == UI_EV_FOCUS && e->in.value == 1)
@@ -813,7 +788,7 @@ uint32_t rt_docview_fn(void* app_ctx, ui_view* view, const ui_event* e, ui_reply
 	{
 		if (e->type == UI_EV_LINK)
 		{
-			open_link(app, e->in.text);
+			open_link(app, e->in.text, e->via);
 			return UI_DONE;
 		}
 		if (e->type == UI_EV_CONTEXT)
@@ -869,21 +844,6 @@ uint32_t rt_docview_fn(void* app_ctx, ui_view* view, const ui_event* e, ui_reply
 			rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_DOCUMENT | RT_INVALID_STATUS);
 			return UI_DONE;
 		case UI_EV_SELECT: rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_STATUS); return UI_DONE;
-		case UI_EV_PRESS:
-		{
-			rt_doc* doc = active_doc(app);
-			if (doc == NULL || e->item == 0 || e->item - 1 >= txt_buffer_line_count(rt_doc_buffer(doc)))
-				return UI_DEFAULT;
-			const uint64_t key = rt_path_key(rt_doc_path(doc));
-			const int32_t line = (int32_t)(e->item - 1);
-			rt_docview_state* dv = &app->docview;
-			const bool same = dv->finding_key == key && dv->finding_line == line;
-			dv->finding_key = same ? 0 : key;
-			dv->finding_line = line;
-			if (!same) rt_docview_reveal(line);
-			rt_flow_invalidate(RT_INVALID_DOCUMENT);
-			return UI_DONE;
-		}
 		case UI_Q_CODE_LINK:
 		{
 			rt_doc* doc = active_doc(app);
@@ -921,11 +881,32 @@ uint32_t rt_docview_fn(void* app_ctx, ui_view* view, const ui_event* e, ui_reply
 			rt_flow_set_focus(RT_FOCUS_TEXT);
 			rt_menu_open_context(app->flow.mode.content, e->in.point);
 			return UI_DONE;
-		case UI_EV_VIEW: rt_flow_invalidate(RT_INVALID_STATUS); return UI_DONE;
+		case UI_EV_VIEW: rt_flow_invalidate(RT_INVALID_STATUS | RT_INVALID_TITLE); return UI_DONE;
 		default: break;
 		}
 	}
 	return rt_ui_common(view, e, reply);
+}
+
+int32_t rt_docview_current_line(void)
+{
+	rt_app* app = rt_state();
+	const rt_docview_state* d = &app->docview;
+	rt_doc* doc = active_doc(app);
+	if (doc == NULL) return -1;
+	if (rt_changes_shown())
+	{
+		int32_t line = rt_diffview_shown_line(rt_path_key(rt_doc_path(doc)));
+		if (line < 0) line = rt_diffview_line();
+		if (line >= 0) return line;
+	}
+	const int32_t caret = txt_buffer_cursor(rt_doc_buffer(doc)).y;
+	const ui_code_state* code = &d->view.code;
+	if (rt_changes_shown() || !ui_view_shown(&d->view.view) || d->bound_page != RT_DOC_PAGE_CODE ||
+	    d->bound_doc != doc || code->lines_shown == 0)
+		return caret;
+	const int64_t first = code->first_line;
+	return caret >= first && caret < first + code->lines_shown ? caret : (int32_t)first;
 }
 
 void rt_docview_reveal(int32_t line)
@@ -946,30 +927,8 @@ void rt_docview_reveal(int32_t line)
 	{
 		ui_reveal(&app->docview.view.view, RT_DOCVIEW_CODE, (uint64_t)line + 1);
 	}
+	else if (rt_changes_shown() && rt_path_compare(rt_changes_path(), rt_doc_path(doc)) == 0) rt_diffview_reveal(line);
 	rt_flow_invalidate(RT_INVALID_DOCUMENT);
-}
-
-size_t rt_docview_marks(dd_string path, rt_mark* out, size_t cap)
-{
-	dd_arena* arena = scratch_arena(rt_state());
-	const dd_arena_mark before = dd_arena_save(arena);
-	rt_mark* marks = NULL;
-	rt_review_finding_view* findings = NULL;
-	size_t count = 0;
-	size_t finding_count = 0;
-	const dd_status status = finding_marks(path, arena, &marks, &count, &findings, &finding_count);
-	const size_t n = cap < count ? cap : count;
-	if (status == DD_OK && out != NULL && n != 0)
-	{
-		memcpy(out, marks, n * sizeof *out);
-	}
-	dd_arena_restore(arena, before);
-	return status == DD_OK && out != NULL ? n : 0;
-}
-
-bool rt_docview_focus_is_text(void)
-{
-	return text_focused(rt_state());
 }
 
 dd_string rt_docview_hover_text(void)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end headless MCP session test for Rethinkify: exercises open, document_read, document_edit, search_files,
-symbols, references, explore_info, change_briefing, code_quality, review, projects and git_status."""
+symbols, references, review, projects and git_status."""
 
 import os
 from pathlib import Path
@@ -18,14 +18,14 @@ def check_navigation(session, check, source, markdown):
     session.call("press", {"view": "status", "name": "Edit"}, check=True)
     state = session.call("status", {}, check=True)["structuredContent"]
     check(state.get("view") == "text" and state.get("mode") == "edit", "Edit shows Markdown source")
-    session.call("press", {"view": "status", "name": "Navigate"}, check=True)
+    session.call("press", {"view": "status", "name": "Read"}, check=True)
     bar = session.call("snapshot", {"view": "status"}, check=True)["structuredContent"]["nodes"]
-    if any(n["name"] == "Markers" for n in bar):
-        session.call("press", {"view": "status", "name": "Markers"}, check=True)
+    if any(n["name"].startswith("Changes: ") for n in bar):
+        session.call("run_command", {"command": "view_changes_markers"}, check=True)
     session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
     state = session.call("status", {}, check=True)["structuredContent"]
-    check(state.get("view") == "markdown" and state.get("mode") == "navigate",
-          f"Navigate renders Markdown ({state.get('view')}, {state.get('mode')})")
+    check(state.get("view") == "markdown" and state.get("mode") == "read",
+          f"Read renders Markdown ({state.get('view')}, {state.get('mode')})")
 
     def follow(line, column):
         session.call("open", {"path": source, "line": line, "column": column, "wait_s": 2}, timeout=10, check=True)
@@ -106,7 +106,7 @@ def check_document_views(session, check, scope_file, csv_file, malformed_csv):
     nodes = snapshot("documents")
     check(any(n["name"] == "Document" and 'one,"a,b' in n.get("text", "") for n in nodes),
           "Edit shows the original CSV source")
-    session.call("press", {"view": "status", "name": "Navigate"}, check=True)
+    session.call("press", {"view": "status", "name": "Read"}, check=True)
     session.call("open", {"path": malformed_csv, "wait_s": 2}, check=True)
     nodes = snapshot("documents")
     status_text = " ".join(n.get("text", "") + n.get("name", "") for n in snapshot("status"))
@@ -147,8 +147,8 @@ def check_folder_changes(session, check, second):
         session.call("keys", {"keys": ["home"]}, check=True)
         session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
 
-    if session.call("status", {}, check=True)["structuredContent"]["mode"] != "navigate":
-        session.call("run_command", {"command": "view_navigate_mode"}, check=True)
+    if session.call("status", {}, check=True)["structuredContent"]["mode"] != "read":
+        session.call("run_command", {"command": "view_read_mode"}, check=True)
     side = nodes("sidebar")
     tabs = next(n for n in side if n["role"] == "tab_list")
     files = next(n for n in side if n["role"] == "tab" and n["name"] == "Files")
@@ -162,19 +162,24 @@ def check_folder_changes(session, check, second):
         first("documents", "list")
         check(session.call("status", {}, check=True)["structuredContent"]["document"] == str(second),
               "Selecting a changed file opens the working document")
-        for button in ("Inline", "Side by side", "Edit", "Navigate", "Markers"):
-            session.call("press", {"view": "status", "name": button}, check=True)
+        commands = {"Inline": "view_changes_inline", "Side by side": "view_changes_side_by_side",
+                    "Edit": None, "Read": None, "Markers": "view_changes_markers"}
+        for button, command in commands.items():
+            if command:
+                session.call("run_command", {"command": command}, check=True)
+            else:
+                session.call("press", {"view": "status", "name": button}, check=True)
             session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
             bar = nodes("status")
             state = session.call("status", {}, check=True)["structuredContent"]
-            layouts = [n for n in bar if n["name"] in ("Markers", "Inline", "Side by side")]
+            layouts = [n["name"] for n in bar if n["name"].startswith("Changes: ")]
             if button == "Edit":
                 check(state["mode"] == "edit" and not layouts and state["view"] != "changes",
-                      "Edit keeps the source and hides the Navigate layouts")
+                      "Edit keeps the source and hides the change layouts")
                 continue
-            selected = [n["name"] for n in layouts if n["state"] & 0x10]
-            check(state["mode"] == "navigate" and selected == ["Side by side" if button == "Navigate" else button],
-                  f"Navigate keeps the selected layout ({selected})")
+            wanted = "Side by side" if button == "Read" else button
+            check(state["mode"] == "read" and layouts == [f"Changes: {wanted}"],
+                  f"Read keeps the selected layout ({layouts})")
             if button != "Markers":
                 check(any("against HEAD" in n.get("text", "") + n["name"] for n in bar),
                       f"{button} shows the working document against HEAD")
@@ -185,6 +190,238 @@ def check_folder_changes(session, check, second):
               "Back restores the folder changes")
 
 
+def check_changes_place(session, check, source):
+    path = Path(source)
+    lines = path.read_text(encoding="utf-8").splitlines()
+
+    def change(line):
+        lines[line - 1] = f"    n += {line};"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def shown():
+        session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+        nodes = session.call("snapshot", {"view": "documents"}, check=True)["structuredContent"]["nodes"]
+        return next((n["text"] for n in nodes if n["role"] == "document" and n.get("text")), "")
+
+    change(90)
+    session.call("run_command", {"command": "view_refresh_folder"}, check=True)
+    session.call("run_command", {"command": "view_changes_inline"}, check=True)
+    session.call("open", {"path": source, "line": 88, "wait_s": 2}, check=True)
+    text = shown()
+    check("+     n += 90;" in text and "scope_example" not in text, "Opening a changed file at a line shows the line")
+    change(89)
+    session.call("run_command", {"command": "view_refresh_folder"}, check=True)
+    text = shown()
+    check("+     n += 89;" in text and "scope_example" not in text, "Refreshing a changed file keeps the reader's place")
+    session.call("open", {"path": source, "line": 1, "wait_s": 2}, check=True)
+    check("scope_example" in shown(), "Opening the same file at another line goes there")
+    session.call("keys", {"keys": ["ctrl+g"]}, check=True)
+    session.call("type_text", {"text": "91"}, check=True)
+    session.call("keys", {"keys": ["enter"]}, check=True)
+    text = shown()
+    check("+     n += 90;" in text and "scope_example" not in text, "Go to line moves the changes to the line")
+
+    def layout(command):
+        session.call("run_command", {"command": command}, check=True)
+        return shown()
+
+    for command in ("view_changes_markers", "view_changes_side_by_side", "view_changes_markers", "view_changes_inline"):
+        text = layout(command)
+        check("n += 90;" in text and "scope_example" not in text, f"{command} keeps the reader's place")
+    layout("view_changes_markers")
+    session.call("act", {"action": "scroll", "view": "documents", "name": "Document", "key": 1}, check=True)
+    check("scope_example" in shown(), "The source scrolls to its top")
+    text = layout("view_changes_inline")
+    check("scope_example" in text, "Changes open on the lines the source showed")
+    layout("view_changes_markers")
+
+
+def check_address_list(session, check, scope_file):
+    expanded = 0x100  # UI_STATE_EXPANDED
+
+    def listed():
+        session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+        nodes = session.call("snapshot", {"view": "title"}, check=True)["structuredContent"]["nodes"]
+        return any(n["role"] in ("edit", "text_box", "combo_box") and n["state"] & expanded for n in nodes)
+
+    session.call("open", {"path": scope_file, "wait_s": 2}, check=True)
+    for keys in ("ctrl+shift+p", "ctrl+shift+o", "ctrl+shift+p"):
+        session.call("keys", {"keys": [keys]}, check=True)
+        check(listed(), f"{keys} opens the address box with its list")
+        session.call("keys", {"keys": ["escape"]}, check=True)
+        check(not listed(), "One Escape closes the address box and its list")
+
+    session.call("keys", {"keys": ["ctrl+shift+p"]}, check=True)
+    session.call("type_text", {"text": "zzqqxx"}, check=True)
+    session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+    nodes = session.call("snapshot", {}, check=True)["structuredContent"]["nodes"]
+    check(any("no " in n["name"].lower() and "match" in n["name"].lower() for n in nodes),
+          "The address box's list says when nothing matches")
+    session.call("keys", {"keys": ["escape"]}, check=True)
+
+
+def check_tree_question(session, check, name, path):
+    def nodes():
+        session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+        return session.call("snapshot", {}, check=True)["structuredContent"]["nodes"]
+
+    def asked():
+        return any(n["role"] == "button" and n["name"].replace("&", "") == "Yes" for n in nodes())
+
+    shown = nodes()
+    tabs = next(n for n in shown if n["role"] == "tab_list" and n["view"] == 2)
+    files = next(n for n in shown if n["role"] == "tab" and n["name"] == "Files")
+    session.call("act", {"action": "select", "view": "sidebar", "id": tabs["id"], "value": files["value"]}, check=True)
+    row = next((n for n in nodes() if n["role"] == "tree_item" and n["name"] == name), None)
+    if not row:
+        check(False, f"{name} is in the Files tree")
+        return
+    # The key is a hash of the row's path, past what a double holds exactly
+    session.call("act", {"action": "select", "view": "sidebar", "id": row["id"], "key": row["key"]}, check=True)
+    row = next(n for n in nodes() if n["role"] == "tree_item" and n["name"] == name)
+    check(row["state"] & 0x40, "A tree row is selected by the key the snapshot gives")
+    session.call("run_command", {"command": "edit_delete"}, check=True)
+    check(asked(), "Delete asks before it moves a file")
+    session.call("keys", {"keys": ["escape"]}, check=True)
+    check(not asked() and Path(path).exists(), "Escape closes the question and keeps the file")
+
+
+def check_leaving_history(session, check, source):
+    def focused():
+        nodes = session.call("snapshot", {}, check=True)["structuredContent"]["nodes"]
+        return {n["name"] for n in nodes if n["state"] & 0x4}
+
+    def run(command):
+        session.call("run_command", {"command": command}, check=True)
+        session.call("wait_until_idle", {"timeout_ms": 5000}, timeout=10, check=True)
+
+    session.call("open", {"path": source, "wait_s": 2}, check=True)
+    run("view_history")
+    keyboard = session.call("status", {}, check=True)["structuredContent"]["keyboard"]
+    check(keyboard == "history", f"History takes the keyboard ({keyboard})")
+    run("view_history")
+    check("Document" in focused(), f"Leaving History gives the keyboard back to the document ({focused()})")
+    for turn in ("first", "second"):
+        run("view_history")
+        run("edit_search_files")
+        check("Search in files" in focused(), f"Find in Files from History takes the keyboard, the {turn} time ({focused()})")
+    run("view_history")
+    run("view_history")
+    check("Search in files" in focused(), f"Leaving History gives the keyboard back to the search box ({focused()})")
+    run("edit_search_files")
+    check("Files" in focused(), f"Closing Search gives the keyboard to the folder browser ({focused()})")
+    run("view_toggle_changes")
+    check("Review" in focused(), f"Showing Review gives it the keyboard ({focused()})")
+    run("view_toggle_changes")
+    check("Files" in focused(), f"Closing Review gives the keyboard back ({focused()})")
+
+
+# Hiding History, which had the keyboard, with no document to give it to: commands still have a view to run in
+def check_leaving_history_with_no_document(session, check):
+    for command in ("view_history", "view_history", "edit_search_files"):
+        session.call("run_command", {"command": command}, check=True)
+        session.call("wait_until_idle", {"timeout_ms": 5000}, timeout=10, check=True)
+    nodes = session.call("snapshot", {}, check=True)["structuredContent"]["nodes"]
+    focused = {n["name"] for n in nodes if n["state"] & 0x4}
+    check("Search in files" in focused, f"Find in Files works after History with no document ({focused})")
+    session.call("run_command", {"command": "edit_search_files"}, check=True)
+
+
+# The command palette runs what was chosen, by a press or by Enter, and holds an agent to the session's tiers
+def check_palette(session, check, source, markdown):
+    def text(result):
+        return " ".join(c.get("text", "") for c in result["content"])
+
+    def nodes(view=None):
+        return session.call("snapshot", {"view": view} if view else {}, check=True)["structuredContent"]["nodes"]
+
+    def choose(query, enter):
+        session.call("run_command", {"command": "nav_command_palette"}, check=True)
+        session.call("type_text", {"text": query}, check=True)
+        session.call("wait_until_idle", {"timeout_ms": 5000}, timeout=10, check=True)
+        row = next(n for n in nodes() if n["role"] == "menu_item")
+        if enter:
+            result = session.call("keys", {"keys": ["enter"]})
+        else:
+            result = session.call("press", {"view": str(row["view"]), "id": row["id"], "key": row["key"]})
+        session.call("wait_until_idle", {"timeout_ms": 5000}, timeout=10, check=True)
+        return row["name"], result
+
+    session.call("open", {"path": source, "wait_s": 2}, check=True)
+    for enter in (False, True):
+        how = "Enter" if enter else "a press"
+        for query, command in (("exit", "app_exit"), ("open console", "project_console"),
+                               ("check for updates", "help_check_updates")):
+            name, result = choose(query, enter)
+            check(command in text(result), f"The palette's {name} is refused by {how} ({text(result)})")
+        for query, label in (("go to file", "Go: Go to File..."), ("go to line", "Go: Go to Line...")):
+            name, result = choose(query, enter)
+            keyboard = session.call("status", {}, check=True)["structuredContent"]["keyboard"]
+            check(name == label and keyboard == "address box", f"{name} opens its box by {how} ({keyboard})")
+            session.call("keys", {"keys": ["escape"]}, check=True)
+
+    # Undo and Select All act on the document, not on the box they were chosen in
+    def content():
+        return session.call("document_read", {}, check=True)["structuredContent"]["text"]
+
+    if session.call("status", {}, check=True)["structuredContent"].get("mode") != "edit":
+        session.call("run_command", {"command": "view_read_mode"}, check=True)
+        session.call("wait_until_idle", {"timeout_ms": 5000}, timeout=10, check=True)
+    before = content()
+    for enter in (False, True):
+        how = "Enter" if enter else "a press"
+        session.call("keys", {"keys": ["ctrl+home"]}, check=True)
+        session.call("type_text", {"text": "Z"}, check=True)
+        typed = content()
+        name, _ = choose("undo", enter)
+        check(typed != before and content() == before, f"The palette's {name} undoes the typing by {how}")
+        name, _ = choose("select all", enter)
+        session.call("keys", {"keys": ["delete"]}, check=True)
+        emptied = content()
+        session.call("keys", {"keys": ["ctrl+z"]}, check=True)
+        check(emptied == "" and content() == before, f"The palette's {name} selects the document by {how}")
+
+    # The box gives the keyboard back to the control that had it, in every part of the window
+    def focused():
+        return [(n["view"], n["id"]) for n in nodes() if n["state"] & 4]
+
+    def palette_and_back(part, home):
+        had = focused()
+        session.call("run_command", {"command": "nav_command_palette"}, check=True)
+        boxed = focused()
+        session.call("keys", {"keys": ["escape"]}, check=True)
+        session.call("wait_until_idle", {"timeout_ms": 5000}, timeout=10, check=True)
+        check(len(had) == 1 and boxed != had and focused() == (home or had),
+              f"Escape gives the keyboard back from the palette to {part} ({had}, {focused()})")
+
+    def run(command):
+        session.call("run_command", {"command": command}, check=True)
+        session.call("wait_until_idle", {"timeout_ms": 5000}, timeout=10, check=True)
+
+    palette_and_back("the document", None)
+    run("edit_search_files")
+    palette_and_back("Search", None)
+    run("edit_search_files")
+    # The palette leaves History for Code, whose control takes the keyboard
+    before_history = focused()
+    run("view_history")
+    palette_and_back("Code", before_history)
+
+    session.call("open", {"path": markdown, "wait_s": 2}, check=True)
+    session.call("run_command", {"command": "view_read_mode"}, check=True)
+    session.call("wait_until_idle", {"timeout_ms": 5000}, timeout=10, check=True)
+    if session.call("status", {}, check=True)["structuredContent"].get("mode") != "read":
+        session.call("run_command", {"command": "view_read_mode"}, check=True)
+        session.call("wait_until_idle", {"timeout_ms": 5000}, timeout=10, check=True)
+    link = next((n for n in nodes("documents") if n["role"] == "link"), None)
+    if link:
+        session.call("press", {"view": "documents", "id": link["id"], "key": link["key"]})
+        messages = " ".join(n["name"] for n in nodes("status"))
+        check("launch tier" in messages, f"A web link needs the launch tier ({messages})")
+    else:
+        check(False, "The Markdown page lists its link")
+
+
 def check_sidebar_scroll(session, check, folder):
     folder.mkdir()
     (folder / "package.json").write_text('{"name": "scroll-test", "scripts": {"start": "node index.js"}}\n',
@@ -193,7 +430,6 @@ def check_sidebar_scroll(session, check, folder):
         (folder / f"file-{i:02}.txt").write_text("file\n", encoding="utf-8")
     session.call("open", {"path": str(folder), "wait_s": 2}, check=True)
     session.call("wait_until_idle", {"timeout_ms": 10000}, check=True)
-    session.call("explore_info", {"filter_category": "clear"}, check=True)
 
     def sidebar():
         return session.call("snapshot", {"view": "sidebar"}, check=True)["structuredContent"]["nodes"]
@@ -261,55 +497,7 @@ def check_format_document(session, check, source, bad_style):
     else:
         check(read() == original and "put it on PATH" in message,
               f"A missing formatter leaves the buffer unchanged and explains how to enable it ({message})")
-    session.call("press", {"view": "status", "name": "Navigate"}, check=True)
-
-
-def check_explore_history(session, check, source, capture):
-    def state():
-        return session.call("status", {}, check=True)["structuredContent"]
-
-    def navigate(direction):
-        session.call("run_command", {"command": f"nav_{direction}"}, check=True)
-        return state()
-
-    def canvas():
-        session.call("explore_info", {}, check=True)
-        session.call("screenshot", {"path": capture, "overwrite": True}, check=True)
-        return [n for n in session.call("snapshot", {"view": "explore"}, check=True)["structuredContent"]["nodes"]
-                if n.get("key")]
-
-    def click(name, role):
-        tile = next((n for n in canvas() if n["name"] == name and n["role"] == role), None)
-        check(tile is not None, f"Explore shows {name} as a {role}")
-        if tile is None:
-            return False
-        session.call("act", {"action": "press", "view": "explore", "id": tile["id"], "key": tile["key"]},
-                     check=True)
-        return True
-
-    if click("sources", "group"):
-        check(state().get("explore_folder") == "sources", "Clicking the Map folder zooms into it")
-        back = navigate("back")
-        check(back.get("explore_lens") == "map" and not back.get("explore_folder"), "Back restores the root Map")
-        check(navigate("forward").get("explore_folder") == "sources", "Forward restores the Map folder")
-        if click("navigate.c", "button"):
-            check(state()["view"] != "explore", "A Map file opens in Code")
-            back = navigate("back")
-            check(back.get("explore_lens") == "map" and back.get("explore_folder") == "sources",
-                  "One Back from Code restores the Map folder")
-            forward = navigate("forward")
-            check(forward["view"] != "explore" and Path(forward["document"]).name == "navigate.c",
-                  "Forward returns from the Map to the file in Code")
-
-    session.call("explore_info", {"open": False}, check=True)
-    session.call("open", {"path": source, "wait_s": 2}, check=True)
-    session.call("explore_info", {"open": True, "lens": "dependencies", "dep_scope": "file"}, check=True)
-    if click("navigate.h", "button"):
-        check(any(n["name"] == "scale.c" for n in canvas()), "Pivoting on navigate.h shows its other dependent")
-        session.call("explore_info", {"open": False}, check=True)
-        check(navigate("back").get("explore_lens") == "dependencies"
-              and any(n["name"] == "scale.c" for n in canvas()),
-              "Back restores navigate.h's graph rather than the active editor file's graph")
+    session.call("press", {"view": "status", "name": "Read"}, check=True)
 
 
 def main():
@@ -352,6 +540,9 @@ def main():
             f.write("int scale(int value);\n")
         with open(implementation, "w", encoding="utf-8") as f:
             f.write('#include "navigate.h"\nint scale(int value) { return value * 2; }\n')
+        link_file = os.path.join(root, "links.md")
+        with open(link_file, "w", encoding="utf-8") as f:
+            f.write("# Links\n\n[A page](https://example.invalid/page)\n")
         csv_file = os.path.join(root, "table.csv")
         malformed_csv = os.path.join(root, "malformed.csv")
         scope_file = os.path.join(root, "scope.c")
@@ -367,6 +558,10 @@ def main():
         Path(root, ".clang-format").write_text("BasedOnStyle: LLVM\nIndentWidth: 3\n"
                                                "AllowShortFunctionsOnASingleLine: None\n", encoding="utf-8")
         Path(bad_style).with_name(".clang-format").write_text("NotAClangFormatOption: true\n", encoding="utf-8")
+        build_tree = Path(root, "output")
+        build_tree.mkdir()
+        (build_tree / "CMakeCache.txt").write_text("CMAKE_PROJECT_NAME:STATIC=sample\n", encoding="utf-8")
+        (build_tree / "generated.c").write_text("/* RETHINKIFY_MCP_MARKER */\n", encoding="utf-8")
         with open(os.path.join(root, "package.json"), "w", encoding="utf-8") as f:
             f.write('{"name": "sample", "scripts": {"start": "node index.js", "test": "node test.js"}}\n')
 
@@ -406,16 +601,35 @@ def main():
 
                 tools = set(session.tools())
                 expected = {"open", "document_read", "document_edit", "search_files", "symbols", "git_status",
-                            "review", "projects", "references", "explore_info", "change_briefing", "code_quality"}
+                            "review", "projects", "references"}
                 check(expected.issubset(tools), f"rethinkify tools offered ({sorted(expected & tools)})")
+
+                empty = session.call("snapshot", {"view": "documents"}, check=True)["structuredContent"]["nodes"]
+                texts = [n["name"] + n.get("text", "") for n in empty]
+                check(any("No file is open" in t for t in texts) and any("Open Folder" in t for t in texts),
+                      f"An empty view says so and offers Open Folder ({texts})")
+                for folder in (other, root):
+                    session.call("open", {"path": folder, "wait_s": 5}, check=True)
+                empty = session.call("snapshot", {"view": "documents"}, check=True)["structuredContent"]["nodes"]
+                recent = [n for n in empty if n["role"] == "list_item"]
+                names = [n["name"] for n in recent]
+                check(names[:1] == [other] and root not in names,
+                      f"An empty view lists the other recent folders ({names})")
+                session.call("act", {"action": "focus", "view": "documents", "id": recent[0]["id"]}, check=True)
+                session.call("keys", {"keys": ["home", "enter"]}, check=True)
+                session.call("wait_until_idle", check=True)
+                folder = session.call("status", check=True)["structuredContent"].get("folder")
+                check(folder == other, f"A recent folder opens from the empty view ({folder})")
+                check_leaving_history_with_no_document(session, check)
+                session.call("open", {"path": root, "wait_s": 5}, check=True)
 
                 title = session.call("snapshot", {"view": "title"}, check=True)["structuredContent"]["nodes"]
                 check(any(n["role"] == "image" and n["name"] == "Rethinkify: Recent workspaces" for n in title),
                       "The title bar exposes Rethinkify's icon")
                 title_tabs = {n["name"]: n for n in title if n["role"] == "tab"}
-                check(set(title_tabs) == {"Navigate", "History"} and title_tabs["Navigate"]["state"] & 0x40,
-                      "The title bar starts in Navigate")
-                for name in ("History", "Navigate"):
+                check(set(title_tabs) == {"Code", "History"} and title_tabs["Code"]["state"] & 0x40,
+                      "The title bar starts in Code")
+                for name in ("History", "Code"):
                     session.call("act", {"action": "select", "view": "title", "name": "Show",
                                          "value": title_tabs[name]["value"]}, check=True)
                     if name == "History":
@@ -440,6 +654,10 @@ def main():
                                   "F5 reloads History and preserves the selected file")
                 check_navigation(session, check, c_file, md_file)
                 check_document_views(session, check, scope_file, csv_file, malformed_csv)
+                check_address_list(session, check, scope_file)
+                check_leaving_history(session, check, c_file)
+                check_palette(session, check, c_file, link_file)
+                check_tree_question(session, check, "table.csv", csv_file)
                 check_format_document(session, check, format_file, bad_style)
 
                 # 1. Open C++ file at line 5 and read it.
@@ -477,6 +695,8 @@ def main():
                 check(found["settled"], "Search settles once the results arrive")
                 positions = [(m["line"], m["column"]) for m in found["matches"] if Path(m["file"]).name == "notes.md"]
                 check(positions == [(3, 3), (4, 502)], f"Trimmed and clipped previews keep source positions ({positions})")
+                check(all(Path(m["file"]).name != "generated.c" for m in found["matches"]),
+                      "A CMake build tree is not searched")
 
                 # 5. git status, and the review of what changed since HEAD.
                 gs = session.call("git_status", {}, check=True)["structuredContent"]
@@ -492,16 +712,13 @@ def main():
                     rv = session.call("review", {}, check=True)["structuredContent"]
                     files = {f["rel_path"]: f for f in rv.get("files", [])}
                     sample = files.get("sample.cpp", {})
-                    kinds = {s["kind"] for s in sample.get("findings", [])}
-                    check(sample.get("group") == "needs_eyes" and "error_swallowed" in kinds,
-                          f"review finds the swallowed error in sample.cpp ({sample.get('group')}, {sorted(kinds)})")
+                    check(sample.get("group") == "to_review", f"review lists sample.cpp to review ({sample.get('group')})")
                     check("saved.cpp" in files, "and lists the new file")
                     check(files.get("deleted.c", {}).get("code") == "D", "Review lists a file deleted before checkpoint")
                     session.call("review", {"action": "note", "path": cpp_file, "line": 10,
                                             "text": "Handle the error"}, check=True)
                     prompt = session.call("review", {"action": "prompt"}, check=True)["structuredContent"]["prompt"]
-                    check("sample.cpp:10 - Handle the error" in prompt and "error_swallowed" in prompt,
-                          "the prompt holds the note and the finding")
+                    check("sample.cpp:10 - Handle the error" in prompt, "the prompt holds the note")
                     cp = session.call("review", {"action": "checkpoint"}, check=True)["structuredContent"]
                     check(cp.get("since_checkpoint") is True and not cp.get("files"),
                           f"a checkpoint leaves nothing to review ({len(cp.get('files', []))} files)")
@@ -526,11 +743,11 @@ def main():
                               for n in nodes), "Changes shows the restored file added against the checkpoint")
                     session.call("run_command", {"command": "git_show_changes"}, check=True)
 
-                    session.call("press", {"view": "status", "name": "Inline"}, check=True)
+                    session.call("run_command", {"command": "view_changes_inline"}, check=True)
                     session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
                     check(session.call("status", {}, check=True)["structuredContent"]["view"] != "changes",
-                          "Navigate keeps a HEAD-identical file in source view despite a review checkpoint")
-                    session.call("press", {"view": "status", "name": "Markers"}, check=True)
+                          "Read keeps a HEAD-identical file in source view despite a review checkpoint")
+                    session.call("run_command", {"command": "view_changes_markers"}, check=True)
 
                 # 6. Projects found from manifests.
                 pj = session.call("projects", {}, check=True)["structuredContent"]
@@ -544,60 +761,9 @@ def main():
                 check(st_chg.get("panel") == "review", f"view_toggle_changes opens the Review queue ({st_chg.get('panel')})")
                 session.call("run_command", {"command": "view_toggle_changes"}, check=True)
 
-                # 8. Lexical references tool & Explore mode (Map / Dependencies / Hotspots + Sidebar Overview filter).
+                # 8. Lexical references.
                 refs = session.call("references", {"symbol": "compute_answer"}, check=True)["structuredContent"]
                 check(refs.get("total", 0) >= 1, f"references finds compute_answer ({refs.get('total')})")
-
-                exp_open = session.call("explore_info", {"open": True, "lens": "map", "color": "language"},
-                                        check=True)["structuredContent"]
-                check(exp_open.get("explore_open") is True and exp_open.get("total_files", 0) >= 2,
-                      f"explore_info opens Explore map ({exp_open.get('total_files')} files)")
-                st_exp = session.call("status", {}, check=True)["structuredContent"]
-                check(st_exp.get("view") == "explore" and st_exp.get("explore_lens") == "map",
-                      f"status reports Explore map ({st_exp.get('view')}/{st_exp.get('explore_lens')})")
-                session.call("screenshot", {"path": os.path.join(captures, "explore.png")}, check=True)
-                nodes = session.call("snapshot", {"view": "explore"}, check=True)["structuredContent"]["nodes"]
-                check(any(n["role"] == "button" and n["name"] == "sample.cpp" and n.get("key", 0) for n in nodes),
-                      "The Explore canvas lays out a clickable map tile for sample.cpp")
-                check_explore_history(session, check, c_file, os.path.join(captures, "explore.png"))
-
-                session.call("explore_info", {"lens": "changes"}, check=True)
-                st_ch = session.call("status", {}, check=True)["structuredContent"]
-                check(st_ch.get("explore_lens") == "changes", "switches Explore lens to changes")
-
-                session.call("explore_info", {"lens": "map", "color": "health"}, check=True)
-                st_hl = session.call("status", {}, check=True)["structuredContent"]
-                check(st_hl.get("explore_color") == "health", "switches Explore color to health")
-
-                session.call("explore_info", {"lens": "dependencies", "dep_scope": "dsm"}, check=True)
-                st_dsm = session.call("status", {}, check=True)["structuredContent"]
-                check(st_dsm.get("explore_lens") == "dependencies", "switches Explore lens to dependencies (DSM)")
-
-                cb = session.call("change_briefing", {}, check=True)["structuredContent"]
-                check("workspace_avg_health" in cb and "workspace_nccd" in cb and "files" in cb,
-                      f"change_briefing returns structured metrics (health={cb.get('workspace_avg_health')})")
-
-                cq = session.call("code_quality", {"limit": 5}, check=True)["structuredContent"]
-                check("cycles" in cq and "worst_files" in cq and "complex_functions" in cq and "folders" in cq,
-                      f"code_quality returns workspace audit + folders (health={cq.get('avg_health')}, cycles={cq.get('cycle_count')})")
-                cq_file = session.call("code_quality", {"path": "sample.cpp"}, check=True)["structuredContent"]
-                check("health_score" in cq_file and "complex_functions" in cq_file and "penalties" in cq_file and "reasons" in cq_file,
-                      f"code_quality(path) inspects sample.cpp with penalties (health={cq_file.get('health_score')})")
-
-                session.call("explore_info", {"lens": "hotspots"}, check=True)
-                st_hot = session.call("status", {}, check=True)["structuredContent"]
-                check(st_hot.get("explore_lens") == "hotspots", "switches Explore lens to hotspots")
-
-                session.call("explore_info", {"lens": "trends"}, check=True)
-                st_tr = session.call("status", {}, check=True)["structuredContent"]
-                check(st_tr.get("explore_lens") == "trends", "switches Explore lens to trends")
-
-                session.call("explore_info", {"open": False}, check=True)
-                session.call("explore_info", {"filter_category": "cpp_source"}, check=True)
-                st_flt = session.call("status", {}, check=True)["structuredContent"]
-                check(st_flt.get("view") != "explore" and "C/C++" in (st_flt.get("sidebar_filter") or ""),
-                      f"closes Explore and filters sidebar ({st_flt.get('sidebar_filter')})")
-                session.call("explore_info", {"filter_category": "clear"}, check=True)
 
                 if git:
                     session.call("run_command", {"command": "review_checkpoint"}, check=True)
@@ -631,6 +797,12 @@ def main():
                     check(any(Path(m["file"]).name == "notes.md" for m in found["structuredContent"]["matches"]),
                           "Direct file launch indexes the workspace beyond the file's parent")
                     check_navigation(session, check, c_file, md_file)
+                    check_changes_place(session, check, scope_file)
+                    session.call("open", {"path": c_file, "line": 2, "wait_s": 2}, check=True)
+                    session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+                    title = session.call("snapshot", {"view": "title"}, check=True)["structuredContent"]["nodes"]
+                    check(any(n["name"] == "run" and n["role"] == "button" for n in title),
+                          "The address bar names a function written on one line")
         except (McpError, ToolError, ValueError, OSError) as e:
             check(False, f"rethinkify MCP session ran: {e}")
 

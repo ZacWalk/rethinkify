@@ -109,9 +109,7 @@ static void should_save_and_load_every_setting(rt_test_run* run)
 		.diff_ratio = 0.37,
 		.inline_diff = false,
 		.diff_markers = true,
-		.sidebar_overview = false,
 		.projects_expanded = false,
-		.check_dependencies_online = true,
 		.send_crash_reports = false,
 		.word_wrap = false,
 		.navigate = false,
@@ -134,7 +132,7 @@ static void should_save_and_load_every_setting(rt_test_run* run)
 	rt_test_expect_true(run, back.panel_ratio == 0.31 && back.review_ratio == 0.66, dd_string_cstr("the ratios"));
 	rt_test_expect_true(run, back.diff_markers && !back.inline_diff && back.diff_ratio == 0.37,
 	                    dd_string_cstr("markers retain the previous split layout and divider"));
-	rt_test_expect_true(run, !back.sidebar_overview && !back.projects_expanded && back.check_dependencies_online,
+	rt_test_expect_true(run, !back.projects_expanded,
 	                    dd_string_cstr("the view and review flags"));
 	rt_test_expect_true(run, !back.send_crash_reports && !back.word_wrap && !back.navigate,
 	                    dd_string_cstr("the rest of the flags"));
@@ -286,17 +284,15 @@ static void should_read_and_write_the_spell_check_modes(rt_test_run* run)
 	rt_session_free(&ses);
 }
 
-static void should_write_the_crash_report_and_dependency_flags_alone(rt_test_run* run)
+static void should_write_the_crash_report_flag_alone(rt_test_run* run)
 {
 	sys_settings* store = overlay_of(run);
 	rt_settings s;
 	rt_session ses;
 	rt_session_init(&ses);
 	rt_settings_save_send_crash_reports(store, false);
-	rt_settings_save_check_dependencies_online(store, true);
 	rt_settings_load(store, &s, &ses, NULL);
 	rt_test_expect_true(run, !s.send_crash_reports, dd_string_cstr("the crash report flag is written off"));
-	rt_test_expect_true(run, s.check_dependencies_online, dd_string_cstr("the dependency flag is written on"));
 	rt_session_free(&ses);
 }
 
@@ -443,9 +439,9 @@ static void should_read_and_write_the_spell_check_modes_case(dd_test* t)
 	rt_test_case(t, should_read_and_write_the_spell_check_modes);
 }
 
-static void should_write_the_crash_report_and_dependency_flags_alone_case(dd_test* t)
+static void should_write_the_crash_report_flag_alone_case(dd_test* t)
 {
-	rt_test_case(t, should_write_the_crash_report_and_dependency_flags_alone);
+	rt_test_case(t, should_write_the_crash_report_flag_alone);
 }
 
 static void should_keep_a_list_newest_first_within_its_capacity_case(dd_test* t)
@@ -471,7 +467,7 @@ static const dd_test_case cases[] = {
 	{"should_start_with_a_folder_and_document_that_exist", should_start_with_a_folder_and_document_that_exist_case},
 	{"should_save_projects_in_the_order_the_program_keeps_them", should_save_projects_in_the_order_the_program_keeps_them_case},
 	{"should_read_and_write_the_spell_check_modes", should_read_and_write_the_spell_check_modes_case},
-	{"should_write_the_crash_report_and_dependency_flags_alone", should_write_the_crash_report_and_dependency_flags_alone_case},
+	{"should_write_the_crash_report_flag_alone", should_write_the_crash_report_flag_alone_case},
 	{"should_keep_a_list_newest_first_within_its_capacity", should_keep_a_list_newest_first_within_its_capacity_case},
 	{"should_keep_a_list_correct_while_its_arena_compacts", should_keep_a_list_correct_while_its_arena_compacts_case},
 	{"should_read_the_settings_the_cpp_program_wrote", should_read_the_settings_the_cpp_program_wrote_case},

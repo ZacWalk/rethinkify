@@ -22,7 +22,6 @@
 #include "rt_flow.h"
 #include "rt_index.h"
 #include "rt_lang.h"
-#include "rt_lex.h"
 #include "rt_path.h"
 #include "rt_refs.h"
 #include "rt_searchview.h"
@@ -396,8 +395,7 @@ static bool ext_push_seen(rt_resolve_external* ext, const dd_string path)
 	return true;
 }
 
-// Parses a header into the store: C and C++ by rt_cparse_file, the other languages by rt_lang_parse, and a file with no language
-// as C++ (cpp's parse_declarations). The names of its records carry the external tag.
+// Parses a header into the store. The names of its records carry the external tag.
 static dd_status ext_add(nav_ctx* n, const dd_string path, const dd_string text)
 {
 	rt_resolve_external* ext = &n->st->external;
@@ -414,13 +412,10 @@ static dd_status ext_add(nav_ctx* n, const dd_string path, const dd_string text)
 		ext->file_cap = cap;
 	}
 	const uint32_t file = RT_RESOLVE_EXTERNAL_BIT | (uint32_t)ext->file_count;
-	const rt_language lang = rt_code_language_of(path);
 	rt_parsed_file parsed;
 	memset(&parsed, 0, sizeof parsed);
-	dd_status status;
-	if (lang == RT_LANG_RUST || lang == RT_LANG_CSHARP || lang == RT_LANG_TYPESCRIPT || lang == RT_LANG_PYTHON)
-		status = rt_lang_parse(lang, text, file, &ext->names, NULL, NULL, n->scratch, &ext->arena, &parsed);
-	else status = rt_cparse_file(text, file, &ext->names, NULL, NULL, n->scratch, &ext->arena, &parsed);
+	const dd_status status = rt_lang_parse(rt_code_syntax_of(path), text, file, &ext->names, n->scratch, &ext->arena,
+	                                       &parsed);
 	if (status != DD_OK) return status;
 	rt_symbol* symbols = dd_arena_array(&ext->arena, parsed.symbols.len, sizeof(rt_symbol), _Alignof(rt_symbol));
 	rt_include* includes = dd_arena_array(&ext->arena, parsed.includes.len, sizeof(rt_include), _Alignof(rt_include));
@@ -1045,19 +1040,13 @@ static bool link_in_line(nav_ctx* n, const txt_buffer* buffer, dd_string line, t
 	{
 		return false;
 	}
-	if (cpp)
-	{
-		rt_lexer lexer;
-		rt_lex_init(&lexer, line);
-		rt_token token;
-		while (rt_lex_next(&lexer, &token) && token.offset <= (uint32_t)at.x)
-		{
-			if ((uint32_t)at.x - token.offset < token.length && token.kind != RT_TOK_IDENTIFIER)
-			{
-				return false;
-			}
-		}
-	}
+	txt_lexer lexer;
+	txt_token token;
+	txt_lex_init(&lexer, rt_code_syntax_of(n->path), 0, line);
+	while (txt_lex_next(&lexer, &token) && token.offset <= (size_t)at.x)
+		if ((size_t)at.x - token.offset < token.length && token.kind != TXT_TOKEN_WORD && token.kind != TXT_TOKEN_TAG &&
+		    token.kind != TXT_TOKEN_KEY)
+			return false;
 	const dd_block* index = newest_index(n->app);
 	if (index != NULL)
 	{

@@ -49,7 +49,7 @@ typedef enum rt_title_id
 	RT_TITLE_CRUMBS,
 	RT_TITLE_ADDRESS,
 	RT_TITLE_VIEW,
-	RT_TITLE_NAVIGATE,
+	RT_TITLE_CODE,
 	RT_TITLE_HISTORY,
 	RT_TITLE_MENU,
 	RT_TITLE_MINIMISE,
@@ -58,6 +58,8 @@ typedef enum rt_title_id
 	RT_TITLE_ICON,
 	RT_TITLE_FOLDER_ICON,
 	RT_TITLE_COMPACT_VIEW,
+	RT_TITLE_SEARCH,
+	RT_TITLE_HINT,
 } rt_title_id;
 
 // The status bar's controls.
@@ -67,16 +69,12 @@ typedef enum rt_status_id
 	RT_STATUS_REPOSITORY,
 	RT_STATUS_MESSAGE,
 	RT_STATUS_CURSOR,
-	RT_STATUS_WRAP,
 	RT_STATUS_ZOOM,
-	RT_STATUS_NAVIGATE,
+	RT_STATUS_READ,
 	RT_STATUS_EDIT,
 	RT_STATUS_MODES,
 	RT_STATUS_COMPACT_MODE,
-	RT_STATUS_LAYOUTS,
-	RT_STATUS_MARKERS,
-	RT_STATUS_INLINE,
-	RT_STATUS_SIDE_BY_SIDE,
+	RT_STATUS_CHANGES,
 } rt_status_id;
 
 // In order of removal. Widths include any gap lost with the control. A zero compact id means menu access only.
@@ -108,6 +106,9 @@ typedef struct rt_title_view
 	ui_breadcrumb_state crumbs;
 	char crumb_line[RT_CHROME_PATH];
 	ui_crumb_item crumb_items[RT_CHROME_CRUMBS];
+	ui_button_state search;
+	ui_label_state hint;
+	char hint_text[RT_CHROME_LABEL];
 	ui_edit_state address;
 	char address_text[RT_CHROME_ADDRESS];
 	char address_undo[RT_CHROME_ADDRESS];
@@ -130,14 +131,11 @@ typedef struct rt_status_view
 	char message_text[RT_CHROME_TEXT];
 	ui_button_state cursor;
 	char cursor_text[32];
-	ui_button_state wrap;
-	ui_box_state layouts;
-	ui_button_state markers;
-	ui_button_state inline_diff;
-	ui_button_state side_by_side;
+	ui_button_state changes;
+	char changes_text[32];
 	ui_button_state zoom;
 	char zoom_text[16];
-	ui_button_state navigate;
+	ui_button_state read;
 	ui_button_state edit;
 	ui_box_state modes;
 	ui_button_state compact_mode;

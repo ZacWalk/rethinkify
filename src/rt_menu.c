@@ -71,8 +71,9 @@ static ui_menu_entry entries_edit[] = {
 };
 
 static ui_menu_entry entries_view[] = {
-	{.command = RT_CMD_VIEW_HISTORY},   {.kind = UI_MENU_SEPARATOR},          {.command = RT_CMD_VIEW_NAVIGATE_MODE},
-	{.command = RT_CMD_VIEW_WORD_WRAP}, {.command = RT_CMD_GIT_SHOW_CHANGES},
+	{.command = RT_CMD_VIEW_HISTORY},     {.kind = UI_MENU_SEPARATOR},
+	{.command = RT_CMD_VIEW_READ_MODE},   {.command = RT_CMD_VIEW_WORD_WRAP},
+	{.command = RT_CMD_GIT_SHOW_CHANGES}, {.kind = UI_MENU_SUBMENU, .menu = RT_MENU_CHANGES},
 };
 
 static ui_menu_entry entries_go[] = {
@@ -157,6 +158,12 @@ static ui_menu_entry entries_zoom[] = {
 	{.command = RT_CMD_VIEW_ZOOM_RESET},
 };
 
+static ui_menu_entry entries_changes[] = {
+	{.command = RT_CMD_VIEW_CHANGES_MARKERS},
+	{.command = RT_CMD_VIEW_CHANGES_INLINE},
+	{.command = RT_CMD_VIEW_CHANGES_SIDE_BY_SIDE},
+};
+
 static const ui_menu menus[] = {
 	{.id = RT_MENU_MAIN,
      .text = DD_STR("Menu"),
@@ -197,6 +204,10 @@ static const ui_menu menus[] = {
      .text = DD_STR("Zoom"),
      .entries = entries_zoom,
      .entry_count = (uint32_t)(sizeof entries_zoom / sizeof entries_zoom[0])},
+	{.id = RT_MENU_CHANGES,
+     .text = DD_STR("&Changes As"),
+     .entries = entries_changes,
+     .entry_count = (uint32_t)(sizeof entries_changes / sizeof entries_changes[0])},
 	{.id = RT_MENU_SIDE,
      .entries = entries_side,
      .entry_count = (uint32_t)(sizeof entries_side / sizeof entries_side[0])},
@@ -228,6 +239,7 @@ static void ready_entries(void)
 		{entries_side, sizeof entries_side / sizeof entries_side[0]},
 		{entries_folder, sizeof entries_folder / sizeof entries_folder[0]},
 		{entries_zoom, sizeof entries_zoom / sizeof entries_zoom[0]},
+		{entries_changes, sizeof entries_changes / sizeof entries_changes[0]},
 	};
 	for (size_t m = 0; m < sizeof tables / sizeof tables[0]; ++m)
 	{
@@ -489,7 +501,7 @@ static void open_recent(uint64_t index)
 // ---- The right-click menu --------------------------------------------------------------------------------------------
 
 // The right-click menu of a view (app_views.cpp). A view that cannot be edited offers its copy and selection; one that is
-// read with links navigating offers Navigate's rows; an edited one offers the editing rows. The name under the caret is the
+// read with links reading offers Read's rows; an edited one offers the editing rows. The name under the caret is the
 // one a declaration and references are looked up for.
 static void answer_pane(ui_reply* reply)
 {
@@ -669,7 +681,6 @@ static void answer_side_review(ui_reply* reply, uint64_t item)
 		side_row(reply, RT_SIDE_OP_COPY, (dd_string)DD_STR("Copy &Path"), RT_ICON_COPY_PATH, true);
 		rule(reply);
 	}
-	command(reply, RT_CMD_REVIEW_NEXT_FINDING);
 	command(reply, RT_CMD_GIT_NEXT_CHANGED_FILE);
 	rule(reply);
 	command(reply, RT_CMD_REVIEW_COPY_PROMPT);
@@ -696,9 +707,6 @@ static void answer_side(ui_reply* reply)
 	case RT_SIDE_FILES_SCROLL:
 	case RT_SIDE_RESULTS_SCROLL:
 	case RT_SIDE_REVIEW_SCROLL:
-	case RT_SIDE_FILTER:
-	case RT_SIDE_FILTER_LABEL:
-	case RT_SIDE_FILTER_CLEAR:
 	case RT_SIDE_QUERY:
 	case RT_SIDE_SEARCH_MODE:
 	case RT_SIDE_MODE_TEXT:
@@ -853,6 +861,13 @@ typedef struct palette_walk
 	bool seen[RT_CMD_COUNT];
 } palette_walk;
 
+// Whether the command applies now, or did where the keyboard was before the address box took it.
+static bool applies(uint32_t index)
+{
+	const rt_address_state* a = &rt_state()->address;
+	return rt_cmd_enabled(index) || (a->open && (a->commands.states[index] & UI_COMMAND_DISABLED) == 0);
+}
+
 static void walk_menu(palette_walk* walk, const ui_menu* menu, dd_string prefix, uint32_t depth)
 {
 	size_t table_count = 0;
@@ -875,7 +890,7 @@ static void walk_menu(palette_walk* walk, const ui_menu* menu, dd_string prefix,
 		}
 		uint32_t index = 0;
 		if (!rt_cmd_index_of(entry->command, &index) || index == RT_CMD_NAV_COMMAND_PALETTE || walk->seen[index] ||
-		    !rt_cmd_enabled(index) || (rt_cmd_states()[index] & UI_COMMAND_HIDDEN) != 0 || walk->count >= walk->cap)
+		    !applies(index) || (rt_cmd_states()[index] & UI_COMMAND_HIDDEN) != 0 || walk->count >= walk->cap)
 		{
 			continue;
 		}

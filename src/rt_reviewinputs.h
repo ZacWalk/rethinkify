@@ -50,12 +50,10 @@ typedef struct rt_review_candidate
 } rt_review_candidate;
 
 // The review's inputs, filled by rt_reviewinputs_collect: the candidates in repository order, each repository's paths sorted by
-// path, at most RT_REVIEW_CANDIDATES_MAX of them; the workspace's root; and the include folders a configure named.
+// path, at most RT_REVIEW_CANDIDATES_MAX of them; and the workspace's root.
 typedef struct rt_review_inputs
 {
 	dd_string root;
-	const dd_string* include_dirs;
-	size_t include_count;
 	const rt_review_candidate* candidates;
 	size_t count;
 } rt_review_inputs;
@@ -70,8 +68,7 @@ typedef struct rt_review_snapshot_repo
 	const dd_string* files; // status paths
 	const uint32_t* codes;  // their git letters
 	size_t file_count;
-	const dd_string* committed; // paths the commits since the checkpoint touched
-	size_t committed_count;
+	bool moved; // HEAD is past rev, the checkpoint's head: the worker adds the files the commits since changed
 	const dd_string* kept; // paths the checkpoint kept the text of
 	size_t kept_count;
 } rt_review_snapshot_repo;
@@ -81,21 +78,19 @@ typedef struct rt_review_snapshot_draft
 {
 	dd_string root;
 	dd_string git; // the git executable at the time of the snapshot
-	const dd_string* include_dirs;
-	size_t include_count;
 	const rt_review_snapshot_repo* repos;
 	size_t repo_count;
 } rt_review_snapshot_draft;
 
 // UI thread: takes the snapshot of the review's candidates into out (rt_input_init). It reads the workspace's repositories and
-// their status, the commits since the checkpoint, and the checkpoint (rt_state()->checkpoint.input, null when none). The
+// their status and the checkpoint (rt_state()->checkpoint.input, null when none). The
 // review job holds it while it runs.
 dd_status rt_reviewinputs_snapshot(rt_input* out);
 
 // UI thread, and the tests: packs a snapshot of the repositories draft describes into out (rt_input_init).
 dd_status rt_reviewinputs_pack(const rt_review_snapshot_draft* draft, rt_input* out);
 
-// Worker, inside RT_JOB_REVIEW: lists the untracked folders, sorts and dedupes each repository's paths, applies the budgets, and
+// Worker, inside RT_JOB_REVIEW: lists the untracked folders, reads which files the commits since the checkpoint changed, sorts and dedupes each repository's paths, applies the budgets, and
 // reads each candidate's baseline (the checkpoint's kept text, else git at the repository's rev) and current text into scratch.
 // checkpoint is the review checkpoint's block, or null when none is set, and must outlive the call. Scratch is restored by the
 // caller, after the job's result is delivered.

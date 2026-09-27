@@ -19,29 +19,9 @@ dd_string rt_ld_text(const dd_string text)
 	return text;
 }
 
-dd_view_u8 rt_sys_bytes(const dd_view_u8 bytes)
-{
-	return bytes;
-}
-
-dd_view_u8 rt_ld_bytes(const dd_view_u8 bytes)
-{
-	return bytes;
-}
-
 dd_slice_u8 rt_sys_storage(const dd_slice_u8 storage)
 {
 	return storage;
-}
-
-dd_slice_u8 rt_ld_storage(const dd_slice_u8 storage)
-{
-	return storage;
-}
-
-dd_status rt_sys_status(const dd_status status)
-{
-	return status;
 }
 
 dd_status rt_ld_status(const dd_status status)

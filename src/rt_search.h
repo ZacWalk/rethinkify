@@ -30,7 +30,7 @@ typedef enum rt_search_mode
 {
 	RT_SEARCH_TEXT = 0, // case-insensitive substring across all text files
 	RT_SEARCH_WORD,     // case-insensitive whole-word across all text files
-	RT_SEARCH_REFS,     // identifier references (C/C++ lexer + enclosing symbol; exact whole-word elsewhere)
+	RT_SEARCH_REFS,     // identifier references (outside comments and strings, with the enclosing symbol)
 } rt_search_mode;
 
 // A source location and a separate preview in the answer block (rt_search_hit_text).
@@ -83,7 +83,7 @@ typedef struct rt_search_state
 	const dd_block* hits;           // the newest answer (RSRC): its hits and the paths of their files
 	size_t hit_count;
 	bool capped;                       // the scan stopped at RT_SEARCH_RESULTS_MAX
-	uint32_t generation;               // the newest request; an answer with another generation is dropped
+	uint32_t generation;               // the newest request, atomic: a search with another generation stops
 	uint64_t due_ms;                   // when the debounce ends
 	bool pending;                      // a search is due, and waits for the debounce
 	rt_input inputs[RT_JOB_QUEUE_MAX]; // the searches started and not yet taken, in a ring by count
@@ -110,7 +110,6 @@ dd_status rt_search_run(dd_string text, rt_search_mode mode, bool immediate);
 dd_status rt_search_typed(dd_string text);
 // The active mode and the mode of the currently shown results. Changing the mode re-runs any non-empty query.
 rt_search_mode rt_search_get_mode(void);
-rt_search_mode rt_search_shown_mode(void);
 dd_status rt_search_set_mode(rt_search_mode mode);
 
 // UI thread: the debounce timer fired (RT_ACT_SHELL_TIMER_SEARCH). Starts the search once the delay has passed.
@@ -132,7 +131,6 @@ bool rt_search_at(size_t index, rt_search_hit* out);
 
 // The text of a hit, its optional detail (enclosing symbol in Refs mode), and the path of a file of the newest answer.
 dd_string rt_search_hit_text(const rt_search_hit* hit);
-dd_string rt_search_hit_detail(const rt_search_hit* hit);
 dd_string rt_search_file_path(uint32_t file);
 
 // Frees the search's memory at exit, after the jobs have stopped: its texts, the newest answer and the list's rows. The

@@ -18,8 +18,6 @@
 #include "rt_diff.h"
 #include "rt_disk.h"
 #include "rt_docview.h"
-#include "rt_explore.h"
-#include "rt_explore_view.h"
 #include "rt_git.h"
 #include "rt_main.h"
 #include "rt_path.h"
@@ -571,7 +569,6 @@ static void activate(rt_doc* doc)
 			(void)rt_workspace_status_repo(repo.path);
 	}
 	if (app->changes.path.len != 0 && !same_path(rt_changes_path(), path)) rt_changes_close();
-	if (rt_explore_shown()) rt_explore_refresh();
 	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_DOCUMENT | RT_INVALID_LISTS | RT_INVALID_STATUS);
 }
 
@@ -1098,7 +1095,6 @@ dd_status rt_flow_set_root(const dd_string folder)
 			{
 				f->history_count = 0;
 				f->history_at = 0;
-				rt_git_reset();
 				rt_workspace_reset();
 				dd_arena_free(&f->root_text);
 				f->root_text = fresh;
@@ -1106,9 +1102,7 @@ dd_status rt_flow_set_root(const dd_string folder)
 				f->changes_folder = (dd_string){0};
 				rt_review_reset_workspace();
 				rt_history_reset_workspace();
-				rt_explore_reset_workspace();
 				rt_tree_free();
-				rt_sidebar_clear_filter();
 			}
 			else
 			{
@@ -1124,7 +1118,6 @@ dd_status rt_flow_set_root(const dd_string folder)
 				(void)rt_text_list_push(&rt_state()->session.startup_folder, f->root);
 			}
 			(void)rt_projects_detect();
-			rt_explore_refresh();
 			rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_DOCUMENT | RT_INVALID_LISTS | RT_INVALID_STATUS);
 		}
 	}
@@ -1581,11 +1574,6 @@ rt_after rt_flow_pending(void)
 	return flow()->pending;
 }
 
-dd_string rt_flow_pending_folder(void)
-{
-	return flow()->pending_folder;
-}
-
 void rt_flow_run_after(const rt_after after)
 {
 	rt_flow_state* f = flow();
@@ -1904,6 +1892,7 @@ void rt_flow_dialog_done(const rt_post token, const pf_paths_block* block)
 			break;
 		}
 		case RT_POST_SYNC:
+		case RT_POST_LIST_ADDRESS:
 		case RT_POST_JOB_DONE: break;
 		}
 	}
@@ -1912,7 +1901,7 @@ void rt_flow_dialog_done(const rt_post token, const pf_paths_block* block)
 
 // ---- Places: Back and Forward ----------------------------------------------------------------------------------------
 
-// The place on screen (C++ current_location): the Explore view's state, or the document's, with its line and column, the
+// The place on screen (C++ current_location): the document's, with its line and column, the
 // sidebar's tab and the changes shown. False when there is none.
 static bool current_place(rt_visited* out)
 {
@@ -1920,22 +1909,7 @@ static bool current_place(rt_visited* out)
 	memset(out, 0, sizeof *out);
 	out->line = -1;
 	out->column = -1;
-	out->finding = -1;
 	out->panel = (int32_t)app->sidebar.tab;
-	if (rt_explore_shown())
-	{
-		out->explore = true;
-		out->lens = (uint8_t)app->explore.lens;
-		out->color = (uint8_t)app->explore.color;
-		out->dep_scope = (uint8_t)app->explore.dep_scope;
-		out->changes_as_map = rt_explore_view_changes_as_map();
-		out->zoom_folder = rt_explore_view_zoom_folder();
-		if (app->explore.lens == RT_LENS_DEPENDENCIES && app->explore.dep_scope == RT_DEP_ACTIVE_FILE)
-		{
-			out->focus_file = rt_explore_focus_path();
-		}
-		return true;
-	}
 	if (app->flow.changes_folder.len != 0)
 	{
 		out->folder = true;
@@ -1967,22 +1941,12 @@ static dd_status store_place(const rt_visited* source, rt_visited* out)
 	rt_flow_state* f = flow();
 	*out = *source;
 	dd_status status = copy_text(&f->text, source->path, &out->path);
-	if (status == DD_OK) status = copy_text(&f->text, source->focus_file, &out->focus_file);
-	if (status == DD_OK) status = copy_text(&f->text, source->zoom_folder, &out->zoom_folder);
 	return status;
 }
 
-// C++ record_location's test for one place: the same document and line, or the same Explore place.
+// C++ record_location's test for one place: the same document and line.
 static bool same_visit(const rt_visited* last, const rt_visited* here)
 {
-	if (last->explore || here->explore)
-	{
-		const bool same_focus = (last->focus_file.len == 0 && here->focus_file.len == 0) ||
-		                        same_path(last->focus_file, here->focus_file);
-		return last->explore == here->explore && last->lens == here->lens && last->color == here->color &&
-		       last->dep_scope == here->dep_scope && last->changes_as_map == here->changes_as_map && same_focus &&
-		       rt_path_compare(last->zoom_folder, here->zoom_folder) == 0 && last->panel == here->panel;
-	}
 	return same_path(last->path, here->path) && last->changes == here->changes && last->line == here->line &&
 	       last->panel == here->panel;
 }
@@ -1994,7 +1958,7 @@ static void compact_text(void)
 	rt_flow_state* f = flow();
 	enum
 	{
-		MOVED_MAX = 3 * RT_HISTORY_ENTRIES + 4
+		MOVED_MAX = RT_HISTORY_ENTRIES + 4
 	};
 	dd_string moved[MOVED_MAX];
 	dd_arena fresh;
@@ -2004,8 +1968,6 @@ static void compact_text(void)
 	for (size_t i = 0; status == DD_OK && i < f->history_count; ++i)
 	{
 		status = copy_text(&fresh, f->history[i].path, &moved[n++]);
-		if (status == DD_OK) status = copy_text(&fresh, f->history[i].focus_file, &moved[n++]);
-		if (status == DD_OK) status = copy_text(&fresh, f->history[i].zoom_folder, &moved[n++]);
 	}
 	if (status == DD_OK) status = copy_text(&fresh, f->load_path, &moved[n++]);
 	if (status == DD_OK) status = copy_text(&fresh, f->pending_folder, &moved[n++]);
@@ -2020,8 +1982,6 @@ static void compact_text(void)
 	for (size_t i = 0; i < f->history_count; ++i)
 	{
 		f->history[i].path = moved[k++];
-		f->history[i].focus_file = moved[k++];
-		f->history[i].zoom_folder = moved[k++];
 	}
 	f->load_path = moved[k++];
 	f->pending_folder = moved[k++];
@@ -2058,7 +2018,6 @@ static void show_folder(dd_string path)
 		return;
 	}
 	if (rt_state()->timeline.shown) rt_history_show(false);
-	if (rt_explore_shown()) rt_explore_show(false);
 	rt_changes_close();
 	f->changes_folder = copy;
 	rt_flow_set_focus(RT_FOCUS_LIST);
@@ -2072,11 +2031,11 @@ void rt_flow_show_folder(dd_string path)
 	show_folder(path);
 }
 
-// C++ go_to_location: the sidebar as the place had it, the Explore view or the document at the line, or its changes.
+// C++ go_to_location: the sidebar as the place had it, the document at the line, or its changes.
 static void go_to_place(const rt_visited* place)
 {
 	rt_app* app = rt_state();
-	if (!place->explore && !place->folder && !path_known(place->path)) return;
+	if (!place->folder && !path_known(place->path)) return;
 	if (place->panel != (int32_t)app->sidebar.tab) rt_sidebar_select((rt_sidebar_tab)place->panel);
 	app->flow.mode.search = place->panel == (int32_t)RT_TAB_SEARCH;
 	if (place->folder)
@@ -2085,23 +2044,6 @@ static void go_to_place(const rt_visited* place)
 		rt_tree_select_path(place->path);
 		return;
 	}
-	if (place->explore)
-	{
-		const bool was = rt_explore_shown();
-		if (rt_explore_set_focus(place->focus_file) != DD_OK)
-		{
-			rt_flow_message(dd_string_cstr("Could not restore the Explore dependency focus."));
-		}
-		rt_explore_set_lens((rt_explore_lens)place->lens);
-		rt_explore_set_color((rt_explore_color)place->color);
-		rt_explore_set_dep_scope((rt_explore_dep_scope)place->dep_scope);
-		rt_explore_view_set_changes_as_map(place->changes_as_map);
-		rt_explore_view_zoom_to_folder(place->zoom_folder);
-		if (was) rt_explore_refresh();
-		else rt_explore_show(true);
-		return;
-	}
-	rt_explore_show(false);
 	if (place->changes && in_git_repo(place->path))
 	{
 		(void)load_doc(place->path, NULL);
@@ -2116,7 +2058,6 @@ static void go_to_place(const rt_visited* place)
 
 static bool can_return_to(const rt_visited* place)
 {
-	if (place->explore) return flow()->root.len > 0;
 	if (place->folder) return flow()->navigating && rt_path_contains(flow()->root, place->path);
 	return path_known(place->path);
 }
@@ -2216,9 +2157,9 @@ bool rt_flow_can_forward(void)
 	return flow()->history_count > flow()->history_at;
 }
 
-// ---- Navigate, focus, search and the window ----------------------------------------------------------------------------
+// ---- Read or Edit, focus, search and the window ----------------------------------------------------------------------------
 
-// C++ set_navigating: Navigate or Edit, with the document's view as it reads in that mode and the message for it.
+// C++ set_navigating: Read or Edit, with the document's view as it reads in that mode and the message for it.
 void rt_flow_set_navigating(const bool on)
 {
 	rt_flow_state* f = flow();
@@ -2237,12 +2178,12 @@ void rt_flow_set_navigating(const bool on)
 	rt_doc* doc = active_doc();
 	if (doc != NULL) f->mode.content = content_for(doc, on);
 	dd_string text;
-	if (!on) text = dd_string_cstr("Editing: Navigate makes the names links again.");
+	if (!on) text = dd_string_cstr("Editing: Read makes the names links again.");
 	else if (f->mode.content == RT_VIEW_MARKDOWN)
-		text = dd_string_cstr("Navigating: the Markdown reads as it renders and its links open; Edit shows its text.");
+		text = dd_string_cstr("Reading: the Markdown reads as it renders and its links open; Edit shows its text.");
 	else if (f->mode.content == RT_VIEW_CSV)
-		text = dd_string_cstr("Navigating: select whole CSV records. Edit shows and changes the source.");
-	else text = dd_string_cstr("Navigating: a name that leads somewhere is a link to click; Edit changes the text.");
+		text = dd_string_cstr("Reading: select whole CSV records. Edit shows and changes the source.");
+	else text = dd_string_cstr("Reading: a name that leads somewhere is a link to click; Edit changes the text.");
 	rt_flow_message(text);
 	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_STATUS);
 }
@@ -2266,7 +2207,7 @@ void rt_flow_set_full_screen(const bool full)
 	rt_flow_invalidate(RT_INVALID_STATUS);
 }
 
-// C++ set_focus: the document pane holds the changes while they show, and Explore holds the keyboard while it shows.
+// C++ set_focus: the document pane holds the changes while they show.
 void rt_flow_set_focus(const rt_view_focus focus)
 {
 	rt_flow_state* f = flow();
@@ -2274,9 +2215,6 @@ void rt_flow_set_focus(const rt_view_focus focus)
 	const bool changes = rt_changes_shown();
 	if (v == RT_FOCUS_TEXT && changes) v = RT_FOCUS_DIFF;
 	else if (v == RT_FOCUS_DIFF && !changes) v = RT_FOCUS_TEXT;
-	const bool explore = rt_explore_shown();
-	if (explore && v != RT_FOCUS_ADDRESS) v = RT_FOCUS_EXPLORE;
-	else if (v == RT_FOCUS_EXPLORE && !explore) v = RT_FOCUS_TEXT;
 	f->focus = v;
 	f->last_focus = v;
 	rt_state()->docview.focus_text = v == RT_FOCUS_TEXT;

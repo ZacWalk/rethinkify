@@ -52,7 +52,6 @@ typedef enum rt_view_focus
 	RT_FOCUS_LIST,
 	RT_FOCUS_ADDRESS,
 	RT_FOCUS_DIFF,
-	RT_FOCUS_EXPLORE,
 } rt_view_focus;
 
 // Which pane the zoom keys change (app.h's zoom_target).
@@ -71,15 +70,7 @@ typedef struct rt_visited
 	int32_t column; // 0-based; -1 for none
 	bool changes;
 	bool folder;
-	int32_t panel;   // the sidebar tab, as rt_sidebar_tab
-	int32_t finding; // the finding chosen; -1 for none
-	bool explore;
-	uint8_t lens;      // rt_explore_lens
-	uint8_t color;     // rt_explore_color
-	uint8_t dep_scope; // rt_explore_dep_scope
-	bool changes_as_map;
-	dd_string focus_file;  // the Dependencies pivot's file; empty for none
-	dd_string zoom_folder; // the Map's folder, relative to the workspace; empty for the root
+	int32_t panel; // the sidebar tab, as rt_sidebar_tab
 } rt_visited;
 
 // What a repaint request names: the parts whose state changed since the last build. The build reads them; a build changes
@@ -91,9 +82,7 @@ enum
 	RT_INVALID_STATUS = 1u << 2,
 	RT_INVALID_LISTS = 1u << 3,
 	RT_INVALID_REVIEW = 1u << 4,
-	RT_INVALID_EXPLORE = 1u << 5,
-	RT_INVALID_ALL = RT_INVALID_TITLE | RT_INVALID_DOCUMENT | RT_INVALID_STATUS | RT_INVALID_LISTS | RT_INVALID_REVIEW |
-	                 RT_INVALID_EXPLORE,
+	RT_INVALID_ALL = RT_INVALID_TITLE | RT_INVALID_DOCUMENT | RT_INVALID_STATUS | RT_INVALID_LISTS | RT_INVALID_REVIEW,
 };
 
 // What the save question continues with once it is answered (C++ prompt_save_all_modified's callers).
@@ -116,7 +105,7 @@ typedef struct rt_flow_state
 	dd_string load_path;      // the path of the newest RT_JOB_LOAD request
 	rt_doc* load_doc;         // the open document a reload refills; null for an open
 	dd_string pending_folder; // the folder an open waits for the save question to answer
-	dd_string changes_folder; // the Navigate folder list, in text; empty while viewing a file
+	dd_string changes_folder; // Read's folder list, in text; empty while viewing a file
 	rt_after pending;         // the continuation of the save question; RT_AFTER_NONE when none is asked
 	rt_doc* question_doc;     // the document an overwrite or a discard question is about; null when none is asked
 	dd_string question_path;  // the path an overwrite question saves to, in text
@@ -127,7 +116,7 @@ typedef struct rt_flow_state
 	rt_view_focus last_focus;
 	rt_zoom_target zoom;
 	uint32_t invalid; // the RT_INVALID_* bits set since the last build
-	bool navigating;  // Navigate (on) or Edit (off), as C++'s _navigating: the views read it
+	bool navigating;  // Read (on) or Edit (off), as C++'s _navigating: the views read it
 	bool full_screen;
 	bool started;
 	dd_arena scratch; // RT_JOB_LOAD's scratch: used by the strand alone, restored after each read
@@ -186,8 +175,6 @@ bool rt_flow_request_save(rt_after after);
 
 // The continuation the save question waits on, and the folder an open of RT_AFTER_OPEN_FOLDER names.
 rt_after rt_flow_pending(void);
-dd_string rt_flow_pending_folder(void);
-
 // The save question's answer: RT_ANSWER_YES saves all, RT_ANSWER_NO discards them, anything else keeps them. Then it runs
 // the continuation the question asked, or drops it when the answer keeps the documents.
 void rt_flow_answer_save(rt_answer answer);
@@ -195,7 +182,7 @@ void rt_flow_answer_save(rt_answer answer);
 // Runs a continuation: RT_AFTER_CLOSE leaves full screen and closes the window, RT_AFTER_OPEN_FOLDER opens the pending folder.
 void rt_flow_run_after(rt_after after);
 
-// Navigate (on) or Edit (off) mode, as C++'s set_navigating: the document views read the flow's navigating state.
+// Read (on) or Edit (off) mode, as C++'s set_navigating: the document views read the flow's navigating state.
 void rt_flow_set_navigating(bool on);
 
 // Shows About as a read-only Markdown document with no file on disk.

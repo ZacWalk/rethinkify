@@ -82,7 +82,8 @@ dd_status rt_history_init(ui_window* window);
 void rt_history_show(bool show);
 void rt_history_refresh(void);
 void rt_history_reset_workspace(void);
-void rt_history_sync(ui_window* window);
+// Shows the panes of History or of Code; true when History was left, so the keyboard needs a place in Code.
+bool rt_history_sync(ui_window* window);
 void rt_history_job_done(rt_ticket ticket, const dd_block* result);
 void rt_history_free(void);
 

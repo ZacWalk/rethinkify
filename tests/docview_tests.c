@@ -10,6 +10,7 @@
 #include "rt_docview.h"
 
 #include "rt_alloc.h"
+#include "rt_code.h"
 #include "rt_test_support.h"
 
 #include "libdesktop/text/buffer.h"
@@ -108,7 +109,7 @@ static void should_style_implementation_files_and_markdown_source(rt_test_run* r
 	static const char* const paths[] = {"detail/widget.ipp", "detail/widget.TPP", "kernel.cuh", "kernel.cu", "app.mm"};
 	for (size_t i = 0; i < sizeof paths / sizeof paths[0]; ++i)
 	{
-		const txt_language lang = rt_docview_syntax(dd_string_cstr(paths[i]));
+		const txt_language lang = rt_code_syntax_of(dd_string_cstr(paths[i]));
 		txt_block blocks[32];
 		size_t count = 0;
 		(void)txt_highlight_line(lang, 0, dd_string_cstr("void draw();"), (txt_block_slice){blocks, 32}, &count);
@@ -117,7 +118,7 @@ static void should_style_implementation_files_and_markdown_source(rt_test_run* r
 			if (blocks[j].pos == 5 && blocks[j].style == TXT_STYLE_CODE_FUNCTION) styled = true;
 		rt_test_expect_true(run, styled, dd_string_cstr(paths[i]));
 	}
-	rt_test_expect_equal_size(run, TXT_LANG_MARKDOWN, rt_docview_syntax(dd_string_cstr("notes.markdown")),
+	rt_test_expect_equal_size(run, TXT_LANG_MARKDOWN, rt_code_syntax_of(dd_string_cstr("notes.markdown")),
 	                          dd_string_cstr("Markdown source keeps its own syntax in Edit"));
 }
 

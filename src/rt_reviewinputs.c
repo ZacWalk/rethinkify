@@ -27,14 +27,12 @@
 #define RT_REVIEW_CHUNK (64u * 1024u)
 #define RT_REVIEW_GIT_TIMEOUT_MS 60000u
 
-// The snapshot block's head: the root, the git executable, the include folders and the repositories.
+// The snapshot block's head: the root, the git executable and the repositories.
 typedef struct snapshot_head
 {
 	dd_block
 		block; // the header rt_pack writes over the first bytes of the layout: it is reserved here, as every packed head is
-	dd_span includes; // an dd_ref per include folder
-	dd_span repos;    // a snapshot_repo per repository
-	uint32_t include_count;
+	dd_span repos; // a snapshot_repo per repository
 	uint32_t repo_count;
 } snapshot_head;
 
@@ -46,14 +44,12 @@ typedef struct snapshot_repo
 	dd_ref name;
 	dd_ref path;
 	dd_ref rev;
-	dd_span files;     // an dd_ref per status path
-	dd_span codes;     // a uint32_t per status path
-	dd_span committed; // an dd_ref per path
-	dd_span kept;      // an dd_ref per path
+	dd_span files; // an dd_ref per status path
+	dd_span codes; // a uint32_t per status path
+	dd_span kept;  // an dd_ref per path
 	uint32_t file_count;
-	uint32_t committed_count;
 	uint32_t kept_count;
-	uint32_t reserved;
+	uint32_t moved; // HEAD is past rev
 } snapshot_repo;
 
 static void layout_snapshot(dd_packer* p, const void* draft_ptr)
@@ -61,22 +57,13 @@ static void layout_snapshot(dd_packer* p, const void* draft_ptr)
 	const rt_review_snapshot_draft* d = draft_ptr;
 	// The refs are packed first. A record is written only where the packer gives its bytes: dd_packer_at is null while it measures.
 	const dd_ref head_ref = dd_pack_space(p, sizeof(snapshot_head), _Alignof(snapshot_head));
-	const dd_span includes_ref = dd_pack_array(p, d->include_count, sizeof(dd_ref), _Alignof(dd_ref));
 	const dd_span repos_ref = dd_pack_array(p, d->repo_count, sizeof(snapshot_repo), _Alignof(snapshot_repo));
 	snapshot_head* head = dd_packer_at(p, head_ref);
-	dd_ref* include_refs = dd_packer_records(p, includes_ref);
 	snapshot_repo* repos = dd_packer_records(p, repos_ref);
 	if (head != NULL)
 	{
-		head->include_count = (uint32_t)d->include_count;
 		head->repo_count = (uint32_t)d->repo_count;
-		head->includes = includes_ref;
 		head->repos = repos_ref;
-	}
-	for (size_t i = 0; i < d->include_count; ++i)
-	{
-		const dd_ref ref = dd_pack_string(p, d->include_dirs[i]);
-		if (include_refs != NULL) include_refs[i] = ref;
 	}
 	for (size_t i = 0; i < d->repo_count; ++i)
 	{
@@ -88,22 +75,15 @@ static void layout_snapshot(dd_packer* p, const void* draft_ptr)
 		const dd_ref rev = dd_pack_string(p, s->rev);
 		const dd_span files_ref = dd_pack_array(p, s->file_count, sizeof(dd_ref), _Alignof(dd_ref));
 		const dd_span codes_ref = dd_pack_array(p, s->file_count, sizeof(uint32_t), _Alignof(uint32_t));
-		const dd_span committed_ref = dd_pack_array(p, s->committed_count, sizeof(dd_ref), _Alignof(dd_ref));
 		const dd_span kept_ref = dd_pack_array(p, s->kept_count, sizeof(dd_ref), _Alignof(dd_ref));
 		dd_ref* files = dd_packer_records(p, files_ref);
 		uint32_t* codes = dd_packer_records(p, codes_ref);
-		dd_ref* committed = dd_packer_records(p, committed_ref);
 		dd_ref* kept = dd_packer_records(p, kept_ref);
 		for (size_t j = 0; j < s->file_count; ++j)
 		{
 			const dd_ref ref = dd_pack_string(p, s->files[j]);
 			if (files != NULL) files[j] = ref;
 			if (codes != NULL) codes[j] = s->codes[j];
-		}
-		for (size_t j = 0; j < s->committed_count; ++j)
-		{
-			const dd_ref ref = dd_pack_string(p, s->committed[j]);
-			if (committed != NULL) committed[j] = ref;
 		}
 		for (size_t j = 0; j < s->kept_count; ++j)
 		{
@@ -119,11 +99,10 @@ static void layout_snapshot(dd_packer* p, const void* draft_ptr)
 			r->path = path;
 			r->rev = rev;
 			r->file_count = (uint32_t)s->file_count;
-			r->committed_count = (uint32_t)s->committed_count;
 			r->kept_count = (uint32_t)s->kept_count;
+			r->moved = s->moved ? 1u : 0u;
 			r->files = files_ref;
 			r->codes = codes_ref;
-			r->committed = committed_ref;
 			r->kept = kept_ref;
 		}
 	}
@@ -437,6 +416,47 @@ static dd_status build_candidate(const collect_ctx* ctx, const dd_string repo_pa
 	return DD_OK;
 }
 
+typedef struct committed_ctx
+{
+	dd_arena* arena;
+	review_entries* list;
+	dd_status status;
+} committed_ctx;
+
+static void committed_line(void* ctx, const dd_string line)
+{
+	committed_ctx* c = ctx;
+	if (c->status != DD_OK || line.len == 0) return;
+	dd_string path = {0};
+	c->status = rt_status_unquote(line, c->arena, &path);
+	if (c->status == DD_OK) c->status = add_entry(c->arena, c->list, path, ' ');
+}
+
+// Adds the files the commits since rev changed. A rev git no longer has names none: the working tree's changes still show.
+static dd_status add_committed(const collect_ctx* ctx, dd_arena* work, const dd_string repo, const dd_string rev,
+                               review_entries* list)
+{
+	if (ctx->git.len == 0) return DD_OK;
+	const dd_arena_mark mark = dd_arena_save(ctx->proc);
+	dd_slice_string args = {0};
+	committed_ctx lines = {work, list, DD_OK};
+	if (rt_git_committed_arguments(repo, rev, ctx->proc, &args) == DD_OK)
+	{
+		const rt_proc_request request = {.program = ctx->git,
+		                                 .args = ld_view_string_make(args.p, args.len),
+		                                 .folder = repo,
+		                                 .on_line = committed_line,
+		                                 .ctx = &lines,
+		                                 .timeout_ms = RT_REVIEW_GIT_TIMEOUT_MS};
+		const rt_seams* seams = rt_seams_get();
+		int32_t code = -1;
+		dd_error error = {0};
+		(void)seams->run_process(seams->ctx, &request, ctx->proc, &code, &error);
+	}
+	dd_arena_restore(ctx->proc, mark);
+	return lines.status;
+}
+
 // The status paths of repository repo, with their letters, from its last status run.
 static dd_status status_paths(dd_arena* arena, const size_t repo, rt_review_snapshot_repo* r)
 {
@@ -468,48 +488,10 @@ static bool ascii_ieq_bytes(const dd_string a, const dd_string b)
 	return true;
 }
 
-static bool starts_with_bytes(const dd_string s, const dd_string prefix)
+// The paths below repo_path the checkpoint kept the text of
+static dd_status kept_paths(dd_arena* arena, const dd_block* checkpoint, const dd_string repo_path,
+                            rt_review_snapshot_repo* r)
 {
-	return prefix.len != 0 && s.len >= prefix.len && memcmp(s.p, prefix.p, prefix.len) == 0;
-}
-
-static dd_status checkpoint_extras(dd_arena* arena, const dd_block* checkpoint, const dd_block* histories,
-                                   const dd_string repo_path, const dd_string cp_head, const dd_string head_oid,
-                                   rt_review_snapshot_repo* r)
-{
-	if (cp_head.len != 0 && !same(cp_head, head_oid) && histories != NULL)
-	{
-		const rt_git_repo_info* hist = rt_git_repo_named(histories, repo_path);
-		if (hist != NULL)
-		{
-			size_t commit_count = 0;
-			size_t touch_count = 0;
-			const rt_git_commit* commits = rt_git_commits(histories, hist, &commit_count);
-			const rt_git_touch* touches = rt_git_touches(histories, hist, &touch_count);
-			size_t cap = 0;
-			for (size_t c = 0; c < commit_count; ++c)
-			{
-				const dd_string hash = dd_block_string(histories, commits[c].hash);
-				if (starts_with_bytes(cp_head, hash)) break;
-				cap += commits[c].touch_count;
-			}
-			dd_string* list = cap != 0 ? dd_arena_array(arena, cap, sizeof *list, _Alignof(dd_string)) : NULL;
-			if (cap != 0 && list == NULL) return DD_NO_MEMORY;
-			size_t n = 0;
-			for (size_t c = 0; c < commit_count; ++c)
-			{
-				const dd_string hash = dd_block_string(histories, commits[c].hash);
-				if (starts_with_bytes(cp_head, hash)) break;
-				const size_t first = commits[c].first_touch;
-				const size_t end = first + commits[c].touch_count;
-				for (size_t t = first; t < end && t < touch_count; ++t)
-					list[n++] = rt_git_path_at(histories, hist, touches[t].path);
-			}
-			r->committed = list;
-			r->committed_count = n;
-		}
-	}
-
 	dd_string key_prefix = {0};
 	const dd_status kst = rt_review_path_key(arena, repo_path, &key_prefix);
 	if (kst != DD_OK) return kst;
@@ -557,7 +539,8 @@ dd_status rt_reviewinputs_snapshot(rt_input* out)
 		{
 			dd_string cp_head = {0};
 			if (rt_review_checkpoint_head_of(repo.path, &cp_head) && cp_head.len != 0) r->rev = cp_head;
-			status = checkpoint_extras(&arena, checkpoint, app->history.histories, repo.path, cp_head, st.head_oid, r);
+			r->moved = cp_head.len != 0 && !same(cp_head, st.head_oid);
+			status = kept_paths(&arena, checkpoint, repo.path, r);
 		}
 		if (status == DD_OK) status = status_paths(&arena, i, r);
 		if (status == DD_OK) m += 1;
@@ -593,14 +576,7 @@ dd_status rt_reviewinputs_collect(const dd_block* snapshot, const dd_block* chec
 	ctx.sink = &sink;
 	ctx.proc = &proc;
 
-	size_t include_count = 0;
-	const dd_ref* include_refs = dd_block_array(snapshot, head->includes, sizeof(dd_ref), _Alignof(dd_ref),
-	                                            &include_count);
-	dd_string* includes = dd_arena_array(scratch, include_count, sizeof *includes, _Alignof(dd_string));
-	dd_status status = includes == NULL && include_count != 0 ? DD_NO_MEMORY : DD_OK;
-	for (size_t i = 0; status == DD_OK && i < include_count; ++i)
-		includes[i] = dd_block_string(snapshot, include_refs[i]);
-
+	dd_status status = DD_OK;
 	size_t repo_count = 0;
 	const snapshot_repo* repos = dd_block_array(snapshot, head->repos, sizeof *repos, _Alignof(snapshot_repo),
 	                                            &repo_count);
@@ -609,10 +585,9 @@ dd_status rt_reviewinputs_collect(const dd_block* snapshot, const dd_block* chec
 		ctx.root = dd_block_string(snapshot, repos[0].root);
 		ctx.git = dd_block_string(snapshot, repos[0].git);
 	}
-	rt_review_candidate* cands = status == DD_OK ? dd_arena_array(scratch, RT_REVIEW_CANDIDATES_MAX, sizeof *cands,
-	                                                              _Alignof(rt_review_candidate))
-	                                             : NULL;
-	if (status == DD_OK && cands == NULL) status = DD_NO_MEMORY;
+	rt_review_candidate* cands = dd_arena_array(scratch, RT_REVIEW_CANDIDATES_MAX, sizeof *cands,
+	                                            _Alignof(rt_review_candidate));
+	if (cands == NULL) status = DD_NO_MEMORY;
 	size_t budget = RT_REVIEW_CANDIDATES_MAX;
 	size_t count = 0;
 	for (size_t i = 0; status == DD_OK && i < repo_count && budget > 0; ++i)
@@ -625,9 +600,6 @@ dd_status rt_reviewinputs_collect(const dd_block* snapshot, const dd_block* chec
 		const dd_ref* file_refs = dd_block_array(snapshot, r->files, sizeof(dd_ref), _Alignof(dd_ref), &file_count);
 		size_t code_count = 0;
 		const uint32_t* codes = dd_block_array(snapshot, r->codes, sizeof(uint32_t), _Alignof(uint32_t), &code_count);
-		size_t committed_count = 0;
-		const dd_ref* committed = dd_block_array(snapshot, r->committed, sizeof(dd_ref), _Alignof(dd_ref),
-		                                         &committed_count);
 		size_t kept_count = 0;
 		const dd_ref* kept = dd_block_array(snapshot, r->kept, sizeof(dd_ref), _Alignof(dd_ref), &kept_count);
 
@@ -642,8 +614,7 @@ dd_status rt_reviewinputs_collect(const dd_block* snapshot, const dd_block* chec
 				status = expand_untracked(&work, &listing, repo_path, path, &list, &untracked);
 			else status = add_entry(&work, &list, path, codes[j]);
 		}
-		for (size_t j = 0; status == DD_OK && j < committed_count; ++j)
-			status = add_entry(&work, &list, dd_block_string(snapshot, committed[j]), ' ');
+		if (status == DD_OK && r->moved != 0) status = add_committed(&ctx, &work, repo_path, rev, &list);
 		for (size_t j = 0; status == DD_OK && j < kept_count; ++j)
 			status = add_entry(&work, &list, dd_block_string(snapshot, kept[j]), ' ');
 		if (status != DD_OK || list.count == 0) continue;
@@ -662,8 +633,6 @@ dd_status rt_reviewinputs_collect(const dd_block* snapshot, const dd_block* chec
 	if (status == DD_OK)
 	{
 		out->root = ctx.root;
-		out->include_dirs = includes;
-		out->include_count = include_count;
 		out->candidates = cands;
 		out->count = count;
 	}

@@ -36,10 +36,11 @@ typedef enum rt_menu_id
 	RT_MENU_GO,
 	RT_MENU_RECENT,
 	RT_MENU_HELP,
-	RT_MENU_PANE,   // the right-click menu of the documents
-	RT_MENU_FOLDER, // Open Folder's menu, from the title bar
-	RT_MENU_ZOOM,   // the zoom's menu, from the status bar
-	RT_MENU_SIDE,   // the right-click menu of the sidebar's lists
+	RT_MENU_PANE,    // the right-click menu of the documents
+	RT_MENU_FOLDER,  // Open Folder's menu, from the title bar
+	RT_MENU_ZOOM,    // the zoom's menu, from the status bar
+	RT_MENU_CHANGES, // how changes show, from the status bar and View
+	RT_MENU_SIDE,    // the right-click menu of the sidebar's lists
 	RT_MENU_LAST = RT_MENU_SIDE,
 } rt_menu_id;
 
@@ -102,7 +103,8 @@ typedef struct rt_menu_palette_row
 	bool enabled;
 } rt_menu_palette_row;
 
-// The palette's rows: every command the menus offer that is visible and enabled now, in build_menu's order, each once (at
+// The palette's rows: every command the menus offer that is visible and enabled now, or was where the keyboard was before
+// the address box took it, in build_menu's order, each once (at
 // its first place), without Command Palette itself. Written to out up to cap; the text is copied into arena. Returns the
 // number.
 size_t rt_menu_palette(rt_menu_palette_row* out, size_t cap, dd_arena* arena);

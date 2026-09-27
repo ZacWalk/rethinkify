@@ -252,14 +252,35 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.flags = UI_COMMAND_CHECKABLE,
 				.icon = RT_ICON_WORD_WRAP,
 			},
-		[RT_CMD_VIEW_NAVIGATE_MODE] =
+		[RT_CMD_VIEW_READ_MODE] =
 			{
-				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_NAVIGATE_MODE,
-				.name = DD_STR("view_navigate_mode"),
-				.text = DD_STR("&Navigate Mode"),
+				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_READ_MODE,
+				.name = DD_STR("view_read_mode"),
+				.text = DD_STR("&Read Mode"),
 				.keys = {UI_MOD_CTRL | UI_MOD_SHIFT | 'E'},
 				.flags = UI_COMMAND_CHECKABLE,
 				.icon = RT_ICON_NAVIGATE,
+			},
+		[RT_CMD_VIEW_CHANGES_MARKERS] =
+			{
+				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_CHANGES_MARKERS,
+				.name = DD_STR("view_changes_markers"),
+				.text = DD_STR("&Markers in the Source"),
+				.flags = UI_COMMAND_CHECKABLE,
+			},
+		[RT_CMD_VIEW_CHANGES_INLINE] =
+			{
+				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_CHANGES_INLINE,
+				.name = DD_STR("view_changes_inline"),
+				.text = DD_STR("&Inline"),
+				.flags = UI_COMMAND_CHECKABLE,
+			},
+		[RT_CMD_VIEW_CHANGES_SIDE_BY_SIDE] =
+			{
+				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_CHANGES_SIDE_BY_SIDE,
+				.name = DD_STR("view_changes_side_by_side"),
+				.text = DD_STR("&Side by Side"),
+				.flags = UI_COMMAND_CHECKABLE,
 			},
 		[RT_CMD_VIEW_REFRESH_FOLDER] =
 			{
@@ -274,7 +295,7 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_NEXT_RESULT,
 				.name = DD_STR("view_next_result"),
 				.text = DD_STR("Find &Next"),
-				.keys = {UI_KEY_F1 + 2},
+				.keys = {UI_KEY_F1 + 2, UI_KEY_F1 + 7},
 				.icon = RT_ICON_NEXT,
 			},
 		[RT_CMD_VIEW_PREV_RESULT] =
@@ -282,7 +303,7 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.id = RT_CMD_ID_BASE + RT_CMD_VIEW_PREV_RESULT,
 				.name = DD_STR("view_prev_result"),
 				.text = DD_STR("Find Pre&vious"),
-				.keys = {UI_MOD_SHIFT | ((int)UI_KEY_F1 + 2)},
+				.keys = {UI_MOD_SHIFT | ((int)UI_KEY_F1 + 2), UI_MOD_SHIFT | ((int)UI_KEY_F1 + 7)},
 				.icon = RT_ICON_PREVIOUS,
 			},
 		[RT_CMD_VIEW_TOGGLE_CHANGES] =
@@ -387,22 +408,6 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.text = DD_STR("C&lear Checkpoint"),
 				.icon = RT_ICON_ERASE,
 			},
-		[RT_CMD_REVIEW_NEXT_FINDING] =
-			{
-				.id = RT_CMD_ID_BASE + RT_CMD_REVIEW_NEXT_FINDING,
-				.name = DD_STR("review_next_finding"),
-				.text = DD_STR("Next &Finding"),
-				.keys = {UI_KEY_F1 + 7},
-				.icon = RT_ICON_NEXT,
-			},
-		[RT_CMD_REVIEW_PREVIOUS_FINDING] =
-			{
-				.id = RT_CMD_ID_BASE + RT_CMD_REVIEW_PREVIOUS_FINDING,
-				.name = DD_STR("review_previous_finding"),
-				.text = DD_STR("Previous F&inding"),
-				.keys = {UI_MOD_SHIFT | ((int)UI_KEY_F1 + 7)},
-				.icon = RT_ICON_PREVIOUS,
-			},
 		[RT_CMD_REVIEW_MARK_REVIEWED] =
 			{
 				.id = RT_CMD_ID_BASE + RT_CMD_REVIEW_MARK_REVIEWED,
@@ -425,15 +430,6 @@ static ui_command rt_cmd_rows[RT_CMD_COUNT] =
 				.name = DD_STR("review_copy_prompt"),
 				.text = DD_STR("Copy as &Prompt"),
 				.icon = RT_ICON_PROMPT,
-			},
-		[RT_CMD_REVIEW_CHECK_DEPENDENCIES_ONLINE] =
-			{
-				.id = RT_CMD_ID_BASE + RT_CMD_REVIEW_CHECK_DEPENDENCIES_ONLINE,
-				.tier = UI_AGENT_TIER_NETWORK,
-				.name = DD_STR("review_check_dependencies_online"),
-				.text = DD_STR("Check New Dependencies &Online"),
-				.flags = UI_COMMAND_CHECKABLE,
-				.icon = RT_ICON_DEPENDENCY,
 			},
 		[RT_CMD_PROJECT_CONSOLE] =
 			{
@@ -671,8 +667,7 @@ static bool can_copy_focus(void)
 	case RT_FOCUS_TEXT: return rt_docview_can_copy();
 	case RT_FOCUS_LIST: return rt_tree_target(&path, &folder);
 	case RT_FOCUS_ADDRESS:
-	case RT_FOCUS_DIFF:
-	case RT_FOCUS_EXPLORE: return false;
+	case RT_FOCUS_DIFF: return false;
 	}
 	return false;
 }
@@ -687,8 +682,7 @@ static bool can_delete_focus(void)
 	case RT_FOCUS_TEXT: return rt_docview_can_delete();
 	case RT_FOCUS_LIST: return rt_tree_target(&path, &folder) && rt_path_compare(path, rt_flow_root()) != 0;
 	case RT_FOCUS_ADDRESS:
-	case RT_FOCUS_DIFF:
-	case RT_FOCUS_EXPLORE: return false;
+	case RT_FOCUS_DIFF: return false;
 	}
 	return false;
 }
@@ -786,8 +780,11 @@ static bool command_enabled(uint32_t index)
 	case RT_CMD_EDIT_SORT_REMOVE_DUPLICATES: return editing;
 	case RT_CMD_EDIT_CALC_SELECTION: return editing && doc && txt_buffer_has_selection(rt_doc_buffer(doc));
 	case RT_CMD_EDIT_SPELL_CHECK: return !inline_edit_focus() && edit_text_mode();
-	case RT_CMD_VIEW_WORD_WRAP: return edit_text_mode();
-	case RT_CMD_VIEW_NAVIGATE_MODE: return !rt_explore_shown();
+	case RT_CMD_VIEW_WORD_WRAP: return edit_text_mode() && !changes;
+	case RT_CMD_VIEW_READ_MODE: return true;
+	case RT_CMD_VIEW_CHANGES_MARKERS:
+	case RT_CMD_VIEW_CHANGES_INLINE:
+	case RT_CMD_VIEW_CHANGES_SIDE_BY_SIDE: return rt_changes_layout_available();
 	case RT_CMD_VIEW_NEXT_RESULT:
 	case RT_CMD_VIEW_PREV_RESULT: return search || (rt_find_text().len > 0 && can_find_in_document(doc));
 	case RT_CMD_VIEW_ZOOM_OUT: return rt_flow_zoom_can(RT_ZOOM_TEXT, -1);
@@ -798,11 +795,9 @@ static bool command_enabled(uint32_t index)
 	case RT_CMD_REVIEW_CHECKPOINT:
 	case RT_CMD_GIT_REFRESH: return any_git_repo();
 	case RT_CMD_REVIEW_CLEAR_CHECKPOINT: return rt_review_has_checkpoint();
-	case RT_CMD_REVIEW_NEXT_FINDING:
-	case RT_CMD_REVIEW_PREVIOUS_FINDING: return search || rt_review_has_findings();
 	case RT_CMD_REVIEW_MARK_REVIEWED: return rt_queue_has_target();
 	case RT_CMD_REVIEW_ADD_NOTE: return saved_path(active_path());
-	case RT_CMD_REVIEW_COPY_PROMPT: return rt_state()->notes.count > 0 || rt_review_has_findings();
+	case RT_CMD_REVIEW_COPY_PROMPT: return rt_state()->notes.count > 0;
 	case RT_CMD_PROJECT_CONSOLE: return console_folder().len != 0;
 	case RT_CMD_NAV_GO_TO_DEFINITION:
 	case RT_CMD_NAV_FIND_REFERENCES:
@@ -841,12 +836,14 @@ static bool command_checked(uint32_t index)
 	case RT_CMD_EDIT_SEARCH_FILES: return rt_state()->flow.mode.search;
 	case RT_CMD_EDIT_SPELL_CHECK: return doc && txt_buffer_spell_check(rt_doc_buffer(doc));
 	case RT_CMD_VIEW_WORD_WRAP: return rt_state()->settings.word_wrap;
-	case RT_CMD_VIEW_NAVIGATE_MODE: return rt_state()->settings.navigate;
+	case RT_CMD_VIEW_READ_MODE: return rt_state()->settings.navigate;
+	case RT_CMD_VIEW_CHANGES_MARKERS: return rt_changes_layout() == RT_CHANGES_MARKERS;
+	case RT_CMD_VIEW_CHANGES_INLINE: return rt_changes_layout() == RT_CHANGES_INLINE;
+	case RT_CMD_VIEW_CHANGES_SIDE_BY_SIDE: return rt_changes_layout() == RT_CHANGES_SIDE_BY_SIDE;
 	case RT_CMD_VIEW_TOGGLE_CHANGES: return rt_queue_shown() && !rt_state()->flow.mode.search;
 	case RT_CMD_VIEW_HISTORY: return rt_state()->timeline.shown;
 	case RT_CMD_VIEW_FULL_SCREEN: return rt_state()->flow.full_screen;
 	case RT_CMD_HELP_SEND_CRASH_REPORTS: return rt_state()->settings.send_crash_reports;
-	case RT_CMD_REVIEW_CHECK_DEPENDENCIES_ONLINE: return rt_state()->settings.check_dependencies_online;
 	case RT_CMD_GIT_SHOW_CHANGES: return changes && !against_disk;
 	default: return false;
 	}
@@ -855,7 +852,7 @@ static bool command_checked(uint32_t index)
 // Why a dimmed row is dimmed (app_commands.cpp disabled_reason). Most say what would make it run; the rest say what is missing.
 static dd_string disabled_reason_of(uint32_t index)
 {
-	if (rt_state()->timeline.shown) return dd_string_cstr("Switch to Navigate to work with local files");
+	if (rt_state()->timeline.shown) return dd_string_cstr("Switch to Code to work with local files");
 	rt_doc* doc = active_doc();
 	const rt_view_focus focus = rt_state()->flow.focus;
 	const bool read_only = doc && txt_buffer_is_read_only(rt_doc_buffer(doc));
@@ -872,7 +869,7 @@ static dd_string disabled_reason_of(uint32_t index)
 		case RT_CMD_EDIT_REFORMAT:
 		case RT_CMD_EDIT_SORT_REMOVE_DUPLICATES:
 		case RT_CMD_EDIT_CALC_SELECTION:
-			return dd_string_cstr("Navigating: choose Edit in the status bar to change the text");
+			return dd_string_cstr("Reading: choose Edit in the status bar to change the text");
 		default: break;
 		}
 	}
@@ -898,13 +895,17 @@ static dd_string disabled_reason_of(uint32_t index)
 	case RT_CMD_EDIT_REFORMAT:
 	case RT_CMD_EDIT_SORT_REMOVE_DUPLICATES:
 	case RT_CMD_EDIT_SPELL_CHECK:
-	case RT_CMD_VIEW_WORD_WRAP:
 		return dd_string_cstr(read_only ? "The document is read-only" : "Only in the text editor");
-	case RT_CMD_VIEW_NAVIGATE_MODE: return dd_string_cstr("Not while Explore shows");
+	case RT_CMD_VIEW_WORD_WRAP:
+		return dd_string_cstr(rt_state()->changes.shown ? "Not while the changes are shown"
+		                                                : "Only in a text document");
 	case RT_CMD_VIEW_NEXT_RESULT:
 	case RT_CMD_VIEW_PREV_RESULT: return dd_string_cstr("Find something first, or search in files");
 	case RT_CMD_EDIT_FIND: return dd_string_cstr("Only in the text editor");
 	case RT_CMD_GIT_SHOW_CHANGES: return dd_string_cstr("Only a saved file in a git repository");
+	case RT_CMD_VIEW_CHANGES_MARKERS:
+	case RT_CMD_VIEW_CHANGES_INLINE:
+	case RT_CMD_VIEW_CHANGES_SIDE_BY_SIDE: return dd_string_cstr("No changes to show here");
 	case RT_CMD_GIT_NEXT_CHANGE:
 	case RT_CMD_GIT_PREVIOUS_CHANGE:
 		return dd_string_cstr(rt_state()->changes.shown ? "No changes against the baseline"
@@ -921,11 +922,9 @@ static dd_string disabled_reason_of(uint32_t index)
 	case RT_CMD_FILE_COMPARE_DISK: return dd_string_cstr("Only a text document read from a file");
 	case RT_CMD_FILE_RELOAD: return dd_string_cstr("Only a document read from a file still on disk");
 	case RT_CMD_REVIEW_CLEAR_CHECKPOINT: return dd_string_cstr("No checkpoint is set");
-	case RT_CMD_REVIEW_NEXT_FINDING:
-	case RT_CMD_REVIEW_PREVIOUS_FINDING: return dd_string_cstr("The review found nothing to look at");
 	case RT_CMD_REVIEW_MARK_REVIEWED: return dd_string_cstr("Only for a changed file");
 	case RT_CMD_REVIEW_ADD_NOTE: return dd_string_cstr("Only in a saved file");
-	case RT_CMD_REVIEW_COPY_PROMPT: return dd_string_cstr("No notes or findings to copy");
+	case RT_CMD_REVIEW_COPY_PROMPT: return dd_string_cstr("No notes to copy");
 	case RT_CMD_PROJECT_CONSOLE: return dd_string_cstr("Open a folder or file first");
 	case RT_CMD_NAV_GO_TO_DEFINITION:
 	case RT_CMD_NAV_FIND_REFERENCES: return dd_string_cstr("Focus a source file in the code window");
@@ -990,10 +989,10 @@ static void add_note(void)
 	rt_address_open_note(rt_doc_path(doc), caret.y);
 }
 
-// Copy as Prompt (C++ copy_prompt): the notes and the review's findings go to the clipboard as the prompt for the agent.
+// Copy as Prompt (C++ copy_prompt): the notes go to the clipboard as the prompt for the agent.
 static void copy_prompt(void)
 {
-	if (rt_state()->notes.count == 0 && !rt_review_has_findings()) return;
+	if (rt_state()->notes.count == 0) return;
 	dd_arena arena;
 	dd_arena_init_growable(&arena, rt_alloc(), 0);
 	dd_string prompt = {0};
@@ -1029,15 +1028,6 @@ static void set_send_crash_reports(bool on)
 	rt_chrome_set_message(
 		on ? dd_string_cstr("A crash will be reported to diffractor.com by the start after it, so it can be fixed.")
 		   : dd_string_cstr("Crash reports are no longer sent."));
-}
-
-// Check New Dependencies Online (C++ set_check_dependencies_online): the registries are asked, or not, and the message says so.
-static void set_check_dependencies_online(bool on)
-{
-	rt_state()->settings.check_dependencies_online = on;
-	rt_chrome_set_message(
-		on ? dd_string_cstr("New dependencies will be checked with their registries: crates.io, npm, PyPI and NuGet.")
-		   : dd_string_cstr("New dependencies are no longer checked online."));
 }
 
 // The workspace's files as absolute paths, written into arena: the list rt_refs takes to find a counterpart (C++
@@ -1118,10 +1108,11 @@ static void switch_header_source(const rt_doc* doc)
 }
 
 // Runs the handler of the row at index. Each handler calls the module that owns the work; the rows that show a menu or
-// choose between two paths (the search panel, a finding, a find) choose by the state they read.
+// choose between two paths (the search panel, a find) choose by the state they read.
 static void run_command(uint32_t index)
 {
-	if (rt_state()->timeline.shown &&
+	const bool from_history = rt_state()->timeline.shown;
+	if (from_history &&
 	    (index == RT_CMD_FILE_OPEN || index == RT_CMD_FILE_OPEN_RECENT || index == RT_CMD_EDIT_SEARCH_FILES ||
 	     index == RT_CMD_NAV_QUICK_OPEN || index == RT_CMD_NAV_COMMAND_PALETTE))
 		rt_history_show(false);
@@ -1180,7 +1171,7 @@ static void run_command(uint32_t index)
 		{
 			rt_searchview_show(term, RT_SEARCH_TEXT, true);
 		}
-		else if (search && rt_state()->flow.focus == RT_FOCUS_LIST)
+		else if (search && !from_history && rt_state()->flow.focus == RT_FOCUS_LIST)
 		{
 			rt_flow_set_search(false);
 		}
@@ -1204,7 +1195,10 @@ static void run_command(uint32_t index)
 	case RT_CMD_EDIT_CALC_SELECTION: (void)rt_edit_run(RT_EDIT_CALCULATE_SELECTION); break;
 	case RT_CMD_EDIT_SPELL_CHECK: (void)rt_edit_run(RT_EDIT_SPELL_CHECK); break;
 	case RT_CMD_VIEW_WORD_WRAP: rt_docview_toggle_word_wrap(); break;
-	case RT_CMD_VIEW_NAVIGATE_MODE: rt_flow_set_navigating(!rt_state()->settings.navigate); break;
+	case RT_CMD_VIEW_READ_MODE: rt_flow_set_navigating(!rt_state()->settings.navigate); break;
+	case RT_CMD_VIEW_CHANGES_MARKERS: rt_changes_set_layout(RT_CHANGES_MARKERS); break;
+	case RT_CMD_VIEW_CHANGES_INLINE: rt_changes_set_layout(RT_CHANGES_INLINE); break;
+	case RT_CMD_VIEW_CHANGES_SIDE_BY_SIDE: rt_changes_set_layout(RT_CHANGES_SIDE_BY_SIDE); break;
 	case RT_CMD_VIEW_REFRESH_FOLDER: rt_flow_refresh_focused(); break;
 	case RT_CMD_VIEW_NEXT_RESULT:
 		if (search) (void)rt_searchview_step(true);
@@ -1227,20 +1221,9 @@ static void run_command(uint32_t index)
 	case RT_CMD_APP_ABOUT: rt_main_show_about(); break;
 	case RT_CMD_REVIEW_CHECKPOINT: (void)rt_review_checkpoint_save(); break;
 	case RT_CMD_REVIEW_CLEAR_CHECKPOINT: (void)rt_review_checkpoint_clear(); break;
-	case RT_CMD_REVIEW_NEXT_FINDING:
-		if (search) (void)rt_searchview_step(true);
-		else (void)rt_queue_step_finding(true);
-		break;
-	case RT_CMD_REVIEW_PREVIOUS_FINDING:
-		if (search) (void)rt_searchview_step(false);
-		else (void)rt_queue_step_finding(false);
-		break;
 	case RT_CMD_REVIEW_MARK_REVIEWED: (void)rt_queue_mark_reviewed_next(); break;
 	case RT_CMD_REVIEW_ADD_NOTE: add_note(); break;
 	case RT_CMD_REVIEW_COPY_PROMPT: copy_prompt(); break;
-	case RT_CMD_REVIEW_CHECK_DEPENDENCIES_ONLINE:
-		set_check_dependencies_online(!rt_state()->settings.check_dependencies_online);
-		break;
 	case RT_CMD_PROJECT_CONSOLE: open_console(); break;
 	case RT_CMD_NAV_GO_TO_DEFINITION: (void)rt_resolve_definition_at_caret(); break;
 	case RT_CMD_NAV_FIND_REFERENCES:
@@ -1308,11 +1291,6 @@ dd_string rt_cmd_name(uint32_t index)
 	return index < RT_CMD_COUNT ? rt_cmd_rows_ready()[index].name : (dd_string){0};
 }
 
-rt_icon rt_cmd_icon(uint32_t index)
-{
-	return index < RT_CMD_COUNT ? (rt_icon)rt_cmd_rows[index].icon : RT_ICON_NONE;
-}
-
 uint32_t rt_cmd_id(uint32_t index)
 {
 	return index < RT_CMD_COUNT ? rt_cmd_rows[index].id : 0;
@@ -1339,11 +1317,6 @@ bool rt_cmd_index_of(uint32_t id, uint32_t* index)
 bool rt_cmd_enabled(uint32_t index)
 {
 	return index < RT_CMD_COUNT && (rt_state()->cmd.states[index] & UI_COMMAND_DISABLED) == 0;
-}
-
-bool rt_cmd_checked(uint32_t index)
-{
-	return index < RT_CMD_COUNT && (rt_state()->cmd.states[index] & UI_COMMAND_CHECKED) != 0;
 }
 
 uint8_t* rt_cmd_states(void)
@@ -1407,30 +1380,11 @@ bool rt_cmd_run_id(uint32_t id)
 	return rt_cmd_index_of(id, &index) && rt_cmd_run(index);
 }
 
-dd_string rt_cmd_tier_reason(uint32_t index)
+bool rt_cmd_choose(uint32_t index, uint16_t via)
 {
-	switch (index)
-	{
-	case RT_CMD_FILE_SAVE:
-	case RT_CMD_FILE_SAVE_AS:
-	case RT_CMD_FILE_SAVE_ALL:
-	case RT_CMD_EDIT_FORMAT_DOCUMENT: return dd_string_cstr("changes files");
-	case RT_CMD_HELP_RUN_TESTS:
-		return dd_string_cstr("runs the tests, which write their files to a folder of their own");
-	case RT_CMD_EDIT_CUT:
-	case RT_CMD_EDIT_COPY:
-	case RT_CMD_EDIT_PASTE:
-	case RT_CMD_FILE_COPY_PATH:
-	case RT_CMD_FILE_COPY_RELATIVE_PATH:
-	case RT_CMD_REVIEW_COPY_PROMPT: return dd_string_cstr("uses the clipboard");
-	case RT_CMD_REVIEW_CHECK_DEPENDENCIES_ONLINE:
-		return dd_string_cstr("asks package registries about new dependencies");
-	case RT_CMD_HELP_CHECK_UPDATES: return dd_string_cstr("asks GitHub about a newer release");
-	case RT_CMD_HELP_SEND_CRASH_REPORTS: return dd_string_cstr("decides whether crash reports go to diffractor.com");
-	case RT_CMD_HELP_NEW_VERSION: return dd_string_cstr("opens the update downloads in the system browser");
-	case RT_CMD_FILE_REVEAL: return dd_string_cstr("opens the system's file browser");
-	case RT_CMD_PROJECT_CONSOLE: return dd_string_cstr("opens a console window in the selected folder");
-	case RT_CMD_APP_EXIT: return dd_string_cstr("ends the session");
-	default: return (dd_string){0};
-	}
+	ui_window* w = rt_ui_window();
+	if (w == NULL) return rt_cmd_run(index);
+	// The keyboard may have just moved, and what is dimmed goes by where it is.
+	if (rt_cmd_refresh()) ui_commands_changed(w);
+	return ui_command_run(w, rt_cmd_id(index), 0, via) == DD_OK;
 }

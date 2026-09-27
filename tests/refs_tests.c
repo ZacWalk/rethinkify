@@ -85,6 +85,30 @@ static void should_find_lexical_references_skipping_comments_and_strings(rt_test
 	                            dd_string_cstr("the call is annotated with its enclosing function"));
 }
 
+// Only the definition and the hole of the f-string use the name: the comment, the plain string and the docstring do not.
+static void should_find_references_in_other_languages(rt_test_run* run)
+{
+	const rt_refs_input input = {.path = DD_STR("C:\\work\\calc.py"),
+	                             .has_text = true,
+	                             .open_text = DD_STR("# total in a comment\n"
+	                                                 "def total():\n"
+	                                                 "    \"\"\"total\n"
+	                                                 "    total\"\"\"\n"
+	                                                 "    return 'total'\n"
+	                                                 "print(f'total {total()}')\n")};
+	rt_refs_result result = {0};
+	const dd_status status = rt_refs_find_in(dd_string_cstr("total"), NULL, NULL, (rt_refs_input_view){&input, 1},
+	                                         rt_test_arena(run), &result);
+	if (!rt_test_expect_true(run, status == DD_OK && result.p != NULL, dd_string_cstr("the references are found")) ||
+	    !rt_test_expect_equal_size(run, 2, result.len, dd_string_cstr("the definition and the call")))
+	{
+		return;
+	}
+	rt_test_expect_equal_size(run, 1, result.p[0].line, dd_string_cstr("the definition's line"));
+	rt_test_expect_equal_size(run, 5, result.p[1].line, dd_string_cstr("the call's line"));
+	rt_test_expect_equal_size(run, 15, result.p[1].column, dd_string_cstr("the call is in the f-string's hole"));
+}
+
 static void should_bound_the_files_a_find_reads(rt_test_run* run)
 {
 	dd_string path;
@@ -214,6 +238,11 @@ static void should_find_lexical_references_skipping_comments_and_strings_case(dd
 	rt_test_case(t, should_find_lexical_references_skipping_comments_and_strings);
 }
 
+static void should_find_references_in_other_languages_case(dd_test* t)
+{
+	rt_test_case(t, should_find_references_in_other_languages);
+}
+
 static void should_bound_the_files_a_find_reads_case(dd_test* t)
 {
 	rt_test_case(t, should_bound_the_files_a_find_reads);
@@ -236,6 +265,7 @@ static void should_name_the_header_and_source_counterparts_case(dd_test* t)
 
 static const dd_test_case refs_cases[] = {
 	{"should_find_lexical_references_skipping_comments_and_strings", should_find_lexical_references_skipping_comments_and_strings_case},
+	{"should_find_references_in_other_languages", should_find_references_in_other_languages_case},
 	{"should_bound_the_files_a_find_reads", should_bound_the_files_a_find_reads_case},
 	{"should_search_an_emptied_open_document_not_its_file", should_search_an_emptied_open_document_not_its_file_case},
 	{"should_find_test_counterpart", should_find_test_counterpart_case},

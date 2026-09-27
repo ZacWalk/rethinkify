@@ -632,7 +632,7 @@ static dd_status reformat_active(txt_buffer* buffer, dd_arena* scratch)
 	dd_string laid_out;
 	if (!rt_edit_json_text(scratch, text, &laid_out))
 	{
-		rt_chrome_set_message(dd_string_cstr("Only a JSON document can be reformatted."));
+		rt_chrome_set_message(dd_string_cstr("This is not valid JSON, so nothing was reformatted."));
 		return DD_OK;
 	}
 	// Laid-out JSON again changes nothing, so it makes no undo step
@@ -698,13 +698,6 @@ static dd_status toggle_spell_check(rt_app* app, txt_buffer* buffer)
 	if (app->ini != NULL) (void)rt_settings_save_spell_check(app->ini, app->settings.spell_check);
 	rt_flow_invalidate(RT_INVALID_STATUS);
 	return DD_OK;
-}
-
-void rt_edit_apply_spell_mode(rt_doc* doc)
-{
-	const rt_spell_mode mode = rt_state()->settings.spell_check;
-	const bool on = mode == RT_SPELL_AUTO ? rt_doc_spell_checks(rt_doc_path(doc)) : mode == RT_SPELL_ENABLED;
-	txt_buffer_set_spell_check(rt_doc_buffer(doc), on);
 }
 
 dd_status rt_edit_run(rt_edit_op op)

@@ -5,93 +5,68 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Owner: WP7. The C and C++ declaration parser (cpp_index.cpp's declaration_parser) behind rt_cparse_file. The overlay job is at
-// the end of the file.
+// The C and C++ declaration parser behind rt_cparse_file. It reads libdesktop's tokens once, front to back, and keeps the
+// declaration it is in. A body is read for its braces and its names only. The overlay job is at the end of the file.
+//
+// Conditional branches: an #if marks the parser's place, and its #else or #elif goes back there, so two branches that each
+// open the same brace open it once. A branch under #if 0 declares nothing.
 #include "rt_cparse.h"
 
 #include "rt_app.h"
 #include "rt_code.h"
+#include "rt_keywords.h"
 
 #include <string.h>
 
-/* A growable byte string on an arena. Its storage moves when it grows, so a view of it lasts until its next growth. */
-typedef struct cp_buf
+typedef struct cp_token
 {
-	uint8_t* p;
-	size_t len;
-	size_t cap;
-} cp_buf;
+	txt_token at;
+	dd_string text;
+	rt_keyword keyword;
+} cp_token;
 
+/* Where a name was read. */
+typedef struct cp_place
+{
+	uint32_t offset;
+	uint32_t line;
+	uint32_t column;
+} cp_place;
+
+/* The texts of a scope and of a declaration are parts of the source, or lie on the arena; none is ever written again. */
 typedef struct cp_scope
 {
-	cp_buf name; /* empty for an anonymous or a transparent scope */
-	cp_buf typedef_tag;
+	dd_string name; /* empty for an anonymous or a transparent scope */
+	dd_string typedef_tag;
 	rt_symbol_kind kind;
 	int32_t depth;       /* the brace depth the body opened at */
 	size_t symbol_index; /* the tag's or the function's symbol; SIZE_MAX for none */
 	bool is_typedef;
 } cp_scope;
 
-typedef struct cp_parser
+/* The declaration being read. */
+typedef struct cp_decl
 {
-	rt_lexer lex;
-	rt_names* names;
-	uint32_t file;
-	dd_arena* scratch;
-	rt_ident_fn on_ident;
-	void* ident_ctx;
-	bool failed;
-
-	rt_symbol* symbols;
-	size_t symbol_len;
-	size_t symbol_cap;
-	rt_include* includes;
-	size_t include_len;
-	size_t include_cap;
-	cp_scope* scopes;
-	size_t scope_len;
-	size_t scope_cap;
-	bool* conditionals; /* one per open #if: true once its branch is an #else or #elif */
-	size_t conditional_len;
-	size_t conditional_cap;
-
-	cp_buf scope_name;  /* the text cp_scope_text builds */
-	cp_buf restore_tag; /* the typedef tag a closing scope gives back */
-
-	int32_t depth;
-	int32_t paren;
-	int32_t bracket;
-	int32_t angle;
-	int32_t token_count;
-
-	dd_string directive;
-	int32_t directive_index;
-	bool in_angled_include;
-	cp_buf angled_include;
-	uint32_t angled_include_line;
-
-	cp_buf pending;
-	uint32_t pending_offset;
-	uint32_t pending_line;
-	uint32_t pending_column;
-	cp_buf qualifier;
-	cp_buf tag_name;
-	uint32_t tag_offset;
-	uint32_t tag_line;
-	uint32_t tag_column;
+	dd_string pending; /* the last name read: what is declared, when nothing after it says otherwise */
+	cp_place pending_at;
+	dd_string qualifier;
+	dd_string tag_name;
+	cp_place tag_at;
 	rt_symbol_kind tag_kind;
-	cp_buf func_name;
-	cp_buf func_qualifier;
-	uint32_t func_offset;
-	uint32_t func_line;
-	uint32_t func_column;
-	cp_buf alias_name;
-	cp_buf typedef_tag;
-	cp_buf operator_pair;
-
+	dd_string func_name;
+	dd_string func_qualifier;
+	cp_place func_at;
+	dd_string alias_name;
+	dd_string typedef_tag;
+	int32_t token_count;  /* outside parentheses and brackets */
+	uint8_t operator_end; /* the bracket that ends operator() or operator[] */
 	bool expect_tag_name;
 	bool in_base_clause;
 	bool is_function;
+	bool names_first;  /* the function's name began the declaration: a constructor, or a macro's call */
+	bool params_read;  /* past the function's parameters */
+	bool params_ended; /* they ended at the token before this one */
+	bool old_style;    /* C's parameter declarations between the parameters and the body: K&R's definitions */
 	bool pointer_declarator;
 	bool seen_assign;
 	bool is_using;
@@ -103,12 +78,75 @@ typedef struct cp_parser
 	bool access_specifier;
 	bool in_ctor_initializers;
 	bool expect_initializer;
-	bool skip_template_params;
-	bool after_enum_separator;
-	bool after_scope_operator;
 	bool in_requires;
 	bool requires_expr_brace;
 	bool after_arrow;
+} cp_decl;
+
+/* The brackets around it. */
+typedef struct cp_nest
+{
+	int32_t depth;
+	int32_t paren;
+	int32_t bracket;
+	int32_t angle;
+	uint32_t body;      /* the braces open in the body being passed over; 0 outside one */
+	size_t body_symbol; /* the function it belongs to; SIZE_MAX for none */
+	bool skip_template_params;
+	bool after_enum_separator;
+	bool after_scope_operator;
+} cp_nest;
+
+/* The parser's place, to go back to. */
+typedef struct cp_mark
+{
+	cp_decl d;
+	cp_nest n;
+	cp_scope* scopes;
+	size_t scope_len;
+	size_t scope_cap;
+} cp_mark;
+
+/* An open #if. */
+typedef struct cp_conditional
+{
+	cp_mark start;    /* at the #if */
+	cp_mark previous; /* at the end of the last branch with code */
+	bool live;        /* this branch is read */
+	bool taken;       /* a branch has been read */
+	bool settled;     /* a branch whose condition is 1 has been read, so no later one is */
+	bool alternative; /* this branch follows one that was read */
+	bool has_code;    /* this branch has code */
+	bool has_previous;
+} cp_conditional;
+
+typedef struct cp_parser
+{
+	txt_lexer lex;
+	rt_names* names;
+	uint32_t file;
+	dd_arena* scratch;
+	bool failed;
+
+	rt_symbol* symbols;
+	size_t symbol_len;
+	size_t symbol_cap;
+	rt_include* includes;
+	size_t include_len;
+	size_t include_cap;
+	cp_scope* scopes;
+	size_t scope_len;
+	size_t scope_cap;
+	cp_conditional* conditionals;
+	size_t conditional_len;
+	size_t conditional_cap;
+	uint32_t dead; /* the open conditionals whose branch is not read */
+
+	dd_string directive;
+	int32_t directive_index;
+
+	cp_decl d;
+	cp_nest n;
 } cp_parser;
 
 static uint32_t cp_max(const uint32_t a, const uint32_t b)
@@ -121,49 +159,71 @@ static bool cp_text_is(const dd_string s, const char* word)
 	return dd_string_eq(s, dd_string_cstr(word));
 }
 
-static dd_string cp_buf_text(const cp_buf* b)
+static bool cp_any_of(const dd_string s, const char* const* words, const size_t count)
 {
-	return ld_string_make(b->p, b->len);
+	for (size_t i = 0; i < count; ++i)
+		if (cp_text_is(s, words[i])) return true;
+	return false;
 }
 
-static bool cp_buf_is(const cp_buf* b, const char* word)
+static bool cp_is_word(const cp_token* t)
 {
-	return cp_text_is(cp_buf_text(b), word);
+	return t->at.kind == TXT_TOKEN_WORD;
 }
 
-static bool cp_punct_is(const dd_string text, const rt_token* t, const char* word)
+static bool cp_punct_is(const cp_token* t, const char* word)
 {
-	return t->kind == RT_TOK_PUNCT && cp_text_is(rt_token_text(text, t), word);
+	return t->at.kind == TXT_TOKEN_PUNCT && cp_text_is(t->text, word);
 }
 
-/* Appends s to b, growing it on the arena. False when the arena refuses the storage. */
-static bool cp_buf_append(dd_arena* arena, cp_buf* b, const dd_string s)
+static cp_place cp_place_of(const cp_token* t)
 {
-	if (s.len > b->cap - b->len)
+	return (cp_place){(uint32_t)t->at.offset, t->at.line, t->at.column};
+}
+
+static cp_token cp_token_of(const txt_lexer* lexer, const txt_token* at)
+{
+	cp_token t = {.at = *at, .text = txt_token_text(lexer->text, at)};
+	if (at->kind == TXT_TOKEN_WORD) t.keyword = rt_keyword_of(lexer->language, t.text);
+	return t;
+}
+
+/* The next token of code from a copy of the lexer, which looks ahead. False at a directive and at the end. */
+static bool cp_next_code(txt_lexer* ahead, cp_token* token)
+{
+	txt_token at;
+	while (txt_lex_next(ahead, &at))
 	{
-		size_t cap = b->cap * 2;
-		if (cap < b->len + s.len) cap = b->len + s.len;
-		if (cap < 64) cap = 64;
-		uint8_t* grown = dd_arena_alloc(arena, cap, 1);
-		if (grown == NULL) return false;
-		if (b->len != 0) memcpy(grown, b->p, b->len);
-		b->p = grown;
-		b->cap = cap;
+		if (at.kind == TXT_TOKEN_COMMENT) continue;
+		*token = cp_token_of(ahead, &at);
+		return !at.in_directive;
 	}
-	if (s.len != 0) memcpy(b->p + b->len, s.p, s.len);
-	b->len += s.len;
-	return true;
+	*token = (cp_token){0};
+	return false;
 }
 
-static void cp_add(cp_parser* p, cp_buf* b, const dd_string s)
+/* a and b as one text. The arena holds it when both have bytes. */
+static dd_string cp_join(cp_parser* p, const dd_string a, const dd_string b)
 {
-	if (!cp_buf_append(p->scratch, b, s)) p->failed = true;
+	if (a.len == 0) return b;
+	if (b.len == 0) return a;
+	uint8_t* joined = dd_arena_alloc(p->scratch, a.len + b.len, 1);
+	if (joined == NULL)
+	{
+		p->failed = true;
+		return a;
+	}
+	memcpy(joined, a.p, a.len);
+	memcpy(joined + a.len, b.p, b.len);
+	return ld_string_make(joined, a.len + b.len);
 }
 
-static void cp_set(cp_parser* p, cp_buf* b, const dd_string s)
+/* a::b, or the one that is not empty. */
+static dd_string cp_qualify(cp_parser* p, const dd_string a, const dd_string b)
 {
-	b->len = 0;
-	cp_add(p, b, s);
+	if (a.len == 0) return b;
+	if (b.len == 0) return a;
+	return cp_join(p, cp_join(p, a, dd_string_cstr("::")), b);
 }
 
 static uint32_t cp_intern(cp_parser* p, const dd_string text)
@@ -178,7 +238,7 @@ static void* cp_grow(dd_arena* arena, const void* items, const size_t len, size_
                      const size_t align)
 {
 	size_t next = *cap * 2;
-	if (next < 64) next = 64;
+	if (next < 16) next = 16;
 	void* grown = dd_arena_alloc(arena, next * size, align);
 	if (grown == NULL) return NULL;
 	if (len != 0) memcpy(grown, items, len * size);
@@ -224,43 +284,53 @@ static void cp_push_include(cp_parser* p, const uint32_t name, const uint32_t li
 	inc->angled = angled ? 1 : 0;
 }
 
-static void cp_push_conditional(cp_parser* p, const bool alternative)
+static bool cp_scopes_hold(cp_parser* p, cp_scope** scopes, const size_t len, size_t* cap, const size_t want)
 {
-	if (p->conditional_len == p->conditional_cap)
+	while (*cap < want)
 	{
-		bool* grown = cp_grow(p->scratch, p->conditionals, p->conditional_len, &p->conditional_cap, sizeof(bool),
-		                      _Alignof(bool));
+		cp_scope* grown = cp_grow(p->scratch, *scopes, len, cap, sizeof(cp_scope), _Alignof(cp_scope));
 		if (grown == NULL)
 		{
 			p->failed = true;
-			return;
+			return false;
 		}
-		p->conditionals = grown;
+		*scopes = grown;
 	}
-	p->conditionals[p->conditional_len++] = alternative;
+	return true;
 }
 
 static void cp_push_scope(cp_parser* p, const dd_string name, const rt_symbol_kind kind, const size_t symbol_index,
                           const bool is_typedef, const dd_string typedef_tag)
 {
-	if (p->scope_len == p->scope_cap)
-	{
-		cp_scope* grown = cp_grow(p->scratch, p->scopes, p->scope_len, &p->scope_cap, sizeof(cp_scope),
-		                          _Alignof(cp_scope));
-		if (grown == NULL)
-		{
-			p->failed = true;
-			return;
-		}
-		p->scopes = grown;
-	}
-	cp_scope* scope = &p->scopes[p->scope_len++];
-	scope->kind = kind;
-	scope->depth = p->depth;
-	scope->symbol_index = symbol_index;
-	scope->is_typedef = is_typedef;
-	cp_set(p, &scope->name, name);
-	cp_set(p, &scope->typedef_tag, typedef_tag);
+	if (!cp_scopes_hold(p, &p->scopes, p->scope_len, &p->scope_cap, p->scope_len + 1)) return;
+	p->scopes[p->scope_len++] = (cp_scope){name, typedef_tag, kind, p->n.depth, symbol_index, is_typedef};
+}
+
+/* Remembers the parser's place in mark, which keeps the storage it has. */
+static void cp_mark_set(cp_parser* p, cp_mark* mark)
+{
+	if (!cp_scopes_hold(p, &mark->scopes, 0, &mark->scope_cap, p->scope_len)) return;
+	mark->d = p->d;
+	mark->n = p->n;
+	mark->scope_len = p->scope_len;
+	if (p->scope_len != 0) memcpy(mark->scopes, p->scopes, p->scope_len * sizeof *mark->scopes);
+}
+
+static void cp_extend(cp_parser* p, const size_t symbol, const uint32_t line)
+{
+	if (symbol < p->symbol_len) p->symbols[symbol].end_line = cp_max(p->symbols[symbol].end_line, line);
+}
+
+/* Goes back to mark. What the branch left open ends at line. */
+static void cp_mark_return(cp_parser* p, const cp_mark* mark, const uint32_t line)
+{
+	if (p->n.body != 0) cp_extend(p, p->n.body_symbol, line);
+	for (size_t i = mark->scope_len; i < p->scope_len; ++i) cp_extend(p, p->scopes[i].symbol_index, line);
+	if (!cp_scopes_hold(p, &p->scopes, p->scope_len, &p->scope_cap, mark->scope_len)) return;
+	p->d = mark->d;
+	p->n = mark->n;
+	p->scope_len = mark->scope_len;
+	if (mark->scope_len != 0) memcpy(p->scopes, mark->scopes, mark->scope_len * sizeof *p->scopes);
 }
 
 static rt_symbol_kind cp_enclosing_kind(const cp_parser* p)
@@ -271,31 +341,39 @@ static rt_symbol_kind cp_enclosing_kind(const cp_parser* p)
 static bool cp_in_alternative_branch(const cp_parser* p)
 {
 	for (size_t i = 0; i < p->conditional_len; ++i)
-		if (p->conditionals[i]) return true;
+		if (p->conditionals[i].alternative) return true;
 	return false;
 }
 
 /* The names of the open scopes joined by "::", then extra. */
 static dd_string cp_scope_text(cp_parser* p, const dd_string extra)
 {
-	p->scope_name.len = 0;
-	for (size_t i = 0; i < p->scope_len; ++i)
+	size_t len = extra.len;
+	for (size_t i = 0; i < p->scope_len; ++i) len += p->scopes[i].name.len + 2;
+	uint8_t* text = dd_arena_alloc(p->scratch, len + 1, 1);
+	if (text == NULL)
 	{
-		const cp_scope* scope = &p->scopes[i];
-		if (scope->name.len == 0) continue;
-		if (p->scope_name.len != 0) cp_add(p, &p->scope_name, dd_string_cstr("::"));
-		cp_add(p, &p->scope_name, cp_buf_text(&scope->name));
+		p->failed = true;
+		return ld_string_make(NULL, 0);
 	}
-	if (extra.len != 0)
+	size_t n = 0;
+	for (size_t i = 0; i <= p->scope_len; ++i)
 	{
-		if (p->scope_name.len != 0) cp_add(p, &p->scope_name, dd_string_cstr("::"));
-		cp_add(p, &p->scope_name, extra);
+		const dd_string part = i < p->scope_len ? p->scopes[i].name : extra;
+		if (part.len == 0) continue;
+		if (n != 0)
+		{
+			text[n++] = ':';
+			text[n++] = ':';
+		}
+		memcpy(text + n, part.p, part.len);
+		n += part.len;
 	}
-	return cp_buf_text(&p->scope_name);
+	return ld_string_make(text, n);
 }
 
 static size_t cp_emit(cp_parser* p, const dd_string name, const dd_string extra_scope, const rt_symbol_kind kind,
-                      const uint32_t offset, const uint32_t line, const uint32_t column, const uint8_t flags)
+                      const cp_place at, const uint8_t flags)
 {
 	if (name.len == 0) return SIZE_MAX;
 
@@ -304,10 +382,10 @@ static size_t cp_emit(cp_parser* p, const dd_string name, const dd_string extra_
 	s.name = cp_intern(p, name);
 	s.scope = cp_intern(p, cp_scope_text(p, extra_scope));
 	s.file = p->file;
-	s.offset = offset;
-	s.line = line;
-	s.end_line = line;
-	s.column = (uint16_t)(column < 65535u ? column : 65535u);
+	s.offset = at.offset;
+	s.line = at.line;
+	s.end_line = at.line;
+	s.column = (uint16_t)(at.column < 65535u ? at.column : 65535u);
 	s.kind = (uint8_t)kind;
 	s.flags = (uint8_t)(flags | (cp_in_alternative_branch(p) ? RT_SYMBOL_ALTERNATIVE_BRANCH : 0));
 	return cp_push_symbol(p, &s);
@@ -315,99 +393,72 @@ static size_t cp_emit(cp_parser* p, const dd_string name, const dd_string extra_
 
 static void cp_reset_declaration(cp_parser* p)
 {
-	p->pending.len = 0;
-	p->qualifier.len = 0;
-	p->tag_name.len = 0;
-	p->alias_name.len = 0;
-	p->typedef_tag.len = 0;
-	p->tag_kind = RT_SYM_UNKNOWN;
-	p->expect_tag_name = false;
-	p->in_base_clause = false;
-	p->is_function = false;
-	p->pointer_declarator = false;
-	p->seen_assign = false;
-	p->is_using = false;
-	p->is_typedef = false;
-	p->is_concept = false;
-	p->extern_linkage = false;
-	p->pending_tilde = false;
-	p->operator_pending = false;
-	p->operator_pair.len = 0;
-	p->access_specifier = false;
-	p->in_ctor_initializers = false;
-	p->expect_initializer = false;
-	p->in_requires = false;
-	p->requires_expr_brace = false;
-	p->after_arrow = false;
-	p->token_count = 0;
+	p->d = (cp_decl){0};
 }
 
-static void cp_set_pending(cp_parser* p, const dd_string text, const uint32_t offset, const uint32_t line,
-                           const uint32_t column)
+static void cp_set_pending(cp_parser* p, const dd_string text, const cp_place at)
 {
-	cp_set(p, &p->pending, text);
-	p->pending_offset = offset;
-	p->pending_line = line;
-	p->pending_column = column;
+	p->d.pending = text;
+	p->d.pending_at = at;
 }
 
 /* A parenthesis after one of these is an attribute or an operator, never a parameter list, so it must not name a function. */
 static bool cp_is_transparent_call(const dd_string name)
 {
-	static const char* const words[] = {"alignas",       "alignof",  "decltype", "noexcept", "sizeof",
-	                                    "static_assert", "explicit", "throw",    "requires", "if",
-	                                    "while",         "switch",   "for",      "return"};
+	static const char* const words[] = {"alignas",  "alignof", "decltype", "noexcept",     "sizeof", "static_assert",
+	                                    "explicit", "throw",   "requires", "if",           "while",  "switch",
+	                                    "for",      "return",  "typeof",   "typeof_unqual"};
+	static const char* const reserved[] = {"_Alignas", "_Alignof",       "_Atomic",      "_BitInt",
+	                                       "_Bool",    "_Complex",       "_Generic",     "_Noreturn",
+	                                       "_Pragma",  "_Static_assert", "_Thread_local"};
 	if (name.len >= 2 && name.p[0] == '_' && name.p[1] == '_') return true;
-	for (size_t i = 0; i < sizeof words / sizeof words[0]; ++i)
-		if (cp_text_is(name, words[i])) return true;
-	return false;
+	return cp_any_of(name, words, sizeof words / sizeof words[0]) ||
+	       cp_any_of(name, reserved, sizeof reserved / sizeof reserved[0]);
 }
 
 /* Looks ahead past attributes, alignas/__declspec and 'final' to see whether a tag body ('{' or ':') follows. Stops at once on '('
    unless an attribute or transparent macro precedes it, so `struct Foo create() {}` is never a class definition. */
-static bool cp_lookahead_is_tag_definition(const dd_string text, rt_lexer la)
+static bool cp_lookahead_is_tag_definition(txt_lexer la)
 {
 	int32_t depth = 0;
 	int32_t ident_count = 0;
 	bool allow_paren = false;
 	for (int32_t steps = 0; steps < 32; ++steps)
 	{
-		rt_token tok = {0};
-		if (!rt_lex_next(&la, &tok)) return false;
-		if (tok.kind == RT_TOK_COMMENT || tok.in_directive) continue;
-		if (cp_punct_is(text, &tok, "["))
+		cp_token tok;
+		if (!cp_next_code(&la, &tok) && !tok.at.in_directive) return false;
+		if (tok.at.in_directive) continue;
+		if (cp_punct_is(&tok, "["))
 		{
 			++depth;
 			allow_paren = false;
 			continue;
 		}
-		if (cp_punct_is(text, &tok, "("))
+		if (cp_punct_is(&tok, "("))
 		{
 			if (depth == 0 && !allow_paren) return false;
 			++depth;
 			allow_paren = false;
 			continue;
 		}
-		if (cp_punct_is(text, &tok, ")") || cp_punct_is(text, &tok, "]"))
+		if (cp_punct_is(&tok, ")") || cp_punct_is(&tok, "]"))
 		{
 			if (depth > 0) --depth;
 			continue;
 		}
 		if (depth > 0) continue;
-		if (cp_punct_is(text, &tok, "{") || cp_punct_is(text, &tok, ":")) return true;
-		if (cp_punct_is(text, &tok, ";") || cp_punct_is(text, &tok, "=") || cp_punct_is(text, &tok, ",") ||
-		    cp_punct_is(text, &tok, "}"))
+		if (cp_punct_is(&tok, "{") || cp_punct_is(&tok, ":")) return true;
+		if (cp_punct_is(&tok, ";") || cp_punct_is(&tok, "=") || cp_punct_is(&tok, ",") || cp_punct_is(&tok, "}"))
 			return false;
-		if (tok.kind == RT_TOK_IDENTIFIER)
+		if (cp_is_word(&tok))
 		{
-			const dd_string id = rt_token_text(text, &tok);
-			if (cp_is_transparent_call(id) || tok.keyword == RT_KW_ALIGNAS)
+			if (cp_is_transparent_call(tok.text) || tok.keyword == RT_KW_ALIGNAS)
 			{
 				allow_paren = true;
 				continue;
 			}
 			allow_paren = false;
-			if (cp_text_is(id, "final")) continue;
+			if (cp_text_is(tok.text, "final")) continue;
 			if (++ident_count > 2) return false;
 		}
 		else allow_paren = false;
@@ -423,253 +474,260 @@ static size_t cp_last_scope_separator(const dd_string s)
 	return SIZE_MAX;
 }
 
-static rt_block_metrics cp_skip_block(cp_parser* p, const uint32_t open_line)
+/* From here to the brace that closes the one just read, only braces and names matter. symbol's last line is that brace's. */
+static void cp_enter_body(cp_parser* p, const size_t symbol)
 {
-	rt_block_metrics bm = rt_lex_skip_block(&p->lex, p->on_ident, p->ident_ctx);
-	if (p->depth > 0) --p->depth;
-	bm.end_line = cp_max(open_line, bm.end_line);
-	return bm;
+	p->n.body = 1;
+	p->n.body_symbol = symbol;
 }
 
-static bool cp_next_code(rt_lexer* lexer, rt_token* token)
+static void cp_body_token(cp_parser* p, const txt_token* at)
 {
-	while (rt_lex_next(lexer, token))
-		if (token->kind != RT_TOK_COMMENT) return !token->in_directive;
+	if (at->kind != TXT_TOKEN_PUNCT || at->length != 1) return;
+	const uint8_t c = p->lex.text.p[at->offset];
+	if (c == '{') ++p->n.body;
+	else if (c == '}' && --p->n.body == 0)
+	{
+		if (p->n.depth > 0) --p->n.depth;
+		cp_extend(p, p->n.body_symbol, at->line);
+	}
+}
+
+/* The bracket that closes the one just read from the lookahead. False when a directive or the end comes first. */
+static bool cp_pass_group(txt_lexer* la)
+{
+	cp_token t;
+	int32_t depth = 1;
+	for (int32_t steps = 0; steps < 512 && cp_next_code(la, &t); ++steps)
+	{
+		if (cp_punct_is(&t, "(") || cp_punct_is(&t, "[")) ++depth;
+		else if ((cp_punct_is(&t, ")") || cp_punct_is(&t, "]")) && --depth == 0) return true;
+	}
 	return false;
 }
 
-// In Result (*callback)(Args), the name is inside the parentheses, not the return type before them.
-// Look ahead without consuming tokens: the identifier index still needs the parameter and type names.
+/* In Result (*callback)(Args) the name is inside the parentheses, not the return type before them, and so it is in
+   Result (*find(int key))(Args), which is a function. Looks ahead without consuming tokens: the identifier index still needs
+   the parameter and type names. */
 static bool cp_pointer_name(cp_parser* p)
 {
-	rt_lexer la = p->lex;
-	rt_token t;
-	if (!cp_next_code(&la, &t) || !cp_punct_is(la.text, &t, "*")) return false;
+	txt_lexer la = p->lex;
+	cp_token t;
+	if (!cp_next_code(&la, &t)) return false;
+	/* A calling convention, or the class of a pointer to its member. */
+	for (int32_t steps = 0; steps < 8 && (cp_is_word(&t) || cp_punct_is(&t, "::")); ++steps)
+		if (t.keyword != RT_KW_NONE || !cp_next_code(&la, &t)) return false;
+	if (!cp_punct_is(&t, "*")) return false;
 	do
 	{
 		if (!cp_next_code(&la, &t)) return false;
-	} while (cp_punct_is(la.text, &t, "*") || t.keyword == RT_KW_CONST ||
-	         cp_text_is(rt_token_text(la.text, &t), "volatile") || cp_text_is(rt_token_text(la.text, &t), "restrict"));
-	if (t.kind != RT_TOK_IDENTIFIER || t.keyword != RT_KW_NONE) return false;
-	const rt_token name = t;
-	if (!cp_next_code(&la, &t) || !cp_punct_is(la.text, &t, ")") || !cp_next_code(&la, &t) ||
-	    (!cp_punct_is(la.text, &t, "(") && !cp_punct_is(la.text, &t, "[")))
+	} while (cp_punct_is(&t, "*") || t.keyword == RT_KW_CONST || cp_text_is(t.text, "volatile") ||
+	         cp_text_is(t.text, "restrict"));
+	if (!cp_is_word(&t) || t.keyword != RT_KW_NONE) return false;
+	const cp_token name = t;
+	if (!cp_next_code(&la, &t)) return false;
+	const bool function = cp_punct_is(&t, "(");
+	while (cp_punct_is(&t, "[") || (function && cp_punct_is(&t, "(")))
+		if (!cp_pass_group(&la) || !cp_next_code(&la, &t)) return false;
+	if (!cp_punct_is(&t, ")") || !cp_next_code(&la, &t) || (!cp_punct_is(&t, "(") && !cp_punct_is(&t, "[")))
 		return false;
-	p->tag_kind = RT_SYM_UNKNOWN;
-	p->qualifier.len = 0;
-	cp_set_pending(p, rt_token_text(la.text, &name), name.offset, name.line, name.column);
+
+	p->d.tag_kind = RT_SYM_UNKNOWN;
+	p->d.qualifier.len = 0;
+	cp_set_pending(p, name.text, cp_place_of(&name));
+	if (function)
+	{
+		p->d.is_function = true;
+		p->d.func_name = name.text;
+		p->d.func_qualifier.len = 0;
+		p->d.func_at = cp_place_of(&name);
+	}
+	else p->d.pointer_declarator = true;
 	return true;
 }
 
 static void cp_open_paren(cp_parser* p)
 {
-	if (p->is_function || p->seen_assign || p->pointer_declarator) return;
-	if (cp_pointer_name(p))
-	{
-		p->pointer_declarator = true;
-		return;
-	}
-	if (p->pending.len == 0 || p->tag_kind != RT_SYM_UNKNOWN) return;
+	if (p->d.is_function || p->d.seen_assign || p->d.pointer_declarator) return;
+	if (cp_pointer_name(p)) return;
+	if (p->d.pending.len == 0 || p->d.tag_kind != RT_SYM_UNKNOWN) return;
 
-	if (cp_is_transparent_call(cp_buf_text(&p->pending)))
+	if (cp_is_transparent_call(p->d.pending))
 	{
-		p->pending.len = 0;
+		p->d.pending.len = 0;
 		return;
 	}
 
-	p->is_function = true;
-	cp_set(p, &p->func_name, cp_buf_text(&p->pending));
-	cp_set(p, &p->func_qualifier, cp_buf_text(&p->qualifier));
-	p->func_offset = p->pending_offset;
-	p->func_line = p->pending_line;
-	p->func_column = p->pending_column;
+	p->d.is_function = true;
+	p->d.names_first = p->d.token_count == 2;
+	p->d.func_name = p->d.pending;
+	p->d.func_qualifier = p->d.qualifier;
+	p->d.func_at = p->d.pending_at;
 }
 
-static void cp_open_brace(cp_parser* p, const uint32_t brace_line)
+static void cp_open_brace(cp_parser* p)
 {
-	++p->depth;
+	const dd_string none = ld_string_make(NULL, 0);
+	cp_decl* d = &p->d;
+	++p->n.depth;
 
-	// A C++20 requires-expression body is skipped: it is neither a function nor an initializer body.
-	if (p->requires_expr_brace)
+	/* A requires-expression is neither a function's body nor an initializer. */
+	if (d->requires_expr_brace)
 	{
-		(void)cp_skip_block(p, brace_line);
-		p->requires_expr_brace = false;
-		p->in_requires = false;
+		d->requires_expr_brace = false;
+		d->in_requires = false;
+		cp_enter_body(p, SIZE_MAX);
 		return;
 	}
 
-	const rt_symbol_kind tag = p->tag_kind;
+	const rt_symbol_kind tag = d->tag_kind;
 	if (tag != RT_SYM_UNKNOWN)
 	{
-		const bool was_typedef = p->is_typedef && tag != RT_SYM_NAMESPACE;
-		size_t idx = SIZE_MAX;
-		const dd_string name = cp_buf_text(&p->tag_name);
-		dd_string bare_tag = name;
-		if (name.len != 0)
-		{
-			const size_t sep = cp_last_scope_separator(name);
-			if (tag != RT_SYM_NAMESPACE && sep != SIZE_MAX)
-			{
-				bare_tag = ld_string_sub(name, sep + 2, name.len - sep - 2);
-				idx = cp_emit(p, bare_tag, ld_string_sub(name, 0, sep), tag, p->tag_offset, p->tag_line, p->tag_column,
-				              RT_SYMBOL_DEFINITION);
-			}
-			else
-			{
-				idx = cp_emit(p, name, ld_string_make(NULL, 0), tag, p->tag_offset, p->tag_line, p->tag_column,
-				              RT_SYMBOL_DEFINITION);
-			}
-		}
+		const bool was_typedef = d->is_typedef && tag != RT_SYM_NAMESPACE;
+		const dd_string name = d->tag_name;
+		const size_t sep = tag != RT_SYM_NAMESPACE ? cp_last_scope_separator(name) : SIZE_MAX;
+		const dd_string scope = sep != SIZE_MAX ? ld_string_sub(name, 0, sep) : none;
+		const dd_string bare = sep != SIZE_MAX ? ld_string_sub(name, sep + 2, name.len - sep - 2) : name;
+		const size_t symbol = cp_emit(p, bare, scope, tag, d->tag_at, RT_SYMBOL_DEFINITION);
 		cp_reset_declaration(p);
-		cp_push_scope(p, name, tag, idx, was_typedef, bare_tag);
-		p->after_enum_separator = tag == RT_SYM_ENUM;
+		cp_push_scope(p, name, tag, symbol, was_typedef, bare);
+		p->n.after_enum_separator = tag == RT_SYM_ENUM;
 		return;
 	}
 
-	// 'extern "C" { ... }' declares into the enclosing scope, so the scope it opens has no name.
-	if (p->extern_linkage && cp_buf_is(&p->pending, "extern"))
+	/* 'extern "C" { ... }' declares into the enclosing scope, so the scope it opens has no name. */
+	if (d->extern_linkage && cp_text_is(d->pending, "extern"))
 	{
 		cp_reset_declaration(p);
-		cp_push_scope(p, ld_string_make(NULL, 0), RT_SYM_UNKNOWN, SIZE_MAX, false, ld_string_make(NULL, 0));
+		cp_push_scope(p, none, RT_SYM_UNKNOWN, SIZE_MAX, false, none);
 		return;
 	}
 
-	if (p->is_function)
+	if (d->is_function)
 	{
-		if (p->in_ctor_initializers && p->expect_initializer)
+		if (d->in_ctor_initializers && d->expect_initializer)
 		{
-			(void)cp_skip_block(p, brace_line);
-			p->expect_initializer = false;
+			d->expect_initializer = false;
+			cp_enter_body(p, SIZE_MAX);
 			return;
 		}
-
-		const size_t idx = cp_emit(p, cp_buf_text(&p->func_name), cp_buf_text(&p->func_qualifier), RT_SYM_FUNCTION,
-		                           p->func_offset, p->func_line, p->func_column, RT_SYMBOL_DEFINITION);
-		const rt_block_metrics bm = cp_skip_block(p, brace_line);
-		if (idx < p->symbol_len)
-		{
-			rt_symbol* sym = &p->symbols[idx];
-			sym->end_line = cp_max(sym->line, bm.end_line);
-			sym->complexity = bm.complexity;
-			sym->max_nesting = bm.max_nesting;
-		}
+		const size_t symbol = cp_emit(p, d->func_name, d->func_qualifier, RT_SYM_FUNCTION, d->func_at,
+		                              RT_SYMBOL_DEFINITION);
 		cp_reset_declaration(p);
+		cp_enter_body(p, symbol);
 		return;
 	}
 
-	// Braced initializers are opaque, but their declaration still ends at ';'.
-	(void)cp_skip_block(p, brace_line);
-	p->seen_assign = true;
+	/* An initializer's declaration still ends at its ';'. A brace that initializes nothing, as a function's catch does, ends
+	   whatever led to it. */
+	if (d->pending.len == 0 && !d->seen_assign) cp_reset_declaration(p);
+	else d->seen_assign = true;
+	cp_enter_body(p, SIZE_MAX);
 }
 
 static void cp_close_brace(cp_parser* p, const uint32_t brace_line)
 {
-	if (p->depth > 0) --p->depth;
+	if (p->n.depth > 0) --p->n.depth;
 
 	bool restore_typedef = false;
-	p->restore_tag.len = 0;
-	while (p->scope_len != 0 && p->scopes[p->scope_len - 1].depth > p->depth)
+	bool tag = false;
+	dd_string typedef_tag = {0};
+	while (p->scope_len != 0 && p->scopes[p->scope_len - 1].depth > p->n.depth)
 	{
 		const cp_scope* scope = &p->scopes[p->scope_len - 1];
-		const size_t idx = scope->symbol_index;
-		if (idx < p->symbol_len) p->symbols[idx].end_line = cp_max(p->symbols[idx].line, brace_line);
+		cp_extend(p, scope->symbol_index, brace_line);
+		tag = scope->kind != RT_SYM_UNKNOWN && scope->kind != RT_SYM_NAMESPACE;
 		if (scope->is_typedef)
 		{
 			restore_typedef = true;
-			cp_set(p, &p->restore_tag, cp_buf_text(&scope->typedef_tag));
+			typedef_tag = scope->typedef_tag;
 		}
 		--p->scope_len;
 	}
 
-	p->after_enum_separator = cp_enclosing_kind(p) == RT_SYM_ENUM;
+	p->n.after_enum_separator = cp_enclosing_kind(p) == RT_SYM_ENUM;
 	cp_reset_declaration(p);
-	if (restore_typedef)
+	p->d.token_count = tag ? 1 : 0; /* the body is the type of what follows it */
+	p->d.is_typedef = restore_typedef;
+	p->d.typedef_tag = typedef_tag;
+}
+
+static void cp_emit_declaration(cp_parser* p)
+{
+	const cp_decl* d = &p->d;
+	const dd_string none = ld_string_make(NULL, 0);
+	if (d->is_function && d->func_name.len != 0)
+		cp_emit(p, d->func_name, d->func_qualifier, d->is_typedef ? RT_SYM_TYPE_ALIAS : RT_SYM_FUNCTION, d->func_at,
+		        d->is_typedef ? RT_SYMBOL_DEFINITION : 0);
+	else if (d->is_concept && d->alias_name.len != 0)
+		cp_emit(p, d->alias_name, none, RT_SYM_CONCEPT, d->pending_at, RT_SYMBOL_DEFINITION);
+	else if (d->is_using && d->seen_assign && d->alias_name.len != 0)
+		cp_emit(p, d->alias_name, none, RT_SYM_TYPE_ALIAS, d->pending_at, RT_SYMBOL_DEFINITION);
+	else if (d->is_typedef && d->pending.len != 0)
 	{
-		p->is_typedef = true;
-		cp_set(p, &p->typedef_tag, cp_buf_text(&p->restore_tag));
+		/* `typedef struct Foo { ... } Foo;` has declared Foo; `typedef struct { ... } Bar;` has not declared Bar. */
+		if (d->typedef_tag.len == 0 || !dd_string_eq(d->pending, d->typedef_tag))
+			cp_emit(p, d->pending, none, RT_SYM_TYPE_ALIAS, d->pending_at, RT_SYMBOL_DEFINITION);
 	}
+	else if (!d->is_using && !d->is_typedef && d->tag_kind == RT_SYM_UNKNOWN && d->pending.len != 0 &&
+	         d->token_count >= 2 && cp_enclosing_kind(p) != RT_SYM_ENUM)
+		cp_emit(p, d->pending, d->qualifier, RT_SYM_VARIABLE, d->pending_at, 0);
 }
 
 static void cp_end_declaration(cp_parser* p)
 {
-	const dd_string no_scope = ld_string_make(NULL, 0);
-	if (p->is_function && p->func_name.len != 0)
-	{
-		cp_emit(p, cp_buf_text(&p->func_name), cp_buf_text(&p->func_qualifier),
-		        p->is_typedef ? RT_SYM_TYPE_ALIAS : RT_SYM_FUNCTION, p->func_offset, p->func_line, p->func_column,
-		        p->is_typedef ? RT_SYMBOL_DEFINITION : 0);
-	}
-	else if (p->is_concept && p->alias_name.len != 0)
-	{
-		cp_emit(p, cp_buf_text(&p->alias_name), no_scope, RT_SYM_CONCEPT, p->pending_offset, p->pending_line,
-		        p->pending_column, RT_SYMBOL_DEFINITION);
-	}
-	else if (p->is_using && p->seen_assign && p->alias_name.len != 0)
-	{
-		cp_emit(p, cp_buf_text(&p->alias_name), no_scope, RT_SYM_TYPE_ALIAS, p->pending_offset, p->pending_line,
-		        p->pending_column, RT_SYMBOL_DEFINITION);
-	}
-	else if (p->is_typedef && p->pending.len != 0)
-	{
-		// Avoid a duplicate for `typedef struct Foo { ... } Foo;`, while indexing `typedef struct { ... } Bar;`.
-		if (p->typedef_tag.len == 0 || !dd_string_eq(cp_buf_text(&p->pending), cp_buf_text(&p->typedef_tag)))
-		{
-			cp_emit(p, cp_buf_text(&p->pending), no_scope, RT_SYM_TYPE_ALIAS, p->pending_offset, p->pending_line,
-			        p->pending_column, RT_SYMBOL_DEFINITION);
-		}
-	}
-	else if (!p->is_using && !p->is_typedef && p->tag_kind == RT_SYM_UNKNOWN && p->pending.len != 0 &&
-	         p->token_count >= 2 && cp_enclosing_kind(p) != RT_SYM_ENUM)
-	{
-		cp_emit(p, cp_buf_text(&p->pending), cp_buf_text(&p->qualifier), RT_SYM_VARIABLE, p->pending_offset,
-		        p->pending_line, p->pending_column, 0);
-	}
-
+	cp_emit_declaration(p);
 	cp_reset_declaration(p);
 }
 
-static void cp_keyword_token(cp_parser* p, const rt_token* t)
+/* A comma between declarators, which share their specifiers. After an initializer C++ may still be inside a template's
+   arguments (`a = b<c, d>()`), so only C goes on there. */
+static void cp_next_declarator(cp_parser* p)
 {
+	const cp_decl* d = &p->d;
+	if (d->token_count < 3 || d->is_using || d->is_concept || d->tag_kind != RT_SYM_UNKNOWN) return;
+	if (d->seen_assign && p->lex.language != TXT_LANG_C) return;
+	cp_emit_declaration(p);
+	const bool is_typedef = d->is_typedef;
+	const dd_string typedef_tag = d->typedef_tag;
+	cp_reset_declaration(p);
+	p->d.token_count = 2;
+	p->d.is_typedef = is_typedef;
+	p->d.typedef_tag = typedef_tag;
+}
+
+static void cp_expect_tag(cp_parser* p, const rt_symbol_kind kind)
+{
+	p->d.tag_kind = kind;
+	p->d.expect_tag_name = true;
+}
+
+static void cp_keyword_token(cp_parser* p, const cp_token* t)
+{
+	cp_decl* d = &p->d;
 	switch (t->keyword)
 	{
-	case RT_KW_NAMESPACE:
-		p->tag_kind = RT_SYM_NAMESPACE;
-		p->expect_tag_name = true;
-		break;
+	case RT_KW_NAMESPACE: cp_expect_tag(p, RT_SYM_NAMESPACE); break;
 	case RT_KW_CLASS:
-		if (p->tag_kind != RT_SYM_ENUM) // 'enum class' keeps the enum kind
-		{
-			p->tag_kind = RT_SYM_CLASS;
-			p->expect_tag_name = true;
-		}
+		if (d->tag_kind != RT_SYM_ENUM) cp_expect_tag(p, RT_SYM_CLASS); /* 'enum class' keeps the enum kind */
 		break;
 	case RT_KW_STRUCT:
-		if (p->tag_kind != RT_SYM_ENUM)
-		{
-			p->tag_kind = RT_SYM_STRUCT;
-			p->expect_tag_name = true;
-		}
+		if (d->tag_kind != RT_SYM_ENUM) cp_expect_tag(p, RT_SYM_STRUCT);
 		break;
-	case RT_KW_UNION:
-		p->tag_kind = RT_SYM_UNION;
-		p->expect_tag_name = true;
-		break;
-	case RT_KW_ENUM:
-		p->tag_kind = RT_SYM_ENUM;
-		p->expect_tag_name = true;
-		break;
-	case RT_KW_TEMPLATE: p->skip_template_params = true; break;
+	case RT_KW_UNION: cp_expect_tag(p, RT_SYM_UNION); break;
+	case RT_KW_ENUM: cp_expect_tag(p, RT_SYM_ENUM); break;
+	case RT_KW_TEMPLATE: p->n.skip_template_params = true; break;
 	case RT_KW_OPERATOR:
-		cp_set_pending(p, dd_string_cstr("operator"), t->offset, t->line, t->column);
-		p->operator_pending = true;
+		cp_set_pending(p, t->text, cp_place_of(t));
+		d->operator_pending = true;
 		break;
-	case RT_KW_USING: p->is_using = true; break;
-	case RT_KW_TYPEDEF: p->is_typedef = true; break;
-	case RT_KW_CONCEPT: p->is_concept = true; break;
+	case RT_KW_USING: d->is_using = true; break;
+	case RT_KW_TYPEDEF: d->is_typedef = true; break;
+	case RT_KW_CONCEPT: d->is_concept = true; break;
 	case RT_KW_PUBLIC:
 	case RT_KW_PRIVATE:
-	case RT_KW_PROTECTED: p->access_specifier = true; break;
-	case RT_KW_EXTERN: cp_set_pending(p, dd_string_cstr("extern"), t->offset, t->line, t->column); break;
+	case RT_KW_PROTECTED: d->access_specifier = true; break;
+	case RT_KW_EXTERN: cp_set_pending(p, t->text, cp_place_of(t)); break;
 	case RT_KW_NONE:
 	case RT_KW_OTHER:
 	case RT_KW_ALIGNAS:
@@ -696,7 +754,7 @@ static void cp_keyword_token(cp_parser* p, const rt_token* t)
 }
 
 /* Whether a keyword starts a declaration of its own, so it ends a declaration a macro call left open. */
-static bool cp_starts_declaration(const rt_token* t, const bool after_arrow)
+static bool cp_starts_declaration(const cp_token* t, const bool after_arrow)
 {
 	switch (t->keyword)
 	{
@@ -740,16 +798,63 @@ static bool cp_starts_declaration(const rt_token* t, const bool after_arrow)
 	return false;
 }
 
-static void cp_identifier_token(cp_parser* p, const rt_token* t, const bool after_scope)
+/* t is the first token after a function's parameters. Whether C's old parameter declarations begin at it: the body's brace then
+   follows a ';', as it does nowhere else. */
+static bool cp_is_old_style(const cp_parser* p, const cp_token* t)
 {
-	const dd_string id = rt_token_text(p->lex.text, t);
-	if (p->paren > 0 || p->bracket > 0 || p->angle > 0 || p->seen_assign) return;
-
-	if (p->operator_pending)
+	if (p->lex.language != TXT_LANG_C || !cp_is_word(t) || cp_is_transparent_call(t->text)) return false;
+	txt_lexer la = p->lex;
+	cp_token next;
+	bool semicolon = false;
+	for (int32_t steps = 0; steps < 512 && cp_next_code(&la, &next); ++steps)
 	{
-		cp_add(p, &p->pending, dd_string_cstr(" "));
-		cp_add(p, &p->pending, id);
-		p->operator_pending = false;
+		if (cp_punct_is(&next, "{")) return semicolon;
+		if (cp_punct_is(&next, "=") || cp_punct_is(&next, "}")) return false;
+		semicolon = cp_punct_is(&next, ";");
+	}
+	return false;
+}
+
+/* t is the first token after what may be a function's parameters. Whether they were a macro's arguments, and the macro's line ends
+   there without a ';': `DECLARE_THING(name)` and then a declaration on the next line. */
+static bool cp_is_macro_call(const cp_parser* p, const cp_token* t)
+{
+	static const char* const trailing[] = {"const",    "noexcept", "override", "final",  "volatile",
+	                                       "requires", "try",      "throw",    "mutable"};
+	if (!p->d.names_first || !cp_is_word(t) || !t->at.first_on_line ||
+	    cp_any_of(t->text, trailing, sizeof trailing / sizeof trailing[0]))
+		return false;
+	txt_lexer la = p->lex;
+	cp_token next;
+	if (!cp_next_code(&la, &next)) return false;
+	/* An attribute: it begins the next declaration when a word follows it, and ends this one otherwise. */
+	if (cp_is_transparent_call(t->text))
+	{
+		int32_t depth = 0;
+		do
+		{
+			if (cp_punct_is(&next, "(")) ++depth;
+			else if (cp_punct_is(&next, ")")) --depth;
+			else if (depth == 0) break;
+		} while (cp_next_code(&la, &next));
+		return cp_is_word(&next) && !cp_any_of(next.text, trailing, sizeof trailing / sizeof trailing[0]);
+	}
+	return !cp_punct_is(&next, "{") && !cp_punct_is(&next, ";") && !cp_punct_is(&next, ":");
+}
+
+static void cp_identifier_token(cp_parser* p, const cp_token* t, const bool after_scope)
+{
+	cp_decl* d = &p->d;
+	const dd_string id = t->text;
+	if (p->n.paren > 0 || p->n.bracket > 0 || p->n.angle > 0 || d->seen_assign) return;
+
+	if (d->operator_pending)
+	{
+		/* operator new, operator""_suffix, operator std::string */
+		const uint8_t last = d->pending.p[d->pending.len - 1];
+		if (last != ':' && last != '"') d->pending = cp_join(p, d->pending, dd_string_cstr(" "));
+		d->pending = cp_join(p, d->pending, id);
+		d->operator_pending = false;
 		return;
 	}
 
@@ -757,195 +862,201 @@ static void cp_identifier_token(cp_parser* p, const rt_token* t, const bool afte
 	{
 		if (t->keyword == RT_KW_REQUIRES)
 		{
-			if (p->in_requires) p->requires_expr_brace = true;
-			else p->in_requires = true;
+			if (d->in_requires) d->requires_expr_brace = true;
+			else d->in_requires = true;
 			return;
 		}
-		// A declaration-starting keyword after a macro call that never ends (HWY_BEFORE_NAMESPACE(), JXL_FIELDS_NAME(...))
-		// starts a fresh declaration rather than being swallowed.
-		if (p->is_function && cp_starts_declaration(t, p->after_arrow))
+		/* A declaration-starting keyword after a macro call that never ends (HWY_BEFORE_NAMESPACE(), JXL_FIELDS_NAME(...))
+		   starts a fresh declaration rather than being swallowed. */
+		if (d->is_function && cp_starts_declaration(t, d->after_arrow))
 		{
 			cp_reset_declaration(p);
 			cp_keyword_token(p, t);
 			return;
 		}
-		if (!p->is_function) cp_keyword_token(p, t);
-		p->after_arrow = false;
+		if (!d->is_function) cp_keyword_token(p, t);
+		d->after_arrow = false;
 		return;
 	}
 
-	p->after_arrow = false;
-	if (p->in_base_clause) return;
+	d->after_arrow = false;
+	if (d->in_base_clause) return;
 
-	// Attribute, alignment and declspec calls (struct __declspec(dllexport) Foo) come before tag names.
+	/* Attribute, alignment and declspec calls (struct __declspec(dllexport) Foo) come before tag names. */
 	if (cp_is_transparent_call(id)) return;
 
-	if (p->expect_tag_name)
+	if (d->expect_tag_name)
 	{
-		if (p->tag_name.len == 0)
-		{
-			p->tag_offset = t->offset;
-			p->tag_line = t->line;
-			p->tag_column = t->column;
-		}
-		cp_add(p, &p->tag_name, id);
-		p->expect_tag_name = false;
-		cp_set_pending(p, id, t->offset, t->line, t->column);
+		if (d->tag_name.len == 0) d->tag_at = cp_place_of(t);
+		d->tag_name = cp_join(p, d->tag_name, id);
+		d->expect_tag_name = false;
+		cp_set_pending(p, id, cp_place_of(t));
 		return;
 	}
 
-	if (p->tag_kind != RT_SYM_UNKNOWN && p->tag_kind != RT_SYM_NAMESPACE)
+	if (d->tag_kind != RT_SYM_UNKNOWN && d->tag_kind != RT_SYM_NAMESPACE)
 	{
-		if (cp_text_is(id, "final") && (p->tag_kind == RT_SYM_CLASS || p->tag_kind == RT_SYM_STRUCT))
+		if (cp_text_is(id, "final") && (d->tag_kind == RT_SYM_CLASS || d->tag_kind == RT_SYM_STRUCT))
 		{
-			rt_lexer la = p->lex;
-			rt_token next = {0};
-			bool more = rt_lex_next(&la, &next);
-			while (more && next.kind == RT_TOK_COMMENT) more = rt_lex_next(&la, &next);
-			if (more && (cp_punct_is(p->lex.text, &next, "{") || cp_punct_is(p->lex.text, &next, ":"))) return;
+			txt_lexer la = p->lex;
+			cp_token next;
+			if (cp_next_code(&la, &next) && (cp_punct_is(&next, "{") || cp_punct_is(&next, ":"))) return;
 		}
 
-		// An export macro between 'class' and the name (class MY_API Foo {): when a tag body follows, this token is the name.
-		if (cp_lookahead_is_tag_definition(p->lex.text, p->lex))
+		/* An export macro between 'class' and the name (class MY_API Foo {): when a tag body follows, this token is the name. */
+		if (cp_lookahead_is_tag_definition(p->lex))
 		{
-			cp_set(p, &p->tag_name, id);
-			p->tag_offset = t->offset;
-			p->tag_line = t->line;
-			p->tag_column = t->column;
-			cp_set_pending(p, id, t->offset, t->line, t->column);
+			d->tag_name = id;
+			d->tag_at = cp_place_of(t);
+			cp_set_pending(p, id, cp_place_of(t));
 			return;
 		}
 
-		// A second name declares an object or a function of the tag's type.
-		p->tag_kind = RT_SYM_UNKNOWN;
+		/* A second name declares an object or a function of the tag's type. */
+		d->tag_kind = RT_SYM_UNKNOWN;
 	}
 
-	if (p->is_using && p->alias_name.len == 0) cp_set(p, &p->alias_name, id);
-	if (p->is_concept && p->alias_name.len == 0) cp_set(p, &p->alias_name, id);
+	if ((d->is_using || d->is_concept) && d->alias_name.len == 0) d->alias_name = id;
 
-	if (p->pending_tilde)
+	if (d->pending_tilde)
 	{
-		cp_set(p, &p->pending, dd_string_cstr("~"));
-		cp_add(p, &p->pending, id);
-		p->pending_tilde = false;
+		d->pending = cp_join(p, dd_string_cstr("~"), id);
+		d->pending_tilde = false;
 		return;
 	}
 
-	// 'std::vector<T> f()' declares f, not std::f
-	if (!after_scope) p->qualifier.len = 0;
+	/* 'std::vector<T> f()' declares f, not std::f */
+	if (!after_scope) d->qualifier.len = 0;
 
-	cp_set_pending(p, id, t->offset, t->line, t->column);
+	cp_set_pending(p, id, cp_place_of(t));
 
-	// An enumerator is the first name after '{' or ','
-	if (cp_enclosing_kind(p) == RT_SYM_ENUM && p->after_enum_separator)
+	/* An enumerator is the first name after '{' or ',' */
+	if (cp_enclosing_kind(p) == RT_SYM_ENUM && p->n.after_enum_separator)
 	{
-		cp_emit(p, id, ld_string_make(NULL, 0), RT_SYM_ENUMERATOR, t->offset, t->line, t->column, RT_SYMBOL_DEFINITION);
-		p->after_enum_separator = false;
+		cp_emit(p, id, ld_string_make(NULL, 0), RT_SYM_ENUMERATOR, cp_place_of(t), RT_SYMBOL_DEFINITION);
+		p->n.after_enum_separator = false;
 	}
 }
 
-static void cp_punct_token(cp_parser* p, const rt_token* t)
+/* 'operator' takes the punctuation after it as part of its name. */
+static void cp_operator_token(cp_parser* p, const cp_token* t)
 {
-	const dd_string s = rt_token_text(p->lex.text, t);
-
-	// 'operator' takes the punctuation after it as part of its name
-	if (p->operator_pending)
+	cp_decl* d = &p->d;
+	if (d->operator_end != 0)
 	{
-		if (p->operator_pair.len != 0)
+		if (t->text.p[0] == d->operator_end)
 		{
-			if (dd_string_eq(s, cp_buf_text(&p->operator_pair)))
-			{
-				p->operator_pair.len = 0;
-				p->operator_pending = false;
-			}
-			return;
+			d->operator_end = 0;
+			d->operator_pending = false;
 		}
+		return;
+	}
+	if (cp_punct_is(t, "(") || cp_punct_is(t, "["))
+	{
+		const bool paren = t->text.p[0] == '(';
+		d->pending = cp_join(p, d->pending, dd_string_cstr(paren ? "()" : "[]"));
+		d->operator_end = paren ? ')' : ']';
+		return;
+	}
+	d->pending = cp_join(p, d->pending, t->text);
+	d->operator_pending = false;
+}
 
-		if (cp_text_is(s, "(") || cp_text_is(s, "["))
-		{
-			const bool paren = cp_text_is(s, "(");
-			cp_add(p, &p->pending, dd_string_cstr(paren ? "()" : "[]"));
-			cp_set(p, &p->operator_pair, dd_string_cstr(paren ? ")" : "]"));
-			return;
-		}
+static void cp_scope_operator(cp_parser* p)
+{
+	cp_decl* d = &p->d;
+	const dd_string colons = dd_string_cstr("::");
+	if (d->in_base_clause) return;
+	if (d->expect_tag_name || (d->tag_kind != RT_SYM_UNKNOWN && d->tag_name.len != 0))
+	{
+		d->tag_name = cp_join(p, d->tag_name, colons);
+		d->expect_tag_name = true;
+	}
+	else if (d->pending.len > 9 && memcmp(d->pending.p, "operator ", 9) == 0)
+	{
+		d->pending = cp_join(p, d->pending, colons);
+		d->operator_pending = true;
+	}
+	else if (d->pending.len != 0)
+	{
+		d->qualifier = cp_qualify(p, d->qualifier, d->pending);
+		d->pending.len = 0;
+		p->n.after_scope_operator = true;
+	}
+}
 
-		cp_add(p, &p->pending, s);
-		p->operator_pending = false;
+static void cp_punct_token(cp_parser* p, const cp_token* t)
+{
+	cp_decl* d = &p->d;
+	cp_nest* n = &p->n;
+	const dd_string s = t->text;
+
+	if (d->operator_pending)
+	{
+		cp_operator_token(p, t);
 		return;
 	}
 
 	if (cp_text_is(s, "("))
 	{
-		if (p->paren == 0 && p->bracket == 0 && p->angle == 0) cp_open_paren(p);
-		++p->paren;
+		if (n->paren == 0 && n->bracket == 0 && n->angle == 0) cp_open_paren(p);
+		++n->paren;
 		return;
 	}
-
 	if (cp_text_is(s, ")"))
 	{
-		if (p->paren > 0) --p->paren;
-		if (p->paren == 0 && p->in_ctor_initializers) p->expect_initializer = false;
+		if (n->paren > 0) --n->paren;
+		if (n->paren != 0 || n->bracket != 0 || n->angle != 0) return;
+		if (d->in_ctor_initializers) d->expect_initializer = false;
+		if (d->is_function && !d->params_read)
+		{
+			d->params_read = true;
+			d->params_ended = true;
+		}
 		return;
 	}
-
 	if (cp_text_is(s, "["))
 	{
-		++p->bracket;
+		++n->bracket;
 		return;
 	}
-
 	if (cp_text_is(s, "]"))
 	{
-		if (p->bracket > 0) --p->bracket;
+		if (n->bracket > 0) --n->bracket;
+		return;
+	}
+	if (n->paren > 0 || n->bracket > 0) return;
+
+	/* No template's parameters or arguments go past these: what looked like one was a comparison, or is half typed. */
+	if (cp_text_is(s, ";") || cp_text_is(s, "}"))
+	{
+		n->angle = 0;
+		n->skip_template_params = false;
+		if (s.p[0] == ';') cp_end_declaration(p);
+		else cp_close_brace(p, t->at.line);
 		return;
 	}
 
-	if (p->paren > 0 || p->bracket > 0) return;
-
-	if (p->skip_template_params)
+	if (cp_text_is(s, "<") && p->lex.language != TXT_LANG_C &&
+	    (n->skip_template_params || (!d->seen_assign && !d->is_function && d->pending.len != 0)))
 	{
-		if (cp_text_is(s, "<"))
-		{
-			++p->angle;
-			return;
-		}
-
-		if (cp_text_is(s, ">"))
-		{
-			if (p->angle > 0 && --p->angle == 0) p->skip_template_params = false;
-			return;
-		}
-
-		if (p->angle > 0) return;
-	}
-
-	if (cp_text_is(s, "<") && !p->seen_assign && !p->is_function && p->pending.len != 0)
-	{
-		++p->angle;
+		++n->angle;
 		return;
 	}
-
-	if (p->angle > 0)
+	if (n->angle > 0)
 	{
-		if (cp_text_is(s, ">")) --p->angle;
+		if (cp_text_is(s, ">") && --n->angle == 0) n->skip_template_params = false;
+		else if (cp_text_is(s, "{"))
+		{
+			++n->depth;
+			cp_enter_body(p, SIZE_MAX);
+		}
 		return;
 	}
 
 	if (cp_text_is(s, "{"))
 	{
-		cp_open_brace(p, t->line);
-		return;
-	}
-
-	if (cp_text_is(s, "}"))
-	{
-		cp_close_brace(p, t->line);
-		return;
-	}
-
-	if (cp_text_is(s, ";"))
-	{
-		cp_end_declaration(p);
+		cp_open_brace(p);
 		return;
 	}
 
@@ -953,177 +1064,216 @@ static void cp_punct_token(cp_parser* p, const rt_token* t)
 	{
 		if (cp_enclosing_kind(p) == RT_SYM_ENUM)
 		{
-			p->after_enum_separator = true;
-			p->seen_assign = false;
+			n->after_enum_separator = true;
+			d->seen_assign = false;
 		}
-		else if (p->in_ctor_initializers) p->expect_initializer = true;
+		else if (d->in_ctor_initializers) d->expect_initializer = true;
+		else cp_next_declarator(p);
 		return;
 	}
 
-	// The initializer cannot rename its declaration or introduce a scope qualifier.
-	if (p->seen_assign) return;
+	/* The initializer cannot rename its declaration or introduce a scope qualifier. */
+	if (d->seen_assign) return;
 
-	if (cp_text_is(s, "->"))
+	if (cp_text_is(s, "->")) d->after_arrow = true;
+	else if (cp_text_is(s, "::")) cp_scope_operator(p);
+	else if (cp_text_is(s, "=")) d->seen_assign = true;
+	else if (cp_text_is(s, ":"))
 	{
-		p->after_arrow = true;
-		return;
-	}
-
-	if (cp_text_is(s, "::"))
-	{
-		if (p->in_base_clause) return;
-		if (p->expect_tag_name || (p->tag_kind != RT_SYM_UNKNOWN && p->tag_name.len != 0))
+		if (d->access_specifier) cp_reset_declaration(p);
+		else if (d->is_function)
 		{
-			cp_add(p, &p->tag_name, dd_string_cstr("::"));
-			p->expect_tag_name = true;
+			d->in_ctor_initializers = true;
+			d->expect_initializer = true;
 		}
-		else if (p->pending.len != 0)
-		{
-			if (p->qualifier.len != 0) cp_add(p, &p->qualifier, dd_string_cstr("::"));
-			cp_add(p, &p->qualifier, cp_buf_text(&p->pending));
-			p->pending.len = 0;
-			p->after_scope_operator = true;
-		}
+		else if (d->tag_kind != RT_SYM_UNKNOWN) d->in_base_clause = true;
+	}
+	else if (cp_text_is(s, "~"))
+	{
+		d->pending_tilde = true;
+		d->pending_at = cp_place_of(t);
+	}
+	/* operator>> is two tokens, as the end of two templates is. */
+	else if (cp_text_is(s, ">") && cp_text_is(d->pending, "operator>") && p->lex.text.p[t->at.offset - 1] == '>')
+		d->pending = cp_join(p, d->pending, s);
+}
+
+static void cp_code_token(cp_parser* p, const cp_token* t)
+{
+	if (p->n.body != 0)
+	{
+		cp_body_token(p, &t->at);
 		return;
 	}
-
-	if (cp_text_is(s, "="))
+	if (p->d.old_style && !cp_punct_is(t, "{")) return;
+	if (p->d.params_ended)
 	{
-		p->seen_assign = true;
-		return;
+		p->d.params_ended = false;
+		p->d.old_style = cp_is_old_style(p, t);
+		if (p->d.old_style) return;
+		if (cp_is_macro_call(p, t)) cp_reset_declaration(p);
 	}
 
-	if (cp_text_is(s, ":"))
-	{
-		if (p->access_specifier) cp_reset_declaration(p);
-		else if (p->is_function)
-		{
-			p->in_ctor_initializers = true;
-			p->expect_initializer = true;
-		}
-		else if (p->tag_kind != RT_SYM_UNKNOWN) p->in_base_clause = true;
+	if (p->n.paren == 0 && p->n.bracket == 0) ++p->d.token_count;
 
-		p->access_specifier = false;
-		return;
-	}
+	/* Only the name directly after '::' inherits the qualifier */
+	const bool after_scope = p->n.after_scope_operator;
+	p->n.after_scope_operator = false;
 
-	if (cp_text_is(s, "~"))
+	if (cp_is_word(t)) cp_identifier_token(p, t, after_scope);
+	else if (t->at.kind == TXT_TOKEN_PUNCT) cp_punct_token(p, t);
+	else if (t->at.kind == TXT_TOKEN_STRING)
 	{
-		p->pending_tilde = true;
-		p->pending_offset = t->offset;
-		p->pending_line = t->line;
-		p->pending_column = t->column;
+		if (p->d.operator_pending) p->d.pending = cp_join(p, p->d.pending, t->text);
+		else if (cp_text_is(p->d.pending, "extern")) p->d.extern_linkage = true;
 	}
 }
 
-static void cp_code_token(cp_parser* p, const rt_token* t)
+typedef enum cp_condition
 {
-	if (p->paren == 0 && p->bracket == 0) ++p->token_count;
+	CP_CONDITION_FALSE,
+	CP_CONDITION_TRUE,
+	CP_CONDITION_UNKNOWN,
+} cp_condition;
 
-	// Only the name directly after '::' inherits the qualifier
-	const bool after_scope = p->after_scope_operator;
-	p->after_scope_operator = false;
-
-	if (t->kind == RT_TOK_IDENTIFIER) cp_identifier_token(p, t, after_scope);
-	else if (t->kind == RT_TOK_PUNCT) cp_punct_token(p, t);
-	else if (t->kind == RT_TOK_STRING && cp_buf_is(&p->pending, "extern")) p->extern_linkage = true;
+/* What the condition after an #if or an #elif says of itself: 0 and 1 are known, a macro is not. */
+static cp_condition cp_read_condition(txt_lexer la)
+{
+	cp_token t;
+	(void)cp_next_code(&la, &t);
+	const bool zero = cp_text_is(t.text, "0");
+	if (!t.at.in_directive || (!zero && !cp_text_is(t.text, "1"))) return CP_CONDITION_UNKNOWN;
+	(void)cp_next_code(&la, &t);
+	const bool alone = !t.at.in_directive || cp_punct_is(&t, "#");
+	if (zero) return alone || cp_punct_is(&t, "&&") ? CP_CONDITION_FALSE : CP_CONDITION_UNKNOWN;
+	return alone || cp_punct_is(&t, "||") ? CP_CONDITION_TRUE : CP_CONDITION_UNKNOWN;
 }
 
-static void cp_directive_token(cp_parser* p, const rt_token* t)
+static void cp_begin_conditional(cp_parser* p, const cp_condition condition)
 {
-	const dd_string text = p->lex.text;
-	if (cp_punct_is(text, t, "#") && t->first_on_line)
+	if (p->conditional_len == p->conditional_cap)
+	{
+		cp_conditional* grown = cp_grow(p->scratch, p->conditionals, p->conditional_len, &p->conditional_cap,
+		                                sizeof(cp_conditional), _Alignof(cp_conditional));
+		if (grown == NULL)
+		{
+			p->failed = true;
+			return;
+		}
+		p->conditionals = grown;
+	}
+	cp_conditional* c = &p->conditionals[p->conditional_len++];
+	const bool reachable = p->dead == 0;
+	c->live = reachable && condition != CP_CONDITION_FALSE;
+	c->settled = !reachable || condition == CP_CONDITION_TRUE;
+	c->taken = c->live;
+	c->alternative = false;
+	c->has_code = false;
+	c->has_previous = false;
+	if (reachable) cp_mark_set(p, &c->start);
+	if (!c->live) ++p->dead;
+}
+
+static void cp_leave_branch(cp_parser* p, cp_conditional* c)
+{
+	if (!c->live) --p->dead;
+	else if (c->has_code)
+	{
+		cp_mark_set(p, &c->previous);
+		c->has_previous = true;
+	}
+}
+
+static void cp_next_branch(cp_parser* p, const cp_condition condition, const uint32_t line)
+{
+	if (p->conditional_len == 0) return;
+	cp_conditional* c = &p->conditionals[p->conditional_len - 1];
+	cp_leave_branch(p, c);
+	c->live = !c->settled && condition != CP_CONDITION_FALSE;
+	c->has_code = false;
+	if (!c->live)
+	{
+		++p->dead;
+		return;
+	}
+	if (c->taken) cp_mark_return(p, &c->start, line);
+	c->alternative = c->taken;
+	c->taken = true;
+	c->settled = condition == CP_CONDITION_TRUE;
+}
+
+/* The code after the #endif goes on from the last branch that had any: an #else may hold only an #error. */
+static void cp_end_conditional(cp_parser* p, const uint32_t line)
+{
+	if (p->conditional_len == 0) return;
+	cp_conditional* c = &p->conditionals[p->conditional_len - 1];
+	cp_leave_branch(p, c);
+	if (c->has_previous && !c->has_code) cp_mark_return(p, &c->previous, line);
+	--p->conditional_len;
+	if (p->conditional_len != 0 && (c->has_code || c->has_previous))
+		p->conditionals[p->conditional_len - 1].has_code = true;
+}
+
+/* first is whether only comments come before t on its line. */
+static void cp_directive_token(cp_parser* p, const cp_token* t, const bool first)
+{
+	if (first && cp_punct_is(t, "#"))
 	{
 		p->directive = ld_string_make(NULL, 0);
 		p->directive_index = 0;
-		p->in_angled_include = false;
-		p->angled_include.len = 0;
 		return;
 	}
 
-	++p->directive_index;
-
-	if (p->directive_index == 1)
+	if (++p->directive_index == 1)
 	{
-		p->directive = rt_token_text(text, t);
-		if (cp_text_is(p->directive, "if") || cp_text_is(p->directive, "ifdef") || cp_text_is(p->directive, "ifndef"))
-			cp_push_conditional(p, false);
-		else if (cp_text_is(p->directive, "else") || cp_text_is(p->directive, "elif"))
-		{
-			if (p->conditional_len != 0) p->conditionals[p->conditional_len - 1] = true;
-		}
-		else if (cp_text_is(p->directive, "endif"))
-		{
-			if (p->conditional_len != 0) --p->conditional_len;
-		}
+		p->directive = t->text;
+		const uint32_t line = t->at.line;
+		if (cp_text_is(t->text, "if")) cp_begin_conditional(p, cp_read_condition(p->lex));
+		else if (cp_text_is(t->text, "ifdef") || cp_text_is(t->text, "ifndef"))
+			cp_begin_conditional(p, CP_CONDITION_UNKNOWN);
+		else if (cp_text_is(t->text, "elif")) cp_next_branch(p, cp_read_condition(p->lex), line);
+		else if (cp_text_is(t->text, "elifdef") || cp_text_is(t->text, "elifndef"))
+			cp_next_branch(p, CP_CONDITION_UNKNOWN, line);
+		else if (cp_text_is(t->text, "else")) cp_next_branch(p, CP_CONDITION_TRUE, line);
+		else if (cp_text_is(t->text, "endif")) cp_end_conditional(p, line);
 		return;
 	}
+	if (p->directive_index != 2 || p->dead != 0) return;
 
-	// The name is the only part of a macro worth indexing; its body is opaque.
-	if (p->directive_index == 2 && cp_text_is(p->directive, "define") && t->kind == RT_TOK_IDENTIFIER)
-	{
-		cp_emit(p, rt_token_text(text, t), ld_string_make(NULL, 0), RT_SYM_MACRO, t->offset, t->line, t->column,
-		        RT_SYMBOL_DEFINITION);
-		return;
-	}
-
-	if (!cp_text_is(p->directive, "include")) return;
-
-	const dd_string tok = rt_token_text(text, t);
-	if (p->directive_index == 2 && t->kind == RT_TOK_STRING && tok.len >= 2 && tok.p[0] == '"' &&
-	    tok.p[tok.len - 1] == '"')
-	{
-		const dd_string inner = ld_string_sub(tok, 1, tok.len - 2);
-		if (inner.len != 0) cp_push_include(p, cp_intern(p, inner), t->line, false);
-	}
-	else if (p->directive_index == 2 && cp_punct_is(text, t, "<"))
-	{
-		p->in_angled_include = true;
-		p->angled_include.len = 0;
-		p->angled_include_line = t->line;
-	}
-	else if (p->in_angled_include)
-	{
-		if (cp_punct_is(text, t, ">"))
-		{
-			if (p->angled_include.len != 0)
-				cp_push_include(p, cp_intern(p, cp_buf_text(&p->angled_include)), p->angled_include_line, true);
-			p->in_angled_include = false;
-			p->angled_include.len = 0;
-		}
-		else cp_add(p, &p->angled_include, tok);
-	}
+	/* The name is the only part of a macro worth indexing; its body is opaque. */
+	if (cp_text_is(p->directive, "define") && cp_is_word(t))
+		cp_emit(p, t->text, ld_string_make(NULL, 0), RT_SYM_MACRO, cp_place_of(t), RT_SYMBOL_DEFINITION);
+	else if (cp_text_is(p->directive, "include") && t->at.kind == TXT_TOKEN_STRING && t->text.len > 2)
+		cp_push_include(p, cp_intern(p, ld_string_sub(t->text, 1, t->text.len - 2)), t->at.line, t->text.p[0] == '<');
 }
 
 static void cp_run(cp_parser* p)
 {
 	uint32_t last_line = 0;
-	rt_token t = {0};
-	while (rt_lex_next(&p->lex, &t))
+	uint32_t code_line = UINT32_MAX;
+	txt_token at;
+	while (txt_lex_next(&p->lex, &at))
 	{
-		last_line = t.line;
-		if (t.kind == RT_TOK_COMMENT) continue;
+		last_line = at.line;
+		if (at.kind == TXT_TOKEN_COMMENT) continue;
+		const cp_token t = cp_token_of(&p->lex, &at);
+		const bool first = at.line != code_line;
+		code_line = at.line;
 
-		if (p->on_ident != NULL && t.kind == RT_TOK_IDENTIFIER && t.keyword == RT_KW_NONE && t.length >= 2)
-			p->on_ident(p->ident_ctx, rt_token_text(p->lex.text, &t));
-
-		if (t.in_directive) cp_directive_token(p, &t);
-		else
+		if (at.in_directive) cp_directive_token(p, &t, first);
+		else if (p->dead == 0)
 		{
-			p->in_angled_include = false;
+			if (p->conditional_len != 0) p->conditionals[p->conditional_len - 1].has_code = true;
 			cp_code_token(p, &t);
 		}
 	}
 
-	// An unclosed scope (a half-typed file) extends to the last token's line.
-	for (size_t i = 0; i < p->scope_len; ++i)
-	{
-		const size_t idx = p->scopes[i].symbol_index;
-		if (idx < p->symbol_len && p->symbols[idx].end_line < last_line) p->symbols[idx].end_line = last_line;
-	}
+	/* What a half-typed file leaves open ends with the file. */
+	if (p->n.body != 0) cp_extend(p, p->n.body_symbol, last_line);
+	for (size_t i = 0; i < p->scope_len; ++i) cp_extend(p, p->scopes[i].symbol_index, last_line);
 }
 
-dd_status rt_cparse_file(dd_string text, uint32_t file, rt_names* names, rt_ident_fn on_ident, void* ident_ctx,
+dd_status rt_cparse_file(const dd_string text, const txt_language language, const uint32_t file, rt_names* names,
                          dd_arena* scratch, dd_arena* store, rt_parsed_file* out)
 {
 	if (out == NULL) return DD_INVALID_ARGUMENT;
@@ -1132,12 +1282,10 @@ dd_status rt_cparse_file(dd_string text, uint32_t file, rt_names* names, rt_iden
 
 	cp_parser p;
 	memset(&p, 0, sizeof p);
-	rt_lex_init(&p.lex, text);
+	txt_lex_init(&p.lex, language, 0, text);
 	p.names = names;
 	p.file = file;
 	p.scratch = scratch;
-	p.on_ident = on_ident;
-	p.ident_ctx = ident_ctx;
 	cp_run(&p);
 	if (p.failed || names->failed) return DD_NO_MEMORY;
 

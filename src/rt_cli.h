@@ -8,8 +8,7 @@
 // Owner: WP2. The contract drafted by the design owner (rethinkify-design.md, sections 3.1 and 3.5). The owner refines
 // this header and keeps its functions; a change to one is asked of the design owner first.
 
-// Purpose: the command-line modes. The ones that print and exit without a window (/test, /spell, /projects, /index,
-// /audit, /audit-json) run here and return their exit code; the agent's sessions (-mcp, -tool:) are libdesktop's and
+// Purpose: the command-line modes. The ones that print and exit without a window (/test, /spell, /projects, /index) run here and return their exit code; the agent's sessions (-mcp, -tool:) are libdesktop's and
 // are only recognised here; a plain path argument is the window's starting folder or file. The output of each mode is
 // the output of the C++ program, byte for byte.
 
@@ -34,15 +33,6 @@ bool rt_cli_is_agent(dd_view_string args);
 bool rt_cli_path_argument(dd_view_string args, dd_string* path);
 // Releases the static arenas held for the command-line modes and path arguments.
 void rt_cli_free(void);
-
-// What the audit modes read from the arguments: /commits:<n>, which is thirty when none is given or it is not a number
-// above zero, and /since:<date>, empty when none. The texts lie in the arguments.
-typedef struct rt_cli_audit_options
-{
-	size_t commits;
-	dd_string since;
-} rt_cli_audit_options;
-rt_cli_audit_options rt_cli_audit_options_of(dd_view_string args);
 
 // What /spell prints for word, written into arena: whether a checker is available, whether the word is valid, its
 // suggestions and the diagnostics line.

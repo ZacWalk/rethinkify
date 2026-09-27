@@ -5,17 +5,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Owner: WP2. The command-line modes. /test, /spell, /projects, /index, /audit and /audit-json print what the C++
+// Owner: WP2. The command-line modes. /test, /spell, /projects and /index print what the C++
 // program prints and return its exit code; nothing here writes configuration. The agent's sessions are libdesktop's:
 // they are recognised here, and a plain path argument is the window's starting folder or file.
 
 #include "rt_cli.h"
 
 #include "rt_app.h"
-#include "rt_audit.h"
 #include "rt_code.h"
 #include "rt_disk.h"
-#include "rt_explore.h"
 #include "rt_index.h"
 #include "rt_path.h"
 #include "rt_projects.h"
@@ -49,8 +47,6 @@ enum
 {
 	// quick_open.cpp's time_query asks each query this many times.
 	CLI_QUERY_RUNS = 25,
-	// The commits /audit reads in each repository when /commits: names none (app.cpp).
-	CLI_COMMITS_DEFAULT = 30,
 	CLI_MIB = 1024 * 1024,
 };
 
@@ -95,16 +91,6 @@ static bool cli_starts_with(const dd_string text, const char* prefix)
 	return text.len >= head.len && (head.len == 0 || memcmp(text.p, head.p, head.len) == 0);
 }
 
-static bool cli_contains(const dd_string text, const char* part)
-{
-	const dd_string want = dd_string_cstr(part);
-	for (size_t i = 0; i + want.len <= text.len; ++i)
-	{
-		if (memcmp(text.p + i, want.p, want.len) == 0) return true;
-	}
-	return false;
-}
-
 // The place of the first colon in text, or SIZE_MAX when there is none.
 static size_t cli_colon(const dd_string text)
 {
@@ -126,10 +112,8 @@ static dd_string cli_after_colon(const dd_string text)
 // that keep their case.
 static bool cli_names_console_mode(const dd_string word)
 {
-	static const char* const whole[] = {"/test",   "--test", "/projects", "--projects",  "/index",
-	                                    "--index", "/audit", "--audit",   "/audit-json", "--audit-json"};
-	static const char* const prefixes[] = {"/projects:", "--projects:", "/spell:",  "--spell:",     "/index:",
-	                                       "--index:",   "/audit:",     "--audit:", "/audit-json:", "--audit-json:"};
+	static const char* const whole[] = {"/test", "--test", "/projects", "--projects", "/index", "--index"};
+	static const char* const prefixes[] = {"/projects:", "--projects:", "/spell:", "--spell:", "/index:", "--index:"};
 	for (size_t i = 0; i < sizeof whole / sizeof whole[0]; ++i)
 	{
 		if (cli_icase_equal(word, whole[i])) return true;
@@ -146,23 +130,16 @@ static bool cli_is_self_test(const dd_string word)
 	return cli_icase_equal(word, "/test") || cli_icase_equal(word, "--test");
 }
 
-// /commits: and /since:, which only the audit modes read.
-static bool cli_names_audit_option(const dd_string word)
-{
-	return cli_starts_with(word, "/commits:") || cli_starts_with(word, "--commits:") ||
-	       cli_starts_with(word, "/since:") || cli_starts_with(word, "--since:");
-}
-
 // A word a path may be: not a switch, which starts with - or, where paths are Windows', with /.
 static bool cli_is_plain(const dd_string word)
 {
 	return !cli_starts_with(word, "-") && (!cli_starts_with(word, "/") || !rt_host_is_windows());
 }
 
-// The path a window opens on, by parse_command_line's rule: a word that is neither a mode, an option nor a switch.
+// The path a window opens on, by parse_command_line's rule: a word that is neither a mode nor a switch.
 static bool cli_is_path_word(const dd_string word)
 {
-	return word.len != 0 && !cli_names_console_mode(word) && !cli_names_audit_option(word) && cli_is_plain(word);
+	return word.len != 0 && !cli_names_console_mode(word) && cli_is_plain(word);
 }
 
 static bool cli_has_console_word(const dd_view_string args)
@@ -181,41 +158,6 @@ static bool cli_has_self_test_word(const dd_view_string args)
 		if (cli_is_self_test(args.p[i])) return true;
 	}
 	return false;
-}
-
-// core::to_int: a leading integer with an optional minus; zero when there is none, or when it does not fit an int.
-static int32_t cli_to_int(const dd_string text)
-{
-	size_t i = 0;
-	const bool negative = text.len > 0 && text.p[0] == '-';
-	if (negative) i = 1;
-	if (i >= text.len || text.p[i] < '0' || text.p[i] > '9') return 0;
-	int64_t value = 0;
-	for (; i < text.len && text.p[i] >= '0' && text.p[i] <= '9'; ++i)
-	{
-		value = value * 10 + (text.p[i] - '0');
-		if (value > (int64_t)INT32_MAX + 1) return 0;
-	}
-	if (negative) value = -value;
-	if (value > INT32_MAX || value < INT32_MIN) return 0;
-	return (int32_t)value;
-}
-
-rt_cli_audit_options rt_cli_audit_options_of(const dd_view_string args)
-{
-	rt_cli_audit_options options = {CLI_COMMITS_DEFAULT, dd_string_make(NULL, 0)};
-	for (size_t i = 1; i < args.len; ++i)
-	{
-		const dd_string word = args.p[i];
-		if (cli_starts_with(word, "/commits:") || cli_starts_with(word, "--commits:"))
-		{
-			const int32_t commits = cli_to_int(cli_after_colon(word));
-			if (commits > 0) options.commits = (size_t)commits;
-		}
-		if (cli_starts_with(word, "/since:") || cli_starts_with(word, "--since:"))
-			options.since = cli_after_colon(word);
-	}
-	return options;
 }
 
 // ---- Folders and paths ----
@@ -576,46 +518,6 @@ static int32_t cli_print_projects(const dd_string folder)
 	return code;
 }
 
-// /audit[:<folder>] and /audit-json: the review of the recent commits in the folder's repositories.
-static int32_t cli_print_audit(const dd_string folder, const rt_cli_audit_options options, const bool json)
-{
-	const char* mode = json ? "/audit-json" : "/audit";
-	cli_arenas_init();
-	const dd_arena_mark mark = dd_arena_save(&cli_arena);
-	int32_t code = 1;
-	dd_string root = {NULL, 0};
-	dd_status status = cli_folder_of(folder, &cli_arena, &root);
-	if (status == DD_OK) status = rt_workspace_scan(root);
-	if (status != DD_OK)
-	{
-		cli_report(mode, "the folder's repositories", status);
-	}
-	else
-	{
-		const rt_audit_options audit_options = {
-			.commits = (uint32_t)options.commits,
-			.since = options.since,
-		};
-		dd_string report = {NULL, 0};
-		status = rt_audit_run_with(&audit_options, json, &cli_arena, &report);
-		if (status == DD_OK)
-		{
-			cli_write(SYS_STREAM_OUT, report);
-			code = 0;
-		}
-		else if (status == DD_NOT_FOUND)
-		{
-			cli_write(SYS_STREAM_OUT, dd_string_cstr("git was not found on PATH.\n"));
-		}
-		else
-		{
-			cli_report(mode, "the audit", status);
-		}
-	}
-	dd_arena_restore(&cli_arena, mark);
-	return code;
-}
-
 // The timed runs of one quick-open query, written as quick_open's time_query writes its line.
 static bool cli_time_query(cli_text* out, const dd_string text, const rt_address_prefix prefix, uint32_t* query_number)
 {
@@ -719,7 +621,7 @@ static dd_status cli_sources(const dd_string root, const dd_block* files, const 
 	return DD_OK;
 }
 
-// The sample name's uses through the reverse index, and the narrowing of its text (find_references_fast).
+// The sample name's uses through the reverse index (find_references_fast).
 static bool cli_references(cli_text* out, const dd_string name, const dd_block* index, const dd_block* rindex,
                            const rt_source_view sources)
 {
@@ -745,21 +647,11 @@ static bool cli_references(cli_text* out, const dd_string name, const dd_block* 
 	cli_text_cstr(out, "Reverse-indexed references ('");
 	cli_text_str(out, name);
 	cli_text_fmt(out, "'): %zu matches across %zu sources in %.2f ms\n", refs.len, sources.len, cli_ms_since(start));
-	if (rindex != NULL && name.len >= 3)
-	{
-		const uint64_t narrow_start = sys_monotonic_ns();
-		rt_u32_view candidates = {NULL, 0};
-		const bool narrowed = rt_rindex_candidates_in(rindex, name, &cli_arena, &candidates);
-		cli_text_cstr(out, "Trigram narrowing ('");
-		cli_text_str(out, name);
-		cli_text_fmt(out, "'): %zu candidate files out of %zu in %.3f ms\n", narrowed ? candidates.len : sources.len,
-		             sources.len, cli_ms_since(narrow_start));
-	}
 	return true;
 }
 
 // The table of /index (quick_open.cpp's run_benchmark): the folder's listing and quick-open catalog, the C/C++ index,
-// the reverse index, the queries over them and the Explore model. False when a step failed, which is reported.
+// the reverse index and the queries over them. False when a step failed, which is reported.
 static bool cli_index_table(const dd_string root, cli_text* out, const dd_block** reverse)
 {
 	cli_text_cstr(out, "Folder: ");
@@ -858,15 +750,13 @@ static bool cli_index_table(const dd_string root, cli_text* out, const dd_block*
 	size_t declarations = 0;
 	(void)rt_index_symbols_in(index, &declarations);
 	const size_t idents = rt_rindex_ident_count_in(rindex);
-	const size_t trigrams = rt_rindex_trigram_count_in(rindex);
 	const double source_mb = (double)total_bytes / CLI_MIB;
 	const double index_mb_per_s = index_job_ms > 0.0 ? source_mb * 1000.0 / index_job_ms : 0.0;
 	cli_text_fmt(out,
 	             "Code index: %zu declarations in %zu sources (%.1f MB), total %.0f ms [index %.0f ms (%.0f MB/s), "
-	             "reverse %.0f ms]; symbol CSR %" PRIu64 " KB; reverse index: %zu idents, %zu trigrams (%" PRIu64
-	             " KB)\n",
+	             "reverse %.0f ms]; symbol CSR %" PRIu64 " KB; reverse index: %zu idents (%" PRIu64 " KB)\n",
 	             declarations, sources.len, source_mb, index_job_ms + reverse_ms, index_job_ms, index_mb_per_s,
-	             reverse_ms, cli_block_kb(index), idents, trigrams, cli_block_kb(rindex));
+	             reverse_ms, cli_block_kb(index), idents, cli_block_kb(rindex));
 	cli_text_fmt(out, "Working set with the C/C++ index, reverse index and catalogs: %" PRId64 " MB\n",
 	             cli_working_set() / CLI_MIB);
 
@@ -884,16 +774,6 @@ static bool cli_index_table(const dd_string root, cli_text* out, const dd_block*
 	                                           : dd_string_make(NULL, 0);
 	if (sample.len != 0 && !cli_references(out, sample, index, rindex, sources)) return false;
 
-	const uint64_t explore_start = sys_monotonic_ns();
-	if (!cli_job("/index", "the Explore model", rt_explore_build(), RT_JOB_EXPLORE, rt_explore_job_done)) return false;
-	const double explore_ms = cli_ms_since(explore_start);
-	rt_explore_counts explore_counts;
-	(void)rt_explore_counts_of(rt_explore_model(), &explore_counts);
-	cli_text_fmt(out,
-	             "Explore model: %zu files, %zu include edges, %zu hotspots built in %.1f ms; treemap (%zu tiles) in "
-	             "%.2f ms\n",
-	             explore_counts.files, explore_counts.include_edges, explore_counts.hotspots, explore_ms,
-	             explore_counts.tiles, explore_counts.treemap_ms);
 	return true;
 }
 
@@ -929,18 +809,12 @@ static int32_t cli_run_index(const dd_string folder)
 	return code;
 }
 
-// The console modes, as run_console_mode reads the words: the first word that names a mode answers it, and the audit
-// reads its folder from the word that names it.
+// The console modes, as run_console_mode reads the words: the first word that names a mode answers it.
 static int32_t cli_run_words(const dd_view_string args)
 {
-	const rt_cli_audit_options audit = rt_cli_audit_options_of(args);
 	for (size_t i = 1; i < args.len; ++i)
 	{
 		const dd_string word = args.p[i];
-		if (cli_starts_with(word, "/audit") || cli_starts_with(word, "--audit"))
-		{
-			return cli_print_audit(cli_after_colon(word), audit, cli_contains(word, "audit-json"));
-		}
 		if (cli_icase_equal(word, "/test") || cli_icase_equal(word, "--test")) return cli_run_tests();
 		if (cli_icase_equal(word, "/projects") || cli_icase_equal(word, "--projects"))
 			return cli_print_projects(dd_string_make(NULL, 0));

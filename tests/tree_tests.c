@@ -62,8 +62,6 @@ static bool listing_set(rt_test_run* run)
 	t->cursor = 0;
 	t->expanded_count = 0;
 	t->asking = false;
-	rt_state()->sidebar.filter_category = RT_CODE_COUNT;
-	rt_state()->sidebar.filter_day = 0;
 	return true;
 }
 
@@ -194,31 +192,6 @@ static void should_restore_open_folders_only_in_the_saved_workspace(rt_test_run*
 	listing_clear();
 }
 
-static void should_show_only_what_a_category_filter_matches_and_the_folders_holding_it(rt_test_run* run)
-{
-	if (!listing_set(run)) return;
-	rt_state()->sidebar.filter_category = RT_CODE_CPP_SOURCE;
-	rt_test_expect_equal_size(run, 4, rows_now(), dd_string_cstr("the C++ sources, with the folders that hold them"));
-	rt_test_expect_true(run, row_is(0, dd_string_cstr("docs"), 0, true), dd_string_cstr("docs holds c.cpp"));
-	rt_test_expect_true(run, row_is(1, dd_string_cstr("sub"), 1, true), dd_string_cstr("sub holds c.cpp"));
-	rt_test_expect_true(run, row_is(2, dd_string_cstr("c.cpp"), 2, false), dd_string_cstr("c.cpp is shown below sub"));
-	rt_test_expect_true(run, row_is(3, dd_string_cstr("main.cpp"), 0, false),
-	                    dd_string_cstr("main.cpp is shown at the top"));
-	listing_clear();
-}
-
-static void should_show_only_the_files_modified_on_the_filtered_day(rt_test_run* run)
-{
-	if (!listing_set(run)) return;
-	const int32_t day = rt_code_ticks_to_day(TREE_TEST_DAY_TICKS);
-	rt_test_expect_true(run, day != 0, dd_string_cstr("the day of main.cpp is a day"));
-	rt_state()->sidebar.filter_day = day;
-	rt_test_expect_equal_size(run, 1, rows_now(), dd_string_cstr("one day shows main.cpp and no folder"));
-	rt_test_expect_true(run, row_is(0, dd_string_cstr("main.cpp"), 0, false),
-	                    dd_string_cstr("main.cpp is the day's file"));
-	listing_clear();
-}
-
 static void should_move_the_cursor_on_select_without_opening_folders(rt_test_run* run)
 {
 	if (!listing_set(run)) return;
@@ -323,10 +296,6 @@ static void should_mark_project_folders_without_duplicating_the_hierarchy(rt_tes
 
 		rt_tree_collapse_all();
 		DD_EXPECT_EQ_U64(t, 5, rows_now());
-		app->sidebar.filter_category = RT_CODE_CPP_SOURCE;
-		DD_EXPECT_EQ_U64(t, 5, rows_now());
-		DD_EXPECT(t, row_is(3, dd_string_cstr("c.cpp"), 3, false));
-		app->sidebar.filter_category = RT_CODE_COUNT;
 
 		rt_tree_select_path(root);
 		send_expand(project_root, false);
@@ -444,14 +413,6 @@ static void should_show_the_entries_of_an_open_folder_at_their_depth_case(dd_tes
 {
 	rt_test_case(t, should_show_the_entries_of_an_open_folder_at_their_depth);
 }
-static void should_show_only_what_a_category_filter_matches_and_the_folders_holding_it_case(dd_test* t)
-{
-	rt_test_case(t, should_show_only_what_a_category_filter_matches_and_the_folders_holding_it);
-}
-static void should_show_only_the_files_modified_on_the_filtered_day_case(dd_test* t)
-{
-	rt_test_case(t, should_show_only_the_files_modified_on_the_filtered_day);
-}
 static void should_move_the_cursor_on_select_without_opening_folders_case(dd_test* t)
 {
 	rt_test_case(t, should_move_the_cursor_on_select_without_opening_folders);
@@ -498,10 +459,6 @@ static const dd_test_case cases[] = {
      should_list_the_top_level_and_hide_the_entries_of_a_shut_folder_case},
 	{"should_show_the_entries_of_an_open_folder_at_their_depth",
      should_show_the_entries_of_an_open_folder_at_their_depth_case},
-	{"should_show_only_what_a_category_filter_matches_and_the_folders_holding_it",
-     should_show_only_what_a_category_filter_matches_and_the_folders_holding_it_case},
-	{"should_show_only_the_files_modified_on_the_filtered_day",
-     should_show_only_the_files_modified_on_the_filtered_day_case},
 	{"should_move_the_cursor_on_select_without_opening_folders",
      should_move_the_cursor_on_select_without_opening_folders_case},
 	{"should_collapse_every_open_folder", should_collapse_every_open_folder_case},

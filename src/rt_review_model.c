@@ -5,13 +5,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Owner: WP9. The review model (review_model.cpp): candidates to entries, the signals and the dependencies each entry carries,
-// the priority and the order, the packed RREV and RCKP blocks, and the prompt. Pure over the job's scratch and the blocks; the
-// module (rt_review.c) owns the state and the jobs.
+// Purpose: the review model: candidates to entries in path order, each with the lines it added and removed, the packed RREV and
+// RCKP blocks, and the prompt. Pure over the job's scratch and the blocks; the module (rt_review.c) owns the state and the jobs.
 
 #include "rt_review_model.h"
 
+#include "rt_diff.h"
+
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -185,253 +187,70 @@ dd_string rev_path_key(dd_arena* arena, dd_string path)
 	return ld_string_make(key, path.len);
 }
 
-dd_string rev_dependency_key(dd_arena* arena, rt_deps_ecosystem eco, dd_string name)
-{
-	const dd_string eco_name = rt_deps_ecosystem_name(eco);
-	const size_t len = eco_name.len + 1 + name.len;
-	uint8_t* key = (uint8_t*)dd_arena_alloc_uninit(arena, len, 1);
-	if (key == NULL)
-	{
-		return (dd_string){0};
-	}
-	memcpy(key, eco_name.p, eco_name.len);
-	key[eco_name.len] = ':';
-	if (name.len > 0)
-	{
-		memcpy(key + eco_name.len + 1, name.p, name.len);
-	}
-	for (size_t i = 0; i < len; ++i)
-	{
-		key[i] = rev_lower(key[i]);
-	}
-	return ld_string_make(key, len);
-}
-
-// ---------------------------------------------------------------------------------------------------------------------------
-// Signals, entries and their order
-
-static bool rev_signal_before(const rt_signal* a, const rt_signal* b)
-{
-	if (a->level != b->level)
-	{
-		return a->level > b->level;
-	}
-	return a->line < b->line;
-}
-
-// Stable: an element moves only past one it is strictly before.
-static void rev_sort_signals(rt_signal* s, size_t n)
-{
-	for (size_t i = 1; i < n; ++i)
-	{
-		const rt_signal x = s[i];
-		size_t j = i;
-		while (j > 0 && rev_signal_before(&x, &s[j - 1]))
-		{
-			s[j] = s[j - 1];
-			--j;
-		}
-		s[j] = x;
-	}
-}
-
-static bool rev_entry_before(const rev_entry* a, const rev_entry* b)
-{
-	if (a->priority != b->priority)
-	{
-		return a->priority > b->priority;
-	}
-	const size_t n = a->rel_path.len < b->rel_path.len ? a->rel_path.len : b->rel_path.len;
-	const int32_t c = n == 0 ? 0 : memcmp(a->rel_path.p, b->rel_path.p, n);
-	return c != 0 ? c < 0 : a->rel_path.len < b->rel_path.len;
-}
-
-static void rev_sort_entries(rev_entry* e, size_t n)
-{
-	for (size_t i = 1; i < n; ++i)
-	{
-		const rev_entry x = e[i];
-		size_t j = i;
-		while (j > 0 && rev_entry_before(&x, &e[j - 1]))
-		{
-			e[j] = e[j - 1];
-			--j;
-		}
-		e[j] = x;
-	}
-}
-
-// review_model.cpp's finish_entry: the counts, the worst level and what needs eyes first.
-static void rev_finish_entry(rev_entry* e)
-{
-	e->warnings = 0;
-	e->cautions = 0;
-	e->worst = RT_SIGNAL_INFO;
-	for (size_t i = 0; i < e->signal_count; ++i)
-	{
-		const rt_signal_level level = e->signals[i].level;
-		if (level == RT_SIGNAL_WARNING)
-		{
-			e->warnings += 1;
-		}
-		else if (level == RT_SIGNAL_CAUTION)
-		{
-			e->cautions += 1;
-		}
-		if (level > e->worst)
-		{
-			e->worst = level;
-		}
-	}
-	const int32_t changed = e->added_lines + e->removed_lines;
-	const int32_t rise = e->complexity_delta > 0 ? e->complexity_delta : 0;
-	const int32_t size_part = changed / 4 < 300 ? changed / 4 : 300;
-	e->priority = e->warnings * 1000 + e->cautions * 300 + rise * 30 + size_part + (e->is_code ? 50 : 0) +
-	              (e->is_test && changed > 0 ? 20 : 0);
-}
-
-// ---------------------------------------------------------------------------------------------------------------------------
-// Dependencies
-
-static const rt_review_verdict* rev_find_verdict(const rt_review_verdict* list, size_t count, dd_string key)
-{
-	for (size_t i = 0; i < count; ++i)
-	{
-		if (list[i].found && rev_equal(list[i].key, key))
-		{
-			return &list[i];
-		}
-	}
-	return NULL;
-}
-
-// review_model.cpp's dependency_signal: a dependency's finding, from its registry's answer when one is cached.
-static dd_status rev_dep_signal(const rt_dependency* d, const rt_dep_verdict* v, int32_t today, dd_arena* arena,
-                                rt_signal* out)
-{
-	const dd_string where = rt_deps_ecosystem_name(d->ecosystem);
-	rev_text ev;
-	rev_text_begin(&ev, arena);
-	rev_text_add(&ev, d->name);
-	if (d->version.len > 0)
-	{
-		rev_text_cstr(&ev, " ");
-		rev_text_add(&ev, d->version);
-	}
-	dd_string evidence;
-	if (rev_text_end(&ev, &evidence) != DD_OK)
-	{
-		return DD_NO_MEMORY;
-	}
-
-	rt_signal s;
-	memset(&s, 0, sizeof s);
-	s.line = d->line;
-	s.other_line = -1;
-	s.symbol = d->name;
-	s.evidence = evidence;
-	rev_text m;
-	rev_text_begin(&m, arena);
-	const bool checked = v != NULL && v->checked;
-	if (checked && !v->exists)
-	{
-		s.kind = RT_SIG_DEPENDENCY_UNVERIFIED;
-		s.level = RT_SIGNAL_WARNING;
-		rev_text_add(&m, d->name);
-		rev_text_cstr(&m, " is not on ");
-		rev_text_add(&m, where);
-		rev_text_cstr(&m, ": a name that may have been invented");
-	}
-	else if (checked && rt_deps_very_new(v, (uint32_t)today))
-	{
-		s.kind = RT_SIG_DEPENDENCY_UNVERIFIED;
-		s.level = RT_SIGNAL_WARNING;
-		rev_text_add(&m, d->name);
-		rev_text_cstr(&m, " was first published on ");
-		rev_text_add(&m, where);
-		rev_text_cstr(&m, " ");
-		rev_text_int(&m, (int64_t)today - (int64_t)v->created_day);
-		rev_text_cstr(&m, " days ago");
-	}
-	else if (checked && rt_deps_little_used(v))
-	{
-		s.kind = RT_SIG_DEPENDENCY_UNVERIFIED;
-		s.level = RT_SIGNAL_CAUTION;
-		rev_text_add(&m, d->name);
-		rev_text_cstr(&m, " is little used on ");
-		rev_text_add(&m, where);
-		rev_text_cstr(&m, ": ");
-		rev_text_int(&m, v->downloads);
-		rev_text_cstr(&m, " downloads");
-	}
-	else
-	{
-		s.kind = RT_SIG_DEPENDENCY_ADDED;
-		s.level = RT_SIGNAL_INFO;
-		if (checked)
-		{
-			rev_text_cstr(&m, "adds ");
-			rev_text_add(&m, evidence);
-			rev_text_cstr(&m, " from ");
-			rev_text_add(&m, where);
-		}
-		else if (rt_deps_can_check_online(d->ecosystem))
-		{
-			rev_text_cstr(&m, "adds ");
-			rev_text_add(&m, evidence);
-			rev_text_cstr(&m, " from ");
-			rev_text_add(&m, where);
-			rev_text_cstr(&m, ", not checked online");
-		}
-		else
-		{
-			rev_text_cstr(&m, "adds ");
-			rev_text_add(&m, evidence);
-			rev_text_cstr(&m, " (");
-			rev_text_add(&m, where);
-			rev_text_cstr(&m, ")");
-		}
-	}
-	if (rev_text_end(&m, &s.message) != DD_OK)
-	{
-		return DD_NO_MEMORY;
-	}
-	*out = s;
-	return DD_OK;
-}
-
 // ---------------------------------------------------------------------------------------------------------------------------
 // The model
 
-dd_status rev_model_build(const rev_build_args* a, dd_arena* scratch, rev_model* out)
+static int rev_by_rel_path(const void* a, const void* b)
+{
+	const dd_string x = ((const rev_entry*)a)->rel_path;
+	const dd_string y = ((const rev_entry*)b)->rel_path;
+	const size_t n = x.len < y.len ? x.len : y.len;
+	const int c = n == 0 ? 0 : memcmp(x.p, y.p, n);
+	if (c != 0) return c;
+	return x.len == y.len ? 0 : x.len < y.len ? -1 : 1;
+}
+
+// The lines an entry's change added and removed. The added lines' runs are copied to scratch; the diff itself is work's,
+// restored before the return.
+static dd_status rev_count_lines(rev_entry* e, dd_string before, dd_string after, dd_arena* work, dd_arena* scratch)
+{
+	const dd_arena_mark mark = dd_arena_save(work);
+	rt_diff_edits edits = {0};
+	const dd_status st = rt_diff_lines(work, before, after, &edits);
+	if (st != DD_OK) return st;
+
+	size_t runs = 0;
+	for (size_t i = 0; i < edits.len; ++i)
+	{
+		if (edits.p[i].kind == RT_DIFF_REMOVED) e->removed_lines += 1;
+		if (edits.p[i].kind != RT_DIFF_ADDED) continue;
+		e->added_lines += 1;
+		if (i == 0 || edits.p[i - 1].kind != RT_DIFF_ADDED) runs += 1;
+	}
+	rt_line_range* ranges = runs == 0 ? NULL : dd_arena_array(scratch, runs, sizeof *ranges, _Alignof(rt_line_range));
+	if (runs != 0 && ranges == NULL) return DD_NO_MEMORY;
+	size_t at = 0;
+	for (size_t i = 0; i < edits.len; ++i)
+	{
+		if (edits.p[i].kind != RT_DIFF_ADDED) continue;
+		const int32_t line = edits.p[i].after;
+		if (i == 0 || edits.p[i - 1].kind != RT_DIFF_ADDED) ranges[at++] = (rt_line_range){line, line};
+		else ranges[at - 1].last = line;
+	}
+	e->added_ranges.p = ranges;
+	e->added_ranges.len = runs;
+	dd_arena_restore(work, mark);
+	return DD_OK;
+}
+
+dd_status rev_model_build(const rt_review_candidate* candidates, size_t count, dd_arena* scratch, rev_model* out)
 {
 	memset(out, 0, sizeof *out);
-	const size_t n = a->candidate_count;
-	rev_entry* entries = n == 0 ? NULL : (rev_entry*)dd_arena_array(scratch, n, sizeof *entries, _Alignof(rev_entry));
-	rt_signal_input* inputs = n == 0 ? NULL
-	                                 : (rt_signal_input*)dd_arena_array(scratch, n, sizeof *inputs,
-	                                                                    _Alignof(rt_signal_input));
-	size_t* text_entry = n == 0 ? NULL : (size_t*)dd_arena_array(scratch, n, sizeof *text_entry, _Alignof(size_t));
-	if (n != 0 && (entries == NULL || inputs == NULL || text_entry == NULL))
-	{
-		return DD_NO_MEMORY;
-	}
+	if (count == 0) return DD_OK;
+	rev_entry* entries = dd_arena_array(scratch, count, sizeof *entries, _Alignof(rev_entry));
+	if (entries == NULL) return DD_NO_MEMORY;
 
-	// Each candidate with a change becomes an entry; the text ones are the analysis's inputs
+	dd_arena work;
+	dd_arena_init_growable(&work, rt_alloc(), (size_t)64 * 1024);
+	dd_status st = DD_OK;
 	size_t m = 0;
-	size_t texts = 0;
-	for (size_t i = 0; i < n; ++i)
+	for (size_t i = 0; st == DD_OK && i < count; ++i)
 	{
-		const rt_review_candidate* c = &a->candidates[i];
-		if (!c->too_large && !c->has_baseline && !c->has_current)
-		{
-			continue;
-		}
-		if (!c->too_large && c->has_baseline && c->has_current && rev_equal(c->baseline, c->current))
-		{
-			continue;
-		}
-		rev_entry* e = &entries[m];
+		const rt_review_candidate* c = &candidates[i];
+		if (!c->too_large && !c->has_baseline && !c->has_current) continue;
+		if (!c->too_large && c->has_baseline && c->has_current && rev_equal(c->baseline, c->current)) continue;
+
+		rev_entry* e = &entries[m++];
 		memset(e, 0, sizeof *e);
 		e->path = c->path;
 		e->rel_path = c->rel_path;
@@ -445,125 +264,18 @@ dd_status rev_model_build(const rev_build_args* a, dd_arena* scratch, rev_model*
 		e->is_binary = c->too_large || (c->has_baseline && rev_is_binary(c->baseline)) ||
 		               (c->has_current && rev_is_binary(c->current));
 		e->text_hash = c->has_current ? rev_hash_text(c->current) : 0;
-		if (!e->is_binary)
-		{
-			rt_signal_input* in = &inputs[texts];
-			memset(in, 0, sizeof *in);
-			in->path = c->rel_path;
-			in->baseline = c->has_baseline ? c->baseline : (dd_string){0};
-			in->current = c->has_current ? c->current : (dd_string){0};
-			in->is_new = e->is_new;
-			in->is_deleted = e->is_deleted;
-			in->is_test = e->is_test;
-			in->is_vendored = rt_code_is_generated_or_vendored(c->rel_path) ||
-			                  rt_signals_looks_generated(e->is_deleted ? in->baseline : in->current);
-			text_entry[texts] = m;
-			texts += 1;
-		}
-		m += 1;
+		if (e->is_binary) continue;
+		st = rev_count_lines(e, c->has_baseline ? c->baseline : (dd_string){0},
+		                     c->has_current ? c->current : (dd_string){0}, &work, scratch);
+		out->added += e->added_lines;
+		out->removed += e->removed_lines;
 	}
+	dd_arena_free(&work);
+	if (st != DD_OK) return st;
 
-	// Each text is analysed alone and then as a change, once
-	rt_file_report* reports = texts == 0 ? NULL
-	                                     : (rt_file_report*)dd_arena_array(scratch, texts, sizeof *reports,
-	                                                                       _Alignof(rt_file_report));
-	if (texts != 0 && reports == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
-	dd_status st = rt_signals_analyse_change(inputs, texts, a->queries, a->limits, scratch, a->work, reports);
-	if (st != DD_OK)
-	{
-		return st;
-	}
-
-	// What each entry carries: the analysis's signals, the dependencies a manifest adds and their findings
-	size_t k = 0;
-	for (size_t i = 0; i < m; ++i)
-	{
-		rev_entry* e = &entries[i];
-		rt_file_report none;
-		memset(&none, 0, sizeof none);
-		const rt_file_report* r = &none;
-		const rt_signal_input* in = NULL;
-		if (!e->is_binary)
-		{
-			r = &reports[k];
-			in = &inputs[k];
-			k += 1;
-		}
-		e->added_lines = r->added_lines;
-		e->added_ranges = r->added_ranges;
-		e->removed_lines = r->removed_lines;
-		e->complexity_delta = r->complexity_delta;
-		e->functions = r->functions.p;
-		e->function_count = r->functions.len;
-
-		const rt_dependency* deps = NULL;
-		size_t dep_count = 0;
-		if (in != NULL && rt_deps_is_manifest(rev_name_of(e->rel_path)))
-		{
-			st = rt_deps_added(rev_name_of(e->rel_path), in->baseline, in->current, scratch, &deps, &dep_count);
-			if (st != DD_OK)
-			{
-				return st;
-			}
-		}
-
-		const size_t sc = r->signals.len;
-		rt_signal* sigs = sc + dep_count == 0
-		                      ? NULL
-		                      : (rt_signal*)dd_arena_array(scratch, sc + dep_count, sizeof *sigs, _Alignof(rt_signal));
-		rev_dep* rdeps = dep_count == 0
-		                     ? NULL
-		                     : (rev_dep*)dd_arena_array(scratch, dep_count, sizeof *rdeps, _Alignof(rev_dep));
-		if ((sc + dep_count != 0 && sigs == NULL) || (dep_count != 0 && rdeps == NULL))
-		{
-			return DD_NO_MEMORY;
-		}
-		if (sc > 0)
-		{
-			memcpy(sigs, r->signals.p, sc * sizeof *sigs);
-		}
-		for (size_t d = 0; d < dep_count; ++d)
-		{
-			const rt_dependency* dep = &deps[d];
-			rev_dep* rd = &rdeps[d];
-			rd->eco = dep->ecosystem;
-			rd->name = dep->name;
-			rd->version = dep->version;
-			rd->line = dep->line;
-			rd->key = rev_dependency_key(scratch, dep->ecosystem, dep->name);
-			const rt_review_verdict* v = rev_find_verdict(a->verdicts, a->verdict_count, rd->key);
-			rd->has_verdict = v != NULL;
-			st = rev_dep_signal(dep, v != NULL ? &v->verdict : NULL, a->today, scratch, &sigs[sc + d]);
-			if (st != DD_OK)
-			{
-				return st;
-			}
-		}
-		if (dep_count > 0)
-		{
-			rev_sort_signals(sigs, sc + dep_count);
-		}
-		e->signals = sigs;
-		e->signal_count = sc + dep_count;
-		e->deps = rdeps;
-		e->dep_count = dep_count;
-		rev_finish_entry(e);
-	}
-
-	rev_sort_entries(entries, m);
+	qsort(entries, m, sizeof *entries, rev_by_rel_path);
 	out->entries = entries;
 	out->count = m;
-	for (size_t i = 0; i < m; ++i)
-	{
-		out->added += entries[i].added_lines;
-		out->removed += entries[i].removed_lines;
-		out->complexity_delta += entries[i].complexity_delta;
-		out->warnings += entries[i].warnings;
-		out->cautions += entries[i].cautions;
-	}
 	return DD_OK;
 }
 
@@ -573,9 +285,6 @@ dd_status rev_model_build(const rev_build_args* a, dd_arena* scratch, rev_model*
 typedef struct rev_draft
 {
 	const rev_model* model;
-	size_t signal_total;
-	size_t function_total;
-	size_t dep_total;
 	const uint32_t* by_path;
 } rev_draft;
 
@@ -585,20 +294,10 @@ static void rev_layout(dd_packer* p, const void* draft_v)
 	const rev_model* m = d->model;
 	const dd_ref head_ref = dd_pack_space(p, sizeof(rev_header), 8);
 	const dd_span entries_ref = dd_pack_array(p, m->count, sizeof(rev_entry_rec), _Alignof(rev_entry_rec));
-	const dd_span signals_ref = dd_pack_array(p, d->signal_total, sizeof(rev_signal_rec), _Alignof(rev_signal_rec));
-	const dd_span functions_ref = dd_pack_array(p, d->function_total, sizeof(rev_function_rec),
-	                                            _Alignof(rev_function_rec));
-	const dd_span deps_ref = dd_pack_array(p, d->dep_total, sizeof(rev_dep_rec), _Alignof(rev_dep_rec));
 	const dd_span by_path_ref = dd_pack_array(p, m->count, sizeof(uint32_t), _Alignof(uint32_t));
 	rev_header* h = (rev_header*)dd_packer_at(p, head_ref);
 	rev_entry_rec* entries = (rev_entry_rec*)dd_packer_records(p, entries_ref);
-	rev_signal_rec* signals = (rev_signal_rec*)dd_packer_records(p, signals_ref);
-	rev_function_rec* functions = (rev_function_rec*)dd_packer_records(p, functions_ref);
-	rev_dep_rec* deps = (rev_dep_rec*)dd_packer_records(p, deps_ref);
 	uint32_t* by_path = (uint32_t*)dd_packer_records(p, by_path_ref);
-	uint32_t signal_at = 0;
-	uint32_t function_at = 0;
-	uint32_t dep_at = 0;
 
 	for (size_t i = 0; i < m->count; ++i)
 	{
@@ -620,104 +319,22 @@ static void rev_layout(dd_packer* p, const void* draft_v)
 		          (e->is_binary ? RT_REV_FLAG_BINARY : 0) | (e->is_new ? RT_REV_FLAG_NEW : 0) |
 		          (e->is_deleted ? RT_REV_FLAG_DELETED : 0);
 		r.text_hash = e->text_hash;
-		r.priority = e->priority;
-		r.worst = (int32_t)e->worst;
-		r.warnings = e->warnings;
-		r.cautions = e->cautions;
 		r.added_lines = e->added_lines;
 		r.removed_lines = e->removed_lines;
-		r.complexity_delta = e->complexity_delta;
-		r.signal_first = signal_at;
-		r.signal_count = (uint32_t)e->signal_count;
-		r.function_first = function_at;
-		r.function_count = (uint32_t)e->function_count;
-		r.dep_first = dep_at;
-		r.dep_count = (uint32_t)e->dep_count;
 		if (entries != NULL)
 		{
 			entries[i] = r;
 		}
-
-		for (size_t s = 0; s < e->signal_count; ++s)
-		{
-			const rt_signal* sig = &e->signals[s];
-			rev_signal_rec sr;
-			memset(&sr, 0, sizeof sr);
-			sr.kind = (int32_t)sig->kind;
-			sr.level = (int32_t)sig->level;
-			sr.line = sig->line;
-			sr.other_line = sig->other_line;
-			sr.symbol = dd_pack_string(p, sig->symbol);
-			sr.message = dd_pack_string(p, sig->message);
-			sr.evidence = dd_pack_string(p, sig->evidence);
-			sr.other_path = dd_pack_string(p, sig->other_path);
-			if (signals != NULL)
-			{
-				signals[signal_at] = sr;
-			}
-			signal_at += 1;
-		}
-		for (size_t f = 0; f < e->function_count; ++f)
-		{
-			const rt_function_change* fc = &e->functions[f];
-			rev_function_rec fr;
-			memset(&fr, 0, sizeof fr);
-			fr.name = dd_pack_string(p, fc->name);
-			fr.scope = dd_pack_string(p, fc->scope);
-			fr.line = fc->line;
-			fr.end_line = fc->end_line;
-			fr.old_complexity = fc->old_complexity;
-			fr.new_complexity = fc->new_complexity;
-			fr.old_nesting = fc->old_nesting;
-			fr.new_nesting = fc->new_nesting;
-			fr.old_lines = fc->old_lines;
-			fr.new_lines = fc->new_lines;
-			if (functions != NULL)
-			{
-				functions[function_at] = fr;
-			}
-			function_at += 1;
-		}
-		for (size_t j = 0; j < e->dep_count; ++j)
-		{
-			const rev_dep* dep = &e->deps[j];
-			rev_dep_rec dr;
-			memset(&dr, 0, sizeof dr);
-			dr.key = dd_pack_string(p, dep->key);
-			dr.name = dd_pack_string(p, dep->name);
-			dr.version = dd_pack_string(p, dep->version);
-			dr.ecosystem = (int32_t)dep->eco;
-			dr.line = dep->line;
-			dr.has_verdict = dep->has_verdict ? 1u : 0u;
-			if (deps != NULL)
-			{
-				deps[dep_at] = dr;
-			}
-			dep_at += 1;
-		}
 	}
-	for (size_t k = 0; by_path != NULL && k < m->count; ++k)
-	{
-		by_path[k] = d->by_path[k];
-	}
+	if (by_path != NULL && m->count != 0) memcpy(by_path, d->by_path, m->count * sizeof *by_path);
 	if (h != NULL)
 	{
 		h->entries = entries_ref;
-		h->signals = signals_ref;
-		h->functions = functions_ref;
-		h->deps = deps_ref;
 		h->by_path = by_path_ref;
-		h->entry_count = (uint32_t)m->count;
-		h->signal_count = signal_at;
-		h->function_count = function_at;
-		h->dep_count = dep_at;
 		h->checkpoint_time = m->checkpoint_time;
 		h->since_checkpoint = m->since_checkpoint ? 1u : 0u;
 		h->added = m->added;
 		h->removed = m->removed;
-		h->complexity_delta = m->complexity_delta;
-		h->warnings = m->warnings;
-		h->cautions = m->cautions;
 	}
 }
 
@@ -727,12 +344,6 @@ dd_status rev_model_pack(const rev_model* model, dd_arena* scratch, const dd_blo
 	rev_draft d;
 	memset(&d, 0, sizeof d);
 	d.model = model;
-	for (size_t i = 0; i < model->count; ++i)
-	{
-		d.signal_total += model->entries[i].signal_count;
-		d.function_total += model->entries[i].function_count;
-		d.dep_total += model->entries[i].dep_count;
-	}
 	// The lookup by path: the entries' indices sorted by key, then by index, so the first of equal keys is the one a model keeps
 	uint32_t* order = model->count == 0 ? NULL : (uint32_t*)dd_arena_array(scratch, model->count, sizeof *order, 4);
 	if (model->count != 0 && order == NULL)
@@ -775,41 +386,6 @@ const rev_entry_rec* rev_entries_of(const dd_block* model, size_t* count)
 	                                            count);
 }
 
-const rev_signal_rec* rev_signals_of(const dd_block* model, size_t* count)
-{
-	*count = 0;
-	if (model == NULL)
-	{
-		return NULL;
-	}
-	const rev_header* h = (const rev_header*)model;
-	return (const rev_signal_rec*)dd_block_array(model, h->signals, sizeof(rev_signal_rec), _Alignof(rev_signal_rec),
-	                                             count);
-}
-
-const rev_function_rec* rev_functions_of(const dd_block* model, size_t* count)
-{
-	*count = 0;
-	if (model == NULL)
-	{
-		return NULL;
-	}
-	const rev_header* h = (const rev_header*)model;
-	return (const rev_function_rec*)dd_block_array(model, h->functions, sizeof(rev_function_rec),
-	                                               _Alignof(rev_function_rec), count);
-}
-
-const rev_dep_rec* rev_deps_of(const dd_block* model, size_t* count)
-{
-	*count = 0;
-	if (model == NULL)
-	{
-		return NULL;
-	}
-	const rev_header* h = (const rev_header*)model;
-	return (const rev_dep_rec*)dd_block_array(model, h->deps, sizeof(rev_dep_rec), _Alignof(rev_dep_rec), count);
-}
-
 const uint32_t* rev_by_path_of(const dd_block* model, size_t* count)
 {
 	*count = 0;
@@ -822,34 +398,9 @@ const uint32_t* rev_by_path_of(const dd_block* model, size_t* count)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// The prompt (review_model.cpp's make_prompt)
+// The prompt
 
-static const size_t rev_prompt_findings_max = 60;
-
-// The findings to write, in order: warnings then cautions, each in model order, those in files not marked reviewed.
-static size_t rev_count_findings(const rev_entry_rec* entries, size_t entry_count, const bool* reviewed,
-                                 const rev_signal_rec* signals, rt_signal_level level)
-{
-	size_t total = 0;
-	for (size_t i = 0; i < entry_count; ++i)
-	{
-		if (reviewed != NULL && reviewed[i])
-		{
-			continue;
-		}
-		for (size_t s = 0; s < entries[i].signal_count; ++s)
-		{
-			if (signals[entries[i].signal_first + s].level == (int32_t)level)
-			{
-				total += 1;
-			}
-		}
-	}
-	return total;
-}
-
-dd_status rev_prompt_write(const dd_block* model, const rt_note* notes, size_t note_count, dd_string baseline,
-                           const bool* reviewed, dd_arena* arena, dd_string* out)
+dd_status rev_prompt_write(const rt_note* notes, size_t note_count, dd_string baseline, dd_arena* arena, dd_string* out)
 {
 	rev_text t;
 	rev_text_begin(&t, arena);
@@ -888,67 +439,7 @@ dd_status rev_prompt_write(const dd_block* model, const rt_note* notes, size_t n
 		rev_text_cstr(&t, "\n");
 	}
 
-	size_t entry_count = 0;
-	const rev_entry_rec* entries = rev_entries_of(model, &entry_count);
-	size_t signal_count = 0;
-	const rev_signal_rec* signals = rev_signals_of(model, &signal_count);
-	(void)signal_count;
-	const size_t total = rev_count_findings(entries, entry_count, reviewed, signals, RT_SIGNAL_WARNING) +
-	                     rev_count_findings(entries, entry_count, reviewed, signals, RT_SIGNAL_CAUTION);
-	if (total > 0)
-	{
-		rev_text_cstr(&t, note_count == 0 ? "Please look at what an automated review found:\n\n"
-		                                  : "An automated review also found:\n\n");
-		size_t written = 0;
-		const rt_signal_level levels[2] = {RT_SIGNAL_WARNING, RT_SIGNAL_CAUTION};
-		for (size_t pass = 0; pass < 2; ++pass)
-		{
-			for (size_t i = 0; i < entry_count; ++i)
-			{
-				if (reviewed != NULL && reviewed[i])
-				{
-					continue;
-				}
-				const rev_entry_rec* e = &entries[i];
-				for (size_t s = 0; s < e->signal_count; ++s)
-				{
-					const rev_signal_rec* sig = &signals[e->signal_first + s];
-					if (sig->level != (int32_t)levels[pass] || written == rev_prompt_findings_max)
-					{
-						continue;
-					}
-					written += 1;
-					rev_text_cstr(&t, "- ");
-					rev_text_add(&t, dd_block_string(model, e->rel_path));
-					if (sig->line >= 0)
-					{
-						rev_text_cstr(&t, ":");
-						rev_text_int(&t, (int64_t)sig->line + 1);
-					}
-					rev_text_cstr(&t, " [");
-					rev_text_add(&t, rt_signal_kind_name((rt_signal_kind)sig->kind));
-					rev_text_cstr(&t, "] ");
-					rev_text_add(&t, dd_block_string(model, sig->message));
-					const dd_string evidence = dd_block_string(model, sig->evidence);
-					if (evidence.len > 0)
-					{
-						rev_text_cstr(&t, ": `");
-						rev_text_add(&t, evidence);
-						rev_text_cstr(&t, "`");
-					}
-					rev_text_cstr(&t, "\n");
-				}
-			}
-		}
-		if (total > rev_prompt_findings_max)
-		{
-			rev_text_cstr(&t, "- and ");
-			rev_text_int(&t, (int64_t)(total - rev_prompt_findings_max));
-			rev_text_cstr(&t, " more\n");
-		}
-		rev_text_cstr(&t, "\n");
-	}
-	if (note_count == 0 && total == 0)
+	if (note_count == 0)
 	{
 		rev_text_cstr(&t, "Nothing needs changing.\n");
 	}

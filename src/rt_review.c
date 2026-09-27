@@ -5,19 +5,15 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Owner: WP9. The review module (app_review.cpp's model side): the review job (RT_JOB_REVIEW) and its queries over the index and
-// the reverse index, the checkpoint job (RT_JOB_CHECKPOINT), the reviewed marks, the notes, the prompt's baseline, the readers of the
-// review block and of a checkpoint, and the review's own actions. The model itself is in rt_review_model.c.
+// Purpose: the review module: the review job (RT_JOB_REVIEW), the checkpoint job (RT_JOB_CHECKPOINT), the reviewed marks, the
+// notes, the prompt's baseline, the readers of the review block and of a checkpoint, and the review's own actions. The model itself
+// is in rt_review_model.c.
 
 #include "rt_review_model.h"
 
 #include "rt_app.h"
-#include "rt_cmake.h"
 #include "rt_disk.h"
-#include "rt_explore.h"
 #include "rt_flow.h"
-#include "rt_index.h"
-#include "rt_rindex.h"
 #include "rt_ui.h"
 #include "rt_workspace.h"
 
@@ -32,9 +28,6 @@
 
 #define REV_ARENA_CHUNK ((size_t)64 * 1024)
 #define REV_UNTRACKED_BUDGET 300
-#define REV_TESTS_MAX 20
-#define REV_CONTAINING_MAX 40
-#define REV_PROMPT_MAX_NOTE_CONTEXT 160
 
 #if defined(_WIN32)
 #define REV_SEP '\\'
@@ -54,16 +47,6 @@ typedef struct rev_job
 	// the review: its snapshot (owned by the job until rt_job_take) and the references this module retained
 	rt_input snapshot;
 	rt_input* checkpoint;
-	rt_input* index;
-	rt_input* rindex;
-	rt_review_verdict* verdicts;
-	size_t verdict_count;
-	// the review's inputs, set by the run and read by its queries
-	dd_string root;
-	const dd_string* include_dirs;
-	size_t include_count;
-	const rt_review_candidate* candidates;
-	size_t candidate_count;
 	// the checkpoint: the repositories' HEADs, the paths their statuses name (an untracked folder's ends in '/'), where
 	// each repository's paths end, and the files the run reads, which it lists from the paths
 	dd_string* repo_paths;
@@ -101,7 +84,7 @@ static uint64_t rev_now_ms(void)
 
 static uint8_t rev_lower_byte(uint8_t c)
 {
-	return c >= 'A' && c <= 'Z' ? (uint8_t)(c - 'A' + 'a') : c;
+	return c >= 'A' && c <= 'Z' ? (uint8_t)(c + ('a' - 'A')) : c;
 }
 
 static bool rev_is_sep(uint8_t c)
@@ -130,11 +113,6 @@ static int32_t rev_path_cmp(const uint8_t* a, size_t alen, const uint8_t* b, siz
 	return alen == blen ? 0 : (alen < blen ? -1 : 1);
 }
 
-static bool rev_ci_equal(dd_string a, dd_string b)
-{
-	return a.len == b.len && rev_path_cmp(a.p, a.len, b.p, b.len, true) == 0;
-}
-
 // A path in native separators: the folder, then rel with its '/' turned into the separator. Written into arena.
 static dd_string rev_join_path(dd_arena* arena, dd_string folder, dd_string rel)
 {
@@ -157,29 +135,6 @@ static dd_string rev_join_path(dd_arena* arena, dd_string folder, dd_string rel)
 	for (size_t i = 0; i < rel.len; ++i)
 	{
 		out[at++] = rel.p[i] == '/' ? (uint8_t)REV_SEP : rel.p[i];
-	}
-	return ld_string_make(out, len);
-}
-
-// A path relative to root, with '/' between its parts: the path itself where it is outside root (review's relative_to).
-static dd_string rev_relative(dd_arena* arena, dd_string root, dd_string path)
-{
-	const bool root_sep = root.len > 0 && rev_is_sep(root.p[root.len - 1]);
-	size_t start = 0;
-	if (path.len > root.len && rev_path_cmp(path.p, root.len, root.p, root.len, true) == 0 &&
-	    (root_sep || rev_is_sep(path.p[root.len])))
-	{
-		start = root.len + (root_sep ? 0 : 1);
-	}
-	const size_t len = path.len - start;
-	uint8_t* out = (uint8_t*)dd_arena_alloc_uninit(arena, len == 0 ? 1 : len, 1);
-	if (out == NULL)
-	{
-		return (dd_string){0};
-	}
-	for (size_t i = 0; i < len; ++i)
-	{
-		out[i] = path.p[start + i] == '\\' ? (uint8_t)'/' : path.p[start + i];
 	}
 	return ld_string_make(out, len);
 }
@@ -255,22 +210,6 @@ static bool rev_list_has(const rev_list* list, dd_string s)
 	return false;
 }
 
-static bool rev_contains_text(dd_string text, dd_string needle)
-{
-	if (needle.len == 0)
-	{
-		return true;
-	}
-	for (size_t i = 0; i + needle.len <= text.len; ++i)
-	{
-		if (memcmp(text.p + i, needle.p, needle.len) == 0)
-		{
-			return true;
-		}
-	}
-	return false;
-}
-
 // ---------------------------------------------------------------------------------------------------------------------------
 // The review block: an entry by its path, the groups and the marks
 
@@ -332,11 +271,7 @@ static bool rev_entry_reviewed(const rt_review_state* rs, const dd_block* block,
 
 static rt_review_group rev_group_of(const rt_review_state* rs, const dd_block* block, const rev_entry_rec* e)
 {
-	if (rev_entry_reviewed(rs, block, e))
-	{
-		return RT_REVIEW_REVIEWED;
-	}
-	return e->warnings + e->cautions > 0 ? RT_REVIEW_NEEDS_EYES : RT_REVIEW_SKIM;
+	return rev_entry_reviewed(rs, block, e) ? RT_REVIEW_REVIEWED : RT_REVIEW_TO_REVIEW;
 }
 
 static void rev_fill_entry(const rt_review_state* rs, const dd_block* block, const rev_entry_rec* e,
@@ -346,31 +281,11 @@ static void rev_fill_entry(const rt_review_state* rs, const dd_block* block, con
 	out->rel_path = dd_block_string(block, e->rel_path);
 	out->repo_name = dd_block_string(block, e->repo_name);
 	out->group = rev_group_of(rs, block, e);
-	out->priority = e->priority;
-	out->worst = (rt_signal_level)e->worst;
-	out->warnings = e->warnings;
-	out->cautions = e->cautions;
-	out->finding_count = e->warnings + e->cautions;
 	out->added_lines = e->added_lines;
 	out->removed_lines = e->removed_lines;
-	out->complexity_delta = e->complexity_delta;
 	out->is_new = (e->flags & RT_REV_FLAG_NEW) != 0;
 	out->is_deleted = (e->flags & RT_REV_FLAG_DELETED) != 0;
 	out->is_binary = (e->flags & RT_REV_FLAG_BINARY) != 0;
-}
-
-static rt_signal rev_signal_of(const dd_block* block, const rev_signal_rec* s)
-{
-	rt_signal out;
-	out.kind = (rt_signal_kind)s->kind;
-	out.level = (rt_signal_level)s->level;
-	out.line = s->line;
-	out.other_line = s->other_line;
-	out.symbol = dd_block_string(block, s->symbol);
-	out.message = dd_block_string(block, s->message);
-	out.evidence = dd_block_string(block, s->evidence);
-	out.other_path = dd_block_string(block, s->other_path);
-	return out;
 }
 
 // Frees the review block and forgets its entries: the review shows nothing until the next one lands.
@@ -397,8 +312,7 @@ dd_string rt_review_group_name(rt_review_group group)
 {
 	switch (group)
 	{
-	case RT_REVIEW_NEEDS_EYES: return dd_string_cstr("Needs eyes");
-	case RT_REVIEW_SKIM: return dd_string_cstr("Skim");
+	case RT_REVIEW_TO_REVIEW: return dd_string_cstr("To review");
 	case RT_REVIEW_REVIEWED: return dd_string_cstr("Reviewed");
 	case RT_REVIEW_GROUP_COUNT: return (dd_string){0};
 	}
@@ -412,7 +326,7 @@ rt_review_group rt_review_group_of(size_t entry)
 	const rev_entry_rec* entries = rev_entries_of(rs->block, &count);
 	if (entries == NULL || entry >= count)
 	{
-		return RT_REVIEW_SKIM;
+		return RT_REVIEW_TO_REVIEW;
 	}
 	return rev_group_of(rs, rs->block, &entries[entry]);
 }
@@ -445,60 +359,6 @@ bool rt_review_entry_of(dd_string path, rt_review_entry_view* out)
 	}
 	rev_fill_entry(rs, rs->block, e, out);
 	return true;
-}
-
-size_t rt_review_findings_of(dd_string path, rt_review_finding_view* out, size_t cap)
-{
-	rt_review_state* rs = &rt_state()->review;
-	const rev_entry_rec* e = rev_find_entry(rs->block, path, NULL);
-	if (e == NULL)
-	{
-		return 0;
-	}
-	size_t signal_count = 0;
-	const rev_signal_rec* signals = rev_signals_of(rs->block, &signal_count);
-	if (signals == NULL || (size_t)e->signal_first + e->signal_count > signal_count)
-	{
-		return 0;
-	}
-	for (size_t i = 0; i < e->signal_count && i < cap && out != NULL; ++i)
-	{
-		out[i].signal = rev_signal_of(rs->block, &signals[e->signal_first + i]);
-	}
-	return e->signal_count;
-}
-
-size_t rt_review_functions_of(dd_string path, rt_function_change* out, size_t cap)
-{
-	rt_review_state* rs = &rt_state()->review;
-	const rev_entry_rec* e = rev_find_entry(rs->block, path, NULL);
-	if (e == NULL)
-	{
-		return 0;
-	}
-	size_t fn_count = 0;
-	const rev_function_rec* fns = rev_functions_of(rs->block, &fn_count);
-	if (fns == NULL || (size_t)e->function_first + e->function_count > fn_count)
-	{
-		return 0;
-	}
-	for (size_t i = 0; i < e->function_count && i < cap && out != NULL; ++i)
-	{
-		const rev_function_rec* src = &fns[e->function_first + i];
-		out[i] = (rt_function_change){
-			.name = dd_block_string(rs->block, src->name),
-			.scope = dd_block_string(rs->block, src->scope),
-			.line = src->line,
-			.end_line = src->end_line,
-			.old_complexity = src->old_complexity,
-			.new_complexity = src->new_complexity,
-			.old_nesting = src->old_nesting,
-			.new_nesting = src->new_nesting,
-			.old_lines = src->old_lines,
-			.new_lines = src->new_lines,
-		};
-	}
-	return e->function_count;
 }
 
 bool rt_review_contains(dd_string path)
@@ -719,30 +579,10 @@ dd_status rt_review_baseline_label(dd_arena* arena, dd_string* label)
 
 dd_status rt_review_prompt(dd_arena* arena, dd_string* prompt)
 {
-	rt_app* app = rt_state();
-	rt_review_state* rs = &app->review;
-	size_t count = 0;
-	const rev_entry_rec* entries = rev_entries_of(rs->block, &count);
-	bool* reviewed = NULL;
-	if (count > 0)
-	{
-		reviewed = (bool*)dd_arena_array(arena, count, sizeof *reviewed, _Alignof(bool));
-		if (reviewed == NULL)
-		{
-			return DD_NO_MEMORY;
-		}
-		for (size_t i = 0; i < count; ++i)
-		{
-			reviewed[i] = rev_entry_reviewed(rs, rs->block, &entries[i]);
-		}
-	}
+	const rt_notes_state* ns = &rt_state()->notes;
 	dd_string label;
 	const dd_status st = rt_review_baseline_label(arena, &label);
-	if (st != DD_OK)
-	{
-		return st;
-	}
-	return rev_prompt_write(rs->block, app->notes.items, app->notes.count, label, reviewed, arena, prompt);
+	return st != DD_OK ? st : rev_prompt_write(ns->items, ns->count, label, arena, prompt);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -857,177 +697,7 @@ bool rt_review_checkpoint_head_of(dd_string repo, dd_string* oid)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// The review job's queries: over the candidates, the disk, the index and the reverse index
-
-static bool rev_read_rel(rev_job* job, dd_string rel, dd_arena* arena, dd_string* text)
-{
-	for (size_t i = 0; i < job->candidate_count; ++i)
-	{
-		const rt_review_candidate* c = &job->candidates[i];
-		if (rev_ci_equal(c->rel_path, rel))
-		{
-			if (!c->has_current)
-			{
-				return false;
-			}
-			*text = c->current;
-			return true;
-		}
-	}
-	const dd_string path = rev_join_path(arena, job->root, rel);
-	dd_view_u8 bytes;
-	bool too_large = false;
-	if (rt_disk_read_file(path, (uint64_t)RT_REVIEW_TEXT_MAX, arena, &bytes, &too_large) != DD_OK || too_large)
-	{
-		return false;
-	}
-	*text = ld_string_make(bytes.p, bytes.len);
-	return true;
-}
-
-// The files of the reverse index's ids as review paths (relative to the root), the first max of the ones that pass keep.
-static dd_status rev_paths_of_ids(rev_job* job, const rt_u32_view ids, dd_arena* arena, size_t max, bool tests_only,
-                                  dd_view_string* out)
-{
-	out->p = NULL;
-	out->len = 0;
-	const size_t cap = ids.len < max ? ids.len : max;
-	dd_string* list = cap == 0 ? NULL : (dd_string*)dd_arena_array(arena, cap, sizeof *list, _Alignof(dd_string));
-	if (cap != 0 && list == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
-	size_t n = 0;
-	for (size_t i = 0; i < ids.len && n < cap; ++i)
-	{
-		const dd_string rel = rev_relative(arena, job->root, rt_index_file_in(job->index->block, ids.p[i]));
-		if (!tests_only || rev_is_test_path(rel))
-		{
-			list[n++] = rel;
-		}
-	}
-	out->p = list;
-	out->len = n;
-	return DD_OK;
-}
-
-// The review job's queries: the reverse index for the tests that name an identifier and the files that contain a text, and the
-// disk and the candidates for the texts and the existence of a file.
-static dd_status rev_q_tests_referencing(void* ctx, dd_string identifier, dd_arena* arena, dd_view_string* out)
-{
-	rev_job* job = (rev_job*)ctx;
-	rt_u32_view ids;
-	memset(&ids, 0, sizeof ids);
-	const dd_status st = rt_rindex_files_with_in(job->rindex->block, identifier, arena, &ids);
-	if (st != DD_OK)
-	{
-		return st;
-	}
-	return rev_paths_of_ids(job, ids, arena, REV_TESTS_MAX, true, out);
-}
-
-static dd_status rev_q_files_containing(void* ctx, dd_string needle, dd_arena* arena, dd_view_string* out)
-{
-	rev_job* job = (rev_job*)ctx;
-	out->p = NULL;
-	out->len = 0;
-	rt_u32_view ids;
-	memset(&ids, 0, sizeof ids);
-	if (!rt_rindex_candidates_in(job->rindex->block, needle, arena, &ids))
-	{
-		return DD_OK;
-	}
-	const size_t checked = ids.len < REV_CONTAINING_MAX ? ids.len : REV_CONTAINING_MAX;
-	dd_string* list = checked == 0 ? NULL
-	                               : (dd_string*)dd_arena_array(arena, checked, sizeof *list, _Alignof(dd_string));
-	if (checked != 0 && list == NULL)
-	{
-		return DD_NO_MEMORY;
-	}
-	size_t n = 0;
-	for (size_t i = 0; i < checked; ++i)
-	{
-		const dd_string rel = rev_relative(arena, job->root, rt_index_file_in(job->index->block, ids.p[i]));
-		dd_string text;
-		if (rev_read_rel(job, rel, arena, &text) && rev_contains_text(text, needle))
-		{
-			list[n++] = rel;
-		}
-	}
-	out->p = list;
-	out->len = n;
-	return DD_OK;
-}
-
-static bool rev_q_read_file(void* ctx, dd_string rel_path, dd_arena* arena, dd_string* text)
-{
-	return rev_read_rel((rev_job*)ctx, rel_path, arena, text);
-}
-
-// A path in the folder open, or an include the compiler finds through a configure's include folders: the path's tail under one
-// of them, as "libdesktop/ui/x.h" under a sibling's include folder.
-static bool rev_q_file_exists(void* ctx, dd_string rel_path)
-{
-	rev_job* job = (rev_job*)ctx;
-	dd_arena* arena = &job->arena;
-	if (rt_cmake_path_exists(rev_join_path(arena, job->root, rel_path)))
-	{
-		return true;
-	}
-	dd_string tail = rel_path;
-	while (tail.len > 0)
-	{
-		for (size_t i = 0; i < job->include_count; ++i)
-		{
-			if (rt_cmake_path_exists(rev_join_path(arena, job->include_dirs[i], tail)))
-			{
-				return true;
-			}
-		}
-		size_t slash = 0;
-		while (slash < tail.len && tail.p[slash] != '/')
-		{
-			++slash;
-		}
-		if (slash == tail.len)
-		{
-			break;
-		}
-		tail = ld_string_sub(tail, slash + 1, tail.len - slash - 1);
-	}
-	return false;
-}
-
-// The registry answers the review's dependencies had when it started: copied into the job's arena, on the UI thread, since the
-// verdict cache is read there only.
-static void rev_collect_verdicts(rev_job* job, const dd_block* block)
-{
-	job->verdicts = NULL;
-	job->verdict_count = 0;
-	size_t count = 0;
-	const rev_dep_rec* deps = rev_deps_of(block, &count);
-	if (count == 0)
-	{
-		return;
-	}
-	rt_review_verdict* list = (rt_review_verdict*)dd_arena_array(&job->arena, count, sizeof *list,
-	                                                             _Alignof(rt_review_verdict));
-	if (list == NULL)
-	{
-		return;
-	}
-	for (size_t i = 0; i < count; ++i)
-	{
-		rt_review_verdict* v = &list[i];
-		memset(v, 0, sizeof *v);
-		v->key = dd_arena_string(&job->arena, dd_block_string(block, deps[i].key));
-		v->name = dd_arena_string(&job->arena, dd_block_string(block, deps[i].name));
-		v->eco = (rt_deps_ecosystem)deps[i].ecosystem;
-		v->found = rt_deps_verdict(v->eco, v->name, &v->verdict);
-	}
-	job->verdicts = list;
-	job->verdict_count = count;
-}
+// The review job
 
 static void rev_job_begin_arena(rev_job* job)
 {
@@ -1046,23 +716,7 @@ static void rev_job_release(rev_job* job)
 	{
 		rt_input_release(job->checkpoint);
 	}
-	if (job->index != NULL)
-	{
-		rt_input_release(job->index);
-	}
-	if (job->rindex != NULL)
-	{
-		rt_input_release(job->rindex);
-	}
 	job->checkpoint = NULL;
-	job->index = NULL;
-	job->rindex = NULL;
-	job->verdicts = NULL;
-	job->verdict_count = 0;
-	job->candidates = NULL;
-	job->candidate_count = 0;
-	job->include_dirs = NULL;
-	job->include_count = 0;
 	job->repo_paths = NULL;
 	job->repo_oids = NULL;
 	job->repo_count = 0;
@@ -1078,7 +732,7 @@ static void rev_job_release(rev_job* job)
 	job->active = false;
 }
 
-// Worker: the review's inputs, the analysis and the packed model, from the snapshot the job holds.
+// Worker: the review's inputs and the packed model, from the snapshot the job holds.
 static dd_status rev_run_review(rev_job* job, const dd_block** out)
 {
 	*out = NULL;
@@ -1091,41 +745,9 @@ static dd_status rev_run_review(rev_job* job, const dd_block** out)
 	{
 		return st;
 	}
-	job->root = inputs.root;
-	job->include_dirs = inputs.include_dirs;
-	job->include_count = inputs.include_count;
-	job->candidates = inputs.candidates;
-	job->candidate_count = inputs.count;
-
-	rt_signal_queries queries;
-	memset(&queries, 0, sizeof queries);
-	queries.ctx = job;
-	queries.read_file = rev_q_read_file;
-	queries.file_exists = rev_q_file_exists;
-	queries.report_untested = true;
-	queries.min_clone_lines = 6;
-	queries.max_clone_queries = 200;
-	if (job->index != NULL && job->rindex != NULL)
-	{
-		queries.tests_referencing = rev_q_tests_referencing;
-		queries.files_containing = rev_q_files_containing;
-	}
-	rt_signal_limits limits = rt_signal_default_limits();
-	rt_signal_work work;
-	memset(&work, 0, sizeof work);
-	rev_build_args args;
-	memset(&args, 0, sizeof args);
-	args.candidates = inputs.candidates;
-	args.candidate_count = inputs.count;
-	args.queries = &queries;
-	args.limits = &limits;
-	args.verdicts = job->verdicts;
-	args.verdict_count = job->verdict_count;
-	args.today = rt_code_today_day();
-	args.work = &work;
 	rev_model model;
 	memset(&model, 0, sizeof model);
-	st = rev_model_build(&args, arena, &model);
+	st = rev_model_build(inputs.candidates, inputs.count, arena, &model);
 	if (st != DD_OK)
 	{
 		return st;
@@ -1144,39 +766,6 @@ static void review_work(void* ctx, rt_ticket ticket)
 		result = NULL;
 	}
 	rt_job_deliver(job->jobs, ticket, result);
-}
-
-// UI thread: the dependencies whose registry has not answered yet get their checks started (WP6 dedupes and gates them).
-static void rev_check_dependencies(const dd_block* block)
-{
-	size_t count = 0;
-	const rev_dep_rec* deps = rev_deps_of(block, &count);
-	if (count == 0)
-	{
-		return;
-	}
-	dd_arena arena;
-	dd_arena_init_growable(&arena, rt_alloc(), REV_ARENA_CHUNK);
-	rt_dependency* list = (rt_dependency*)dd_arena_array(&arena, count, sizeof *list, _Alignof(rt_dependency));
-	size_t pending = 0;
-	for (size_t i = 0; list != NULL && i < count; ++i)
-	{
-		const rt_deps_ecosystem eco = (rt_deps_ecosystem)deps[i].ecosystem;
-		if (deps[i].has_verdict || !rt_deps_can_check_online(eco))
-		{
-			continue;
-		}
-		rt_dependency* d = &list[pending++];
-		d->ecosystem = eco;
-		d->name = dd_arena_string(&arena, dd_block_string(block, deps[i].name));
-		d->version = dd_arena_string(&arena, dd_block_string(block, deps[i].version));
-		d->line = deps[i].line;
-	}
-	if (pending > 0)
-	{
-		(void)rt_deps_check(list, pending);
-	}
-	dd_arena_free(&arena);
 }
 
 dd_status rt_review_build(void)
@@ -1203,19 +792,6 @@ dd_status rt_review_build(void)
 		rt_input_retain(app->checkpoint.input);
 		job->checkpoint = app->checkpoint.input;
 	}
-	rt_input* index_input = rt_index_input();
-	if (index_input != NULL && index_input->block != NULL)
-	{
-		rt_input_retain(index_input);
-		job->index = index_input;
-	}
-	rt_input* rindex_input = rt_rindex_input();
-	if (rindex_input != NULL && rindex_input->block != NULL)
-	{
-		rt_input_retain(rindex_input);
-		job->rindex = rindex_input;
-	}
-	rev_collect_verdicts(job, rs->block);
 	job->ticket = rt_job_begin(&app->jobs, RT_JOB_REVIEW);
 	rs->generation = job->ticket.generation;
 	rs->running = true;
@@ -1243,10 +819,6 @@ void rt_review_job_done(rt_ticket ticket, const dd_block* result)
 		size_t count = 0;
 		(void)rev_entries_of(result, &count);
 		rs->entry_count = count;
-		rev_check_dependencies(result);
-		if (!rt_explore_shown() && (rt_explore_model() != NULL || rt_state()->explore.running))
-			(void)rt_explore_build();
-		else rt_explore_refresh();
 		rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_LISTS | RT_INVALID_DOCUMENT | RT_INVALID_STATUS);
 	}
 	else
@@ -1608,22 +1180,7 @@ void rt_review_reset_workspace(void)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// The findings and the shutdown
-
-bool rt_review_has_findings(void)
-{
-	rt_review_state* rs = &rt_state()->review;
-	size_t count = 0;
-	const rev_entry_rec* entries = rev_entries_of(rs->block, &count);
-	for (size_t i = 0; i < count; ++i)
-	{
-		if (entries[i].warnings + entries[i].cautions > 0 && !rev_entry_reviewed(rs, rs->block, &entries[i]))
-		{
-			return true;
-		}
-	}
-	return false;
-}
+// The shutdown
 
 void rt_review_stop(void)
 {

@@ -13,6 +13,7 @@
 #define RT_ADDRESS_H
 
 #include "rt_base.h"
+#include "rt_cmd.h"
 
 #include "rt_job.h"
 
@@ -60,6 +61,8 @@ typedef struct rt_address_state
 	uint64_t version;      // bumped when the app sets the box's text, so the box takes it
 	uint64_t begin;        // bumped when a session begins, so the box takes the keyboard
 	uint32_t return_focus; // the focus rt_view_focus the keyboard returns to when the box closes
+	ui_view* return_view;  // and the view, which keeps the control that had it
+	rt_cmd_state commands; // the commands' states before the box took the keyboard, which the palette lists by
 } rt_address_state;
 
 // The prefix the text begins with, and the text after it (rest). Pure: no state is read.
@@ -83,8 +86,14 @@ void rt_address_open_note(dd_string subject, int32_t line);
 // quick open has an answer for query_number; the box shows it when it is the newest query.
 void rt_address_answer(uint32_t query_number);
 
+// Lists what the box's text completes to, as Down does (RT_POST_LIST_ADDRESS); nothing when the box has closed.
+void rt_address_list(void);
+
 // Closes the box, and the keyboard goes back to where it was when the box opened.
 void rt_address_close(void);
+
+// What the open box is for, until something is typed after the prefix; empty otherwise.
+dd_string rt_address_cue(void);
 
 // Frees the box's strings at exit; the next session makes them again.
 void rt_address_free(void);

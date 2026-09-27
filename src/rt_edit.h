@@ -43,12 +43,6 @@ typedef struct rt_edit_state
 	uint32_t format_doc_generation;
 } rt_edit_state;
 
-// The codes of the edit operations are RT_EDIT_ACT_BASE + offset, in the RT_ACT_DOC range after the views (rt_docview.h).
-enum
-{
-	RT_EDIT_ACT_BASE = 21000,
-};
-
 // Runs one operation on the active document. DD_INVALID_ARGUMENT when there is none, DD_ACCESS_DENIED when it is read only.
 dd_status rt_edit_run(rt_edit_op op);
 void rt_edit_format_done(rt_ticket ticket, const dd_block* result);
@@ -58,8 +52,5 @@ void rt_edit_format_done(rt_ticket ticket, const dd_block* result);
 // JSON out, with out holding the result; false, and out untouched, when the text is not one JSON value.
 dd_status rt_edit_sort_text(dd_arena* arena, dd_string text, dd_string* out);
 bool rt_edit_json_text(dd_arena* arena, dd_string text, dd_string* out);
-
-// Applies the application's spell-check mode to a document as it becomes active: on or off, or by its file's name in auto.
-void rt_edit_apply_spell_mode(rt_doc* doc);
 
 #endif

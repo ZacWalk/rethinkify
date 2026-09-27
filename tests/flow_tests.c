@@ -1044,7 +1044,7 @@ static void should_switch_markdown_between_the_source_and_rendered_views(rt_test
 	{
 		rt_flow_set_navigating(true);
 		rt_test_expect_true(run, rt_state()->settings.navigate && rt_state()->flow.mode.content == RT_VIEW_MARKDOWN,
-		                    dd_string_cstr("Navigate shows the rendered Markdown"));
+		                    dd_string_cstr("Read shows the rendered Markdown"));
 		rt_flow_set_navigating(false);
 		rt_test_expect_true(run, !rt_state()->settings.navigate && rt_state()->flow.mode.content == RT_VIEW_EDIT_TEXT,
 		                    dd_string_cstr("Edit returns to the source document"));
@@ -1533,27 +1533,6 @@ static void should_discard_edits_when_a_discard_reload_is_confirmed(rt_test_run*
 	reset_flow();
 }
 
-static void should_clear_the_sidebar_filter_when_the_workspace_changes(rt_test_run* run)
-{
-	reset_flow();
-	dd_string one, two;
-	if (!rt_test_file(run, dd_string_cstr("filter-one"), &one) ||
-	    !rt_test_file(run, dd_string_cstr("filter-two"), &two))
-	{
-		reset_flow();
-		return;
-	}
-	(void)rt_flow_set_root(one);
-	rt_sidebar_state* sidebar = &rt_state()->sidebar;
-	sidebar->filter_category = RT_CODE_CPP_SOURCE;
-	sidebar->filter_day = 7;
-	(void)rt_flow_set_root(two);
-	rt_test_expect_true(run, sidebar->filter_category == RT_CODE_COUNT && sidebar->filter_day == 0,
-	                    dd_string_cstr("a filter of the old workspace does not hide the new one"));
-	rt_workspace_reset();
-	reset_flow();
-}
-
 static void should_select_opened_file_in_the_files_tree(rt_test_run* run)
 {
 	reset_flow();
@@ -1612,10 +1591,6 @@ static void should_say_when_a_reload_cannot_read_the_file_case(dd_test* t)
 static void should_not_reload_a_document_that_was_never_saved_case(dd_test* t)
 {
 	rt_test_case(t, should_not_reload_a_document_that_was_never_saved);
-}
-static void should_clear_the_sidebar_filter_when_the_workspace_changes_case(dd_test* t)
-{
-	rt_test_case(t, should_clear_the_sidebar_filter_when_the_workspace_changes);
 }
 static void should_select_opened_file_in_the_files_tree_case(dd_test* t)
 {
@@ -1683,8 +1658,6 @@ static const dd_test_case cases[] = {
      should_not_discard_edits_made_while_a_discard_reload_reads_case},
 	{"should_discard_edits_when_a_discard_reload_is_confirmed",
      should_discard_edits_when_a_discard_reload_is_confirmed_case},
-	{"should_clear_the_sidebar_filter_when_the_workspace_changes",
-     should_clear_the_sidebar_filter_when_the_workspace_changes_case},
 	{"should_select_opened_file_in_the_files_tree", should_select_opened_file_in_the_files_tree_case},
 };
 

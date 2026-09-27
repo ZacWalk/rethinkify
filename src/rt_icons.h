@@ -105,9 +105,7 @@ typedef enum rt_icon
 	RT_ICON_CHECKPOINT = 0xE272,       // bookmark
 	RT_ICON_NOTE = 0xE583,             // comment_add
 	RT_ICON_REVIEWED = 0xE462,         // checkmark_circle
-	RT_ICON_TRENDS = 0xE63B,           // data_trending
 	RT_ICON_PROMPT = 0xE504,           // clipboard_text_ltr
-	RT_ICON_DEPENDENCY = 0xF047,       // shield_error
 } rt_icon;
 
 #endif

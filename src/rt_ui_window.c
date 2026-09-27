@@ -17,8 +17,6 @@
 #include "rt_cparse.h"
 #include "rt_disk.h"
 #include "rt_docview.h"
-#include "rt_explore.h"
-#include "rt_explore_view.h"
 #include "rt_flow.h"
 #include "rt_main.h"
 #include "rt_menu.h"
@@ -73,9 +71,9 @@ static void init_theme(void)
 	app_theme.removed = UINT32_C(0x2E807EFF);
 	app_theme.changed = rt_changed_line_colour();
 	app_theme.success = rt_rgb(90, 207, 146);
-	app_theme.error = rt_finding_colour(2);
-	app_theme.warning = rt_finding_colour(1);
-	app_theme.info = rt_finding_colour(0);
+	app_theme.error = rt_level_colour(2);
+	app_theme.warning = rt_level_colour(1);
+	app_theme.info = rt_level_colour(0);
 	app_theme.gutter = s->canvas;
 	app_theme.gutter_text = s->text_dim;
 	app_theme.badge = s->selected;
@@ -128,7 +126,7 @@ ui_view* rt_ui_sidebar_view(void)
 
 ui_view* rt_ui_docs_view(void)
 {
-	return rt_explore_shown() ? rt_explore_view_view() : rt_docview_view();
+	return rt_docview_view();
 }
 
 ui_window* rt_ui_window(void)
@@ -141,7 +139,6 @@ dd_status rt_ui_open(const bool offscreen, const pf_placement* placement)
 	rt_chrome_init();
 	rt_sidebar_init();
 	rt_docview_init();
-	rt_explore_view_init();
 
 	const bool drawn_caption = (pf_capabilities() & PF_CAP_DRAWN_CAPTION) != 0;
 	pf_window_desc desc;
@@ -168,12 +165,7 @@ dd_status rt_ui_open(const bool offscreen, const pf_placement* placement)
 	if (status == DD_OK) status = ui_window_set_view(w, RT_SLOT_STATUS, rt_ui_status_view(), rt_chrome_status_fn, NULL);
 	if (status == DD_OK) status = ui_window_set_view(w, RT_SLOT_SIDEBAR, rt_ui_sidebar_view(), rt_sidebar_fn, NULL);
 	if (status == DD_OK) status = rt_history_init(w);
-	if (status == DD_OK)
-	{
-		const bool explore = rt_explore_shown();
-		status = ui_window_set_view(w, RT_SLOT_DOCS, rt_ui_docs_view(), explore ? rt_explore_view_fn : rt_docview_fn,
-		                            NULL);
-	}
+	if (status == DD_OK) status = ui_window_set_view(w, RT_SLOT_DOCS, rt_ui_docs_view(), rt_docview_fn, NULL);
 	if (status != DD_OK)
 	{
 		(void)pf_window_close(RT_WINDOW_MAIN);
@@ -216,40 +208,18 @@ void rt_ui_sync(void)
 
 	const uint32_t bits = app->flow.invalid;
 	app->flow.invalid = 0;
-	rt_history_sync(w);
+	// Hiding the panes took the keyboard from whatever held it in Code, so it goes back there.
+	const bool left_history = rt_history_sync(w);
+	if (left_history && app->flow.focus == RT_FOCUS_TEXT) app->docview.focus_text = true;
 
-	const bool explore = rt_explore_shown();
-	ui_view* docs = rt_ui_docs_view();
-	if (ui_window_view(w, RT_SLOT_DOCS) != docs)
-	{
-		(void)ui_window_set_view(w, RT_SLOT_DOCS, docs, explore ? rt_explore_view_fn : rt_docview_fn, NULL);
-		if (explore)
-		{
-			app->flow.focus = RT_FOCUS_EXPLORE;
-			app->flow.last_focus = RT_FOCUS_EXPLORE;
-			(void)ui_focus(docs, RT_EXPLORE_CANVAS);
-		}
-		else if (app->flow.focus == RT_FOCUS_EXPLORE)
-		{
-			app->flow.focus = RT_FOCUS_TEXT;
-			app->flow.last_focus = RT_FOCUS_TEXT;
-		}
-	}
-
-	if (!explore && (bits & (RT_INVALID_DOCUMENT | RT_INVALID_EXPLORE)) != 0) rt_changes_sync_document();
+	if ((bits & RT_INVALID_DOCUMENT) != 0) rt_changes_sync_document();
 	if ((bits & RT_INVALID_TITLE) != 0) rt_chrome_sync_title();
 	if ((bits & (RT_INVALID_STATUS | RT_INVALID_DOCUMENT)) != 0) rt_chrome_sync_status();
 	if ((bits & (RT_INVALID_LISTS | RT_INVALID_REVIEW)) != 0) rt_sidebar_sync(bits);
-	if (explore)
-	{
-		rt_explore_view_sync(bits);
-	}
-	else
-	{
-		if ((bits & (RT_INVALID_DOCUMENT | RT_INVALID_EXPLORE)) != 0) rt_docview_sync(bits);
-		if ((bits & (RT_INVALID_DOCUMENT | RT_INVALID_EXPLORE | RT_INVALID_STATUS)) != 0) rt_docview_sync_scope();
-	}
-	// The documents view asks for the symbols when it binds an edit; an edit made while Explore shows is asked for here.
+	if (left_history && app->flow.focus == RT_FOCUS_LIST) rt_sidebar_focus();
+	if ((bits & RT_INVALID_DOCUMENT) != 0) rt_docview_sync(bits);
+	if (left_history && app->flow.focus == RT_FOCUS_DIFF) (void)ui_focus(&app->docview.view.view, RT_DOCVIEW_DIFF);
+	if ((bits & (RT_INVALID_DOCUMENT | RT_INVALID_STATUS)) != 0) rt_docview_sync_scope();
 	if ((bits & RT_INVALID_DOCUMENT) != 0) (void)rt_cparse_refresh();
 	if (rt_cmd_refresh()) ui_commands_changed(w);
 	rt_updates_show();
@@ -298,6 +268,7 @@ static uint32_t handle_posted(const ui_posted* posted)
 	switch ((rt_post)posted->token)
 	{
 	case RT_POST_SYNC: rt_ui_sync(); return UI_DONE;
+	case RT_POST_LIST_ADDRESS: rt_address_list(); return UI_DONE;
 	case RT_POST_JOB_DONE:
 	{
 		int64_t kind = 0;

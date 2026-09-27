@@ -38,11 +38,12 @@ typedef enum rt_slot
 // What a post to the documents view says (UI_EV_POSTED's token). The file dialogs answer with their own tokens.
 typedef enum rt_post
 {
-	RT_POST_SYNC = 1,    // the views' blocks are out of date: rt_ui_sync
-	RT_POST_JOB_DONE,    // a job delivered: the payload is its rt_job_kind, as an int64_t
-	RT_POST_OPEN_FILE,   // the Open File dialog's answer
-	RT_POST_OPEN_FOLDER, // the Open Folder dialog's answer
-	RT_POST_SAVE_AS,     // the Save As dialog's answer
+	RT_POST_SYNC = 1,     // the views' blocks are out of date: rt_ui_sync
+	RT_POST_JOB_DONE,     // a job delivered: the payload is its rt_job_kind, as an int64_t
+	RT_POST_OPEN_FILE,    // the Open File dialog's answer
+	RT_POST_OPEN_FOLDER,  // the Open Folder dialog's answer
+	RT_POST_SAVE_AS,      // the Save As dialog's answer
+	RT_POST_LIST_ADDRESS, // the address box's list is to open: rt_address_list, sent to the status bar
 } rt_post;
 
 // A question's answer (rt_main_ask): the button pressed, or what a close from outside means for its style.
@@ -52,7 +53,6 @@ typedef enum rt_answer
 	RT_ANSWER_CANCEL,
 	RT_ANSWER_YES,
 	RT_ANSWER_NO,
-	RT_ANSWER_RETRY,
 } rt_answer;
 
 // The buttons a question shows. A close from outside answers OK, No, Cancel and No (Later) for each.
