@@ -282,6 +282,8 @@ def check_title_navigation(session, check, root, c_file):
     parent = Path(c_file).resolve().parent
     selected = [n["name"] for n in nodes("sidebar") if n["state"] & 0x40]
     check(parent == Path(root).resolve() or parent.name in selected, f"Up selects the document's folder ({selected})")
+    focused = [n["role"] for n in nodes("sidebar") if n["state"] & 0x4]
+    check("tree" in focused, f"Up gives the keyboard to the folder list ({focused})")
     if shutil.which("git"):
         deadline = time.monotonic() + 15
         while not any(n["name"] == "Next Change" for n in nodes("title")) and time.monotonic() < deadline:
@@ -367,6 +369,30 @@ def check_leaving_history_with_no_document(session, check):
     focused = {n["name"] for n in nodes if n["state"] & 0x4}
     check("Search in files" in focused, f"Find in Files works after History with no document ({focused})")
     session.call("run_command", {"command": "edit_search_files"}, check=True)
+
+
+# Tab reaches Load older commits, and Enter goes on to the first of them with the keyboard in the list
+def check_older_commits(session, check):
+    def nodes(view="commits"):
+        return session.call("snapshot", {"view": view}, check=True)["structuredContent"]["nodes"]
+
+    def wait(done):
+        end = time.time() + 20
+        while time.time() < end and not done():
+            time.sleep(0.05)
+        return done()
+
+    def focused(role, name):
+        return any(n["state"] & 0x4 and n["role"] == role and n["name"] == name for n in nodes())
+
+    session.call("run_command", {"command": "view_history"}, check=True)
+    check(wait(lambda: any(n["name"] == "Load older commits" for n in nodes())), "A long History offers older commits")
+    session.call("keys", {"keys": ["tab"]}, check=True)
+    check(focused("button", "Load older commits"), "Tab reaches Load older commits")
+    session.call("keys", {"keys": ["enter"]}, check=True)
+    check(wait(lambda: focused("list_item", "Change 5")), "Loading older commits goes to the first of them")
+    session.call("keys", {"keys": ["down"]}, check=True)
+    check(wait(lambda: focused("list_item", "Change 4")), "The arrow keys go on from there")
 
 
 # The command palette runs what was chosen, by a press or by Enter, and holds an agent to the session's tiers
@@ -541,6 +567,41 @@ def check_format_document(session, check, source, bad_style):
         check(read() == original and "put it on PATH" in message,
               f"A missing formatter leaves the buffer unchanged and explains how to enable it ({message})")
     session.call("press", {"view": "status", "name": "Read"}, check=True)
+
+
+def check_changes_without_text(session, check, root, names):
+    """Next and Previous Change visit every changed file, those with no changes to show included."""
+    def settled():
+        session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
+        return session.call("status", {}, check=True)["structuredContent"]
+
+    def text_of(view, name):
+        nodes = session.call("snapshot", {"view": view}, check=True)["structuredContent"]["nodes"]
+        return next((n.get("text", "") for n in nodes if n["name"] == name), None)
+
+    deadline = time.monotonic() + 15
+    while text_of("title", "Next Change") is None and time.monotonic() < deadline:
+        time.sleep(0.2)
+    for command in ("git_next_change", "git_previous_change"):
+        visited = []
+        for _ in range(3 * len(names)):
+            session.call("run_command", {"command": command}, check=True)
+            state = settled()
+            name = Path(state["document"]).name
+            visited.append(name)
+            place = text_of("title", "Type to search")
+            check(place.endswith(name), f"The address box names the changed file shown ({place}, {name})")
+            check(name != "gone.c" or state["view"] == "changes", f"A deleted file shows its removal ({state['view']})")
+            if name in ("blob", "wide.txt", "large.txt"):
+                check(state["view"] != "changes", f"{name} shows the file, not an empty comparison ({state['view']})")
+        check(set(visited) == set(names), f"{command} visits every changed file ({visited})")
+        check(visited[:len(names)] == visited[len(names):2 * len(names)], f"{command} goes round them ({visited})")
+
+    session.call("review", {"action": "note", "path": str(Path(root, "data.bin")), "line": 1, "text": "Replace this"},
+                 check=True)
+    prompt = session.call("review", {"action": "prompt"}, check=True)["structuredContent"]["prompt"]
+    check("Replace this" in prompt and all(c in "\n\t" or c.isprintable() for c in prompt),
+          "A note on a binary file quotes none of its bytes")
 
 
 def main():
@@ -854,6 +915,38 @@ def main():
                     session.call("open", {"path": c_file, "line": 2, "wait_s": 2}, check=True)
                     session.call("wait_until_idle", {"timeout_ms": 5000}, check=True)
                     check_title_navigation(session, check, root, c_file)
+                mixed = Path(temp, "mixed")
+                mixed.mkdir()
+                before = {"blob": b"\x00\x01" * 200, "data.bin": bytes(range(256)), "gone.bin": bytes(range(256)),
+                          "gone.c": b"int gone;\n", "large.txt": b"a line of a large file\n" * 110000,
+                          "plain.c": b"int plain;\n", "wide.txt": "wide\n".encode("utf-16")}
+                after = {"blob": b"\x00\x02" * 200, "data.bin": bytes(range(255, -1, -1)),
+                         "large.txt": b"changed\n" + before["large.txt"], "plain.c": b"int changed;\n",
+                         "wide.txt": "changed\n".encode("utf-16")}
+                for name, data in before.items():
+                    (mixed / name).write_bytes(data)
+                run_git(mixed, "init", "-q")
+                run_git(mixed, "add", "-A")
+                run_git(mixed, "commit", "-qm", "start")
+                for name in before:
+                    if name in after:
+                        (mixed / name).write_bytes(after[name])
+                    else:
+                        (mixed / name).unlink()
+                with Session(exe, args=[str(mixed)], allow="write", timeout=60) as session:
+                    session.call("wait_until_idle", {"timeout_ms": 20000}, check=True)
+                    check_changes_without_text(session, check, mixed, before)
+                long = Path(temp, "long")
+                long.mkdir()
+                run_git(long, "init", "-q")
+                commits = "".join(f"commit HEAD\ncommitter Test <test@example.com> {1700000000 + i} +0000\n"
+                                  f"data <<END\nChange {i}\nEND\nM 100644 inline a.txt\ndata <<END\n{i}\nEND\n\n"
+                                  for i in range(1, 206))
+                subprocess.run([git, "fast-import", "--quiet"], cwd=long, input=commits.encode(), check=True)
+                run_git(long, "reset", "-q", "--hard")
+                with Session(exe, args=[str(long)], allow="write", timeout=60) as session:
+                    session.call("wait_until_idle", {"timeout_ms": 20000}, check=True)
+                    check_older_commits(session, check)
         except (McpError, ToolError, ValueError, OSError) as e:
             check(False, f"rethinkify MCP session ran: {e}")
 

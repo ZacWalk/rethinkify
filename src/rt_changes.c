@@ -417,6 +417,40 @@ bool rt_changes_can_show_git(dd_string path)
 	return !rt_doc_is_binary(ld_view_u8_make(NULL, 0), path);
 }
 
+// Why a document read has no changes to show; null when it has.
+static const char* cannot_show(const rt_doc* doc)
+{
+	switch (rt_doc_encoding(doc))
+	{
+	case RT_ENC_BINARY: return " is a binary file, so its changes are not shown here.";
+	case RT_ENC_UTF16LE:
+	case RT_ENC_UTF16BE: return " is UTF-16 text, so its changes are not shown here.";
+	case RT_ENC_UTF32LE:
+	case RT_ENC_UTF32BE: return " is UTF-32 text, so its changes are not shown here.";
+	case RT_ENC_UTF8:
+	default: break;
+	}
+	return rt_doc_is_truncated(doc) ? " is over 2 MB, so its changes are not shown here." : NULL;
+}
+
+static void say_of(rt_changes_state* c, dd_string path, const char* what)
+{
+	ensure_arenas(c);
+	const dd_arena_mark mark = dd_arena_save(&c->build);
+	const dd_string name = rt_path_leaf(path);
+	ld_string_buf b = ld_string_buf_make(dd_arena_bytes(&c->build, name.len + 96));
+	ld_string_buf_add(&b, name);
+	ld_string_buf_add(&b, dd_string_cstr(what));
+	rt_chrome_set_message(ld_string_buf_text(&b));
+	dd_arena_restore(&c->build, mark);
+}
+
+bool rt_changes_document_has(void)
+{
+	const rt_doc* doc = rt_docs_active(&rt_state()->docs);
+	return doc != NULL && rt_changes_can_show_git(rt_doc_path(doc)) && cannot_show(doc) == NULL;
+}
+
 static bool working_file_missing(const dd_string path)
 {
 	sys_path_state state;
@@ -637,20 +671,13 @@ static dd_status refresh_against_head(rt_app* app, rt_changes_state* c, rt_doc* 
 		dd_arena_restore(&c->build, mark);
 		return DD_OK;
 	}
-	const rt_encoding encoding = doc != NULL ? rt_doc_encoding(doc) : RT_ENC_UTF8;
-	if (encoding == RT_ENC_BINARY || encoding == RT_ENC_UTF16LE || encoding == RT_ENC_UTF16BE)
+	const char* why = doc != NULL ? cannot_show(doc) : NULL;
+	if (why != NULL)
 	{
-		clear_model(app);
-		c->generation = 0;
-		c->pending = false;
-		c->landing = RT_CHANGES_LAND_NONE;
-		dd_slice_u8 storage = dd_arena_bytes(&c->build, c->path.len + 128);
-		ld_string_buf b = ld_string_buf_make(storage);
-		ld_string_buf_add(&b, rt_path_leaf(c->path));
-		ld_string_buf_add(&b, dd_string_cstr(" is not UTF-8 text, so its changes are not shown here."));
-		rt_chrome_set_message(ld_string_buf_text(&b));
+		// The file itself shows, rather than an empty page
 		dd_arena_restore(&c->build, mark);
-		rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_STATUS);
+		say_of(c, c->path, why);
+		rt_changes_close();
 		return DD_OK;
 	}
 	rt_changes_input in;
@@ -815,20 +842,10 @@ static void explain_no_changes(rt_app* app)
 	rt_changes_state* c = &app->changes;
 	const rt_doc* doc = rt_docs_active(&app->docs);
 	if (c->shown || doc == NULL) return;
-	const rt_encoding encoding = rt_doc_encoding(doc);
-	const char* why = NULL;
-	if (encoding == RT_ENC_UTF16LE || encoding == RT_ENC_UTF16BE)
-		why = " is UTF-16 text, so its changes are not shown here.";
-	else if (c->automatic && !c->pending && !c->timer && c->model.block != NULL) why = " has no changes to show.";
-	if (why == NULL) return;
-	ensure_arenas(c);
-	const dd_arena_mark mark = dd_arena_save(&c->build);
-	const dd_string name = rt_path_leaf(rt_doc_path(doc));
-	ld_string_buf b = ld_string_buf_make(dd_arena_bytes(&c->build, name.len + 64));
-	ld_string_buf_add(&b, name);
-	ld_string_buf_add(&b, dd_string_cstr(why));
-	rt_chrome_set_message(ld_string_buf_text(&b));
-	dd_arena_restore(&c->build, mark);
+	const char* why = cannot_show(doc);
+	if (why == NULL && c->automatic && !c->pending && !c->timer && c->model.block != NULL)
+		why = " has no changes to show.";
+	if (why != NULL) say_of(c, rt_doc_path(doc), why);
 }
 
 void rt_changes_set_layout(rt_changes_layout_id layout)
@@ -896,10 +913,17 @@ static dd_status show_changes(dd_string path, bool against_disk, rt_changes_land
 		return rt_changes_refresh();
 	}
 
-	if (!rt_changes_can_show_git(path))
+	rt_repo repo;
+	if (!rt_workspace_repo_of(path, &repo) || !repo.git)
 	{
 		rt_chrome_set_message(dd_string_cstr("Only a file in a git repository has changes to show."));
 		return DD_INVALID_ARGUMENT;
+	}
+	// A deleted file has no document to show in its place, so Changes says what it was
+	if (!rt_changes_can_show_git(path) && !working_file_missing(path))
+	{
+		say_of(c, path, " is a binary file, so its changes are not shown here.");
+		return DD_UNSUPPORTED;
 	}
 	if (rt_git_executable().len == 0)
 	{
@@ -932,7 +956,8 @@ dd_status rt_changes_show_at(dd_string path, rt_changes_landing landing, int32_t
 {
 	rt_state()->changes.landing_line = line;
 	const dd_status status = show_changes(path, false, landing);
-	if (status == DD_OK) rt_flow_set_focus(RT_FOCUS_DIFF); // opening the file gave the keyboard to its text
+	if (status == DD_OK && rt_changes_shown())
+		rt_flow_set_focus(RT_FOCUS_DIFF); // opening the file gave the keyboard to its text
 	return status;
 }
 
@@ -1066,6 +1091,13 @@ bool rt_changes_shown(void)
 dd_string rt_changes_path(void)
 {
 	return rt_state()->changes.path;
+}
+
+dd_string rt_changes_file_shown(void)
+{
+	if (rt_changes_shown()) return rt_changes_path();
+	const rt_doc* active = rt_docs_active(&rt_state()->docs);
+	return active != NULL ? rt_doc_path(active) : (dd_string){0};
 }
 
 const rt_changes_model* rt_changes_current(void)

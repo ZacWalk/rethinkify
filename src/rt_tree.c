@@ -15,6 +15,7 @@
 #include "libdesktop/text/buffer.h"
 
 #include "rt_app.h"
+#include "rt_changes.h"
 #include "rt_code.h"
 #include "rt_disk.h"
 #include "rt_doc.h"
@@ -1039,11 +1040,7 @@ static bool parent_target(dd_string* parent)
 	bool folder = false;
 	if (from.len == 0 && rt_state()->flow.focus == RT_FOCUS_LIST && rt_tree_target(&selected, &folder) && folder)
 		from = selected;
-	if (from.len == 0)
-	{
-		const rt_doc* doc = rt_docs_active(&rt_state()->docs);
-		if (doc != NULL) from = rt_doc_path(doc);
-	}
+	if (from.len == 0) from = rt_changes_file_shown();
 	if (from.len == 0 || rt_path_compare(from, root) == 0) return false;
 	*parent = rt_path_parent(from);
 	return rt_path_compare(root, *parent) == 0 || rt_path_contains(root, *parent);
@@ -1069,7 +1066,7 @@ void rt_tree_select_parent(void)
 		rt_sidebar_select(RT_TAB_FILES);
 		rt_tree_select_path(path);
 		if (rt_state()->flow.navigating) rt_flow_show_folder(path);
-		rt_flow_set_focus(RT_FOCUS_LIST);
+		rt_sidebar_take_keyboard();
 	}
 	dd_arena_free(&scratch);
 }

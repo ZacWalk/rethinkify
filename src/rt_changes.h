@@ -139,6 +139,9 @@ dd_status rt_changes_show_at(dd_string path, rt_changes_landing landing, int32_t
 // True while the shown file's changes are awaited and the cursor has a change to go to.
 bool rt_changes_landing_pending(void);
 bool rt_changes_can_show_git(dd_string path);
+
+// Whether the active document's changes can be shown: not when it is binary, UTF-16 or read in part.
+bool rt_changes_document_has(void);
 void rt_changes_sync_document(void);
 void rt_changes_timer(void);
 void rt_changes_set_markers(bool markers);
@@ -185,6 +188,9 @@ bool rt_changes_shown(void);
 
 // The file Changes shows; empty when none.
 dd_string rt_changes_path(void);
+
+// The file on screen: the one Changes shows, which may be deleted, else the document. Empty when neither shows one.
+dd_string rt_changes_file_shown(void);
 
 // The current result for the shown file, or null when none has arrived yet.
 const rt_changes_model* rt_changes_current(void);

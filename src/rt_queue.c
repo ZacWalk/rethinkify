@@ -271,14 +271,6 @@ static bool queue_on_screen(void)
 	return rt_queue_shown() && !rt_state()->flow.mode.search;
 }
 
-// The file Changes or the editor shows; empty when neither shows one.
-static dd_string shown_path(void)
-{
-	if (rt_changes_shown()) return rt_changes_path();
-	const rt_doc* active = rt_docs_active(&rt_state()->docs);
-	return active != NULL ? rt_doc_path(active) : (dd_string){0};
-}
-
 // The entry the review's commands act on: the file Changes shows against HEAD or the checkpoint, else the queue's
 // cursor while the queue shows, else the document. False when none of them is an entry.
 static bool target_entry(rt_review_entry_view* out)
@@ -394,7 +386,7 @@ bool rt_queue_mark_reviewed_next(void)
 // Where the file shown is in the queue's order; count when it is not an entry.
 static size_t shown_at(const size_t* order, size_t count)
 {
-	const dd_string shown = shown_path();
+	const dd_string shown = rt_changes_file_shown();
 	rt_review_entry_view view;
 	for (size_t i = 0; i < count && shown.len > 0; ++i)
 		if (rt_review_entry_at(order[i], &view) && rt_path_compare(view.path, shown) == 0) return i;
@@ -466,9 +458,9 @@ bool rt_queue_step_change(bool forward)
 	rt_queue_changed_position(&at, &count);
 	const bool stays = app->changes.against_disk || count == 0 || (at != 0 && count == 1);
 	if (rt_changes_shown() && stays && rt_changes_step(forward, true)) return true;
-	if (!rt_changes_shown() && at != 0)
+	if (!rt_changes_shown() && at != 0 && rt_changes_document_has())
 	{
-		// The source is showing: from where it is being read
+		// The source is showing: from where it is being read. A file with no changes to show is stepped past.
 		const int32_t line = rt_docview_current_line();
 		const rt_doc* doc = rt_docs_active(&app->docs);
 		if (doc != NULL)

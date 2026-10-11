@@ -118,4 +118,10 @@ bool rt_settings_save_spell_check(sys_settings* ini, rt_spell_mode mode);
 // Writes Help/SendCrashReports alone. The Help menu writes it as it changes.
 bool rt_settings_save_send_crash_reports(sys_settings* ini, bool on);
 
+// Help/LastUpdateCheck: the day the release check last had an answer, in days since 1601-01-01 UTC, and after a space the
+// newer version it found, if any ("155206 1.4.0"). Reading answers false where there is none or it is not of that form;
+// version is then unset, and otherwise lies in storage, empty for none.
+bool rt_settings_read_update_check(const sys_settings* ini, dd_slice_u8 storage, uint32_t* day, dd_string* version);
+bool rt_settings_save_update_check(sys_settings* ini, uint32_t day, dd_string version);
+
 #endif

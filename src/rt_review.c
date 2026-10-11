@@ -456,7 +456,7 @@ static dd_string rev_note_context(const rt_docs* docs, dd_string path, int32_t l
 		return (dd_string){0};
 	}
 	rt_doc* doc = rt_docs_find(docs, path);
-	if (doc == NULL)
+	if (doc == NULL || rt_doc_encoding(doc) == RT_ENC_BINARY)
 	{
 		return (dd_string){0};
 	}

@@ -55,7 +55,7 @@ static const ui_def list_def[] = {
 	{.kind = UI_SEPARATOR, .state = offsetof(rt_history_list, rule)},
 	{.kind = UI_LIST, .id = HISTORY_LIST, .grow = 1, .flags = UI_SCROLL_SPLIT_RAIL,
 	 .state = offsetof(rt_history_list, list)},
-	{.kind = UI_BUTTON, .id = HISTORY_MORE, .height = 36, .style = UI_BUTTON_FLAT, .flags = UI_HIDDEN,
+	{.kind = UI_BUTTON, .id = HISTORY_MORE, .height = 36, .style = UI_BUTTON_FLAT, .flags = UI_HIDDEN | UI_FOCUSABLE,
 	 .text = DD_STR("Load older commits"), .state = offsetof(rt_history_list, more)},
 };
 
@@ -664,7 +664,7 @@ static bool step_commit(rt_history_state* s, bool forward, uint32_t landing)
 		(void)snprintf(s->message, sizeof s->message, "%s",
 		               !forward ? "That is the newest change"
 		               : rt_git_more(s->commits.data)
-		                   ? "That is the oldest change loaded; Load more lists older commits"
+		                   ? "That is the oldest change loaded; Load older commits lists more"
 		                   : "That is the oldest change");
 		rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_STATUS);
 		return false;
@@ -810,6 +810,11 @@ void rt_history_job_done(rt_ticket ticket, const dd_block* result)
 					break;
 				}
 			if (!found) s->restore_file = 0;
+			if (s->older_from != 0 && s->older_from < count)
+			{
+				selected = s->older_from;
+				s->restore_file = 0;
+			}
 		}
 		else if (!log && s->restore_file != 0)
 		{
@@ -829,6 +834,7 @@ void rt_history_job_done(rt_ticket ticket, const dd_block* result)
 			(void)rt_git_files(result, &count);
 			if (count > 0) selected = count - 1;
 		}
+		if (log) s->older_from = 0;
 		clear_list(list);
 		list->data = result;
 		result = NULL;
@@ -879,7 +885,10 @@ static uint32_t history_event(void* ctx, ui_view* view, const ui_event* e, ui_re
 	if (e->type == UI_EV_PRESS && e->id == HISTORY_MORE && list == &s->commits)
 	{
 		if (s->limit <= UINT32_MAX - HISTORY_PAGE) s->limit += HISTORY_PAGE;
+		(void)rt_git_entries(s->commits.data, &s->older_from);
 		request(s, RT_HISTORY_LOG);
+		// The button hides while the commits are read, and the list goes on from the first older one.
+		rt_history_focus();
 		return UI_DONE;
 	}
 	return rt_ui_common(view, e, reply);
@@ -915,6 +924,7 @@ void rt_history_reset_workspace(void)
 	clear_list(&s->files);
 	clear_patch(&s->patch);
 	s->restore_file = 0;
+	s->older_from = 0;
 	s->landing = RT_HISTORY_LAND_NONE;
 	s->limit = HISTORY_PAGE;
 	s->pending = RT_HISTORY_IDLE;
@@ -929,6 +939,7 @@ void rt_history_refresh(void)
 	if (!s->shown) return;
 	s->workspace = app->workspace.generation;
 	s->landing = RT_HISTORY_LAND_NONE;
+	s->older_from = 0;
 	request(s, RT_HISTORY_LOG);
 }
 

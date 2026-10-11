@@ -54,7 +54,8 @@ typedef struct rt_release_check
 } rt_release_check;
 
 // Reads the outcome of a release check from its HTTP status and body, against the current version, as app_updates.cpp's
-// latest_version does: 404 is no release yet, 0 is a failure to reach GitHub, any other status but 200 is a failure, and the
+// latest_version does: 404 is no release yet, 0 is a failure to reach GitHub, 403 and 429 are its limit on requests, any
+// other status but 200 is a failure, and the
 // body must be a JSON object. A draft or a prerelease is no release; a leading 'v' is dropped from the tag; and each version
 // is three unsigned numbers with dots between. The strings are copies in arena.
 dd_status rt_updates_latest_version(int32_t status, dd_string body, dd_string current, dd_arena* arena,
@@ -68,7 +69,8 @@ dd_status rt_updates_read_release(dd_string url, dd_string current, dd_arena* ar
 // (rt_updates_message); an automatic one only leaves the offer. A manual request joins any check already in flight.
 dd_status rt_updates_check_now(bool manual);
 
-// Checks once at desktop startup, but never for an agent or self-test run.
+// Checks at desktop startup, but never for an agent or self-test run, nor again on a day whose check had an answer: a newer
+// version that check found is then offered again without asking GitHub.
 dd_status rt_updates_startup(bool agent);
 
 // Opens the release page in the browser (Help > Download). A failure leaves its message for the window, and answers the

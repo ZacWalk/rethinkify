@@ -15,6 +15,7 @@
 #include "libdesktop/platform.h"
 #include "libdesktop/sys/launch.h"
 #include "libdesktop/sys/log.h"
+#include "libdesktop/sys/time.h"
 #include "libdesktop/text/json.h"
 
 #include <stdio.h>
@@ -30,6 +31,7 @@ enum
 	RT_UPDATES_CRASH_MAGIC = 0x48535243,  // CRSH: the folder and policy a crash send reads
 	// The storage a start asks the app data folder into: a path's length, as the platform gives it
 	RT_UPDATES_STORAGE = 4096,
+	RT_UPDATES_CHECK_BYTES = 64, // the text of Help/LastUpdateCheck
 };
 
 // ---- Text ---------------------------------------------------------------------------------------------------------------------
@@ -127,6 +129,9 @@ dd_status rt_updates_latest_version(const int32_t status, const dd_string body, 
 	out->error = empty_text();
 	if (status == 404) return DD_OK; // GitHub has no published stable release yet
 	if (status == 0) return fail(arena, out, "Could not reach GitHub to check for updates.");
+	// GitHub limits the requests of a network that has not signed in, which many people may share
+	if (status == 403 || status == 429)
+		return fail(arena, out, "GitHub is limiting update checks from this network. Try again later.");
 	if (status != 200)
 	{
 		char message[80];
@@ -249,9 +254,47 @@ dd_status rt_updates_check_now(const bool manual)
 	return DD_OK;
 }
 
+// Today, in days since 1601-01-01 UTC.
+static uint32_t today(void)
+{
+	return (uint32_t)(sys_utc_now() / (INT64_C(86400) * 10000000));
+}
+
+// Keeps the answer of a check, and saves it at once, so that a start later today neither asks again nor loses the offer.
+static void remember_check(const dd_string version)
+{
+	sys_settings* ini = rt_state()->ini;
+	if (ini == NULL) return;
+	sys_settings_begin(ini);
+	const bool set = rt_settings_save_update_check(ini, today(), version);
+	dd_error error = {0};
+	const dd_status status = sys_settings_commit(ini, &error);
+	if (!set || status != DD_OK)
+		sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("Save LastUpdateCheck"),
+		              dd_status_name(set ? status : DD_IO));
+}
+
 dd_status rt_updates_startup(bool agent)
 {
-	if (agent || rt_state()->shell.self_test) return DD_OK;
+	const rt_app* app = rt_state();
+	if (agent || app->shell.self_test) return DD_OK;
+	uint8_t storage[RT_UPDATES_CHECK_BYTES];
+	uint32_t day = 0;
+	dd_string version = empty_text();
+	if (app->ini != NULL &&
+	    rt_settings_read_update_check(app->ini, dd_slice_u8_make(storage, sizeof storage), &day, &version) &&
+	    day == today())
+	{
+		uint32_t found[3];
+		uint32_t installed[3];
+		if (parse_version(version, found) && parse_version(dd_string_cstr(RETHINKIFY_VERSION), installed) &&
+		    newer(found, installed))
+		{
+			set_available(version);
+			rt_flow_invalidate(RT_INVALID_TITLE);
+		}
+		return DD_OK;
+	}
 	return rt_updates_check_now(false);
 }
 
@@ -286,6 +329,7 @@ void rt_updates_job_done(const rt_ticket ticket, const dd_block* result)
 	{
 	case RT_RELEASE_AVAILABLE:
 		set_available(version);
+		remember_check(version);
 		if (manual)
 		{
 			(void)snprintf(text, sizeof text, "Rethinkify %.*s is available. Use the lightbulb to open downloads.",
@@ -296,6 +340,7 @@ void rt_updates_job_done(const rt_ticket ticket, const dd_block* result)
 		break;
 	case RT_RELEASE_NONE:
 		set_available(empty_text());
+		remember_check(empty_text());
 		if (manual) message = dd_string_cstr("No newer Rethinkify release is available.");
 		break;
 	case RT_RELEASE_FAILED:
@@ -397,6 +442,7 @@ dd_status rt_crash_send_pending(const dd_string folder, const dd_string stem, we
 		to.log.write = crash_log;
 		to.app_stem = stem;
 		to.alloc = rt_alloc();
+		to.cancel = &rt_state()->jobs.stopping;
 		if (transport != NULL) to.transport = *transport;
 		status = web_crash_send(&reports, &policy, &to, sent, error);
 	}
@@ -469,7 +515,7 @@ dd_status rt_crash_send_in(const dd_string folder, const web_crash_policy policy
 }
 
 // The start sends the reports the earlier runs left on a job, so that the start does not wait for the network; at exit
-// rt_jobs_stop drops a send still waiting, and waits for one in flight as it does for the release check
+// rt_jobs_stop drops a send still waiting and cancels one in flight, whose reports are kept for the next start
 dd_status rt_crash_start(void)
 {
 	uint8_t storage[RT_UPDATES_STORAGE];

@@ -544,3 +544,31 @@ bool rt_settings_save_send_crash_reports(sys_settings* ini, const bool on)
 {
 	return sys_settings_set_bool(ini, dd_string_cstr("Help"), dd_string_cstr("SendCrashReports"), on);
 }
+
+bool rt_settings_read_update_check(const sys_settings* ini, const dd_slice_u8 storage, uint32_t* day,
+                                   dd_string* version)
+{
+	dd_string text = ld_string_make(NULL, 0);
+	if (!read_text(ini, "Help", "LastUpdateCheck", storage.p, storage.len, &text)) return false;
+	uint64_t value = 0;
+	size_t i = 0;
+	for (; i < text.len && text.p[i] >= '0' && text.p[i] <= '9'; ++i)
+	{
+		value = value * 10 + (uint64_t)(text.p[i] - '0');
+		if (value > UINT32_MAX) return false;
+	}
+	if (i == 0 || (i < text.len && text.p[i] != ' ')) return false;
+	*day = (uint32_t)value;
+	*version = i < text.len ? ld_string_make(text.p + i + 1, text.len - i - 1) : ld_string_make(NULL, 0);
+	return true;
+}
+
+bool rt_settings_save_update_check(sys_settings* ini, const uint32_t day, const dd_string version)
+{
+	char text[RT_KEY_BUFFER];
+	const int32_t n = version.len == 0 ? snprintf(text, sizeof text, "%u", (unsigned)day)
+	                                   : snprintf(text, sizeof text, "%u %.*s", (unsigned)day, (int)version.len,
+	                                              (const char*)version.p);
+	if (n < 0 || (size_t)n >= sizeof text) return false;
+	return sys_settings_set_text(ini, dd_string_cstr("Help"), dd_string_cstr("LastUpdateCheck"), dd_string_cstr(text));
+}

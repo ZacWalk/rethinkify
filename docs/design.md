@@ -87,7 +87,8 @@ repository, or the window is too narrow. The arrows have a ground, as a push but
 
 In History the arrows go on from a commit's last file to the next older commit, and stop at the oldest and the newest.
 The count is the file's place in its commit. The address box shows the commit, and what is typed there finds one by its
-subject, author, repository or the start of its hash. It searches the commits listed; **Load more** lists older ones.
+subject, author, repository or the start of its hash. It searches the commits listed; **Load older commits** lists
+more and goes to the first of them.
 
 `rt_bar_fit` budgets each row in logical units on resize and when its contents change. It starts with the full
 controls each time, then takes the compact alternatives in table order. The title keeps the address box, the logo, the
@@ -387,8 +388,10 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
   (`git cat-file -p`) or, for an edited file outside Git, the saved text. A status refresh can update the baseline
   even when the buffer hasn't changed. The gutter and both diff layouts share the result. Switching layouts
   doesn't add a stop to Back or Forward.
-- **Explicit comparisons** can use the file on disk or the review checkpoint. Git comparisons skip binary and
-  UTF-16 documents. A deleted text file opens with an empty working side, without loading a document.
+- **Explicit comparisons** can use the file on disk or the review checkpoint. Git comparisons skip binary,
+  UTF-16 and UTF-32 documents, and files over 2 MB, which are read in part: Rethinkify shows the file itself and says
+  why. A deleted text file opens with an empty working side, without loading a document; the address box, the
+  selected file and the status bar name it.
 
 ## History
 

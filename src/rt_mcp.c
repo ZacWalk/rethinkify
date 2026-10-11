@@ -12,6 +12,7 @@
 #include "rt_mcp.h"
 
 #include "rt_app.h"
+#include "rt_changes.h"
 #include "rt_chrome.h"
 #include "rt_cmd.h"
 #include "rt_cparse.h"
@@ -461,8 +462,9 @@ static void rt_mcp_view_write(ui_agent_out* out)
 	dd_arena* scratch = rt_mcp_scratch();
 	const dd_arena_mark mark = dd_arena_save(scratch);
 	rt_doc* doc = rt_docs_active(&app->docs);
-	const dd_string document = doc != NULL ? rt_doc_path(doc) : dd_string_cstr("");
-	const bool modified = doc != NULL && txt_buffer_is_modified(rt_doc_buffer(doc));
+	const dd_string document = rt_changes_file_shown();
+	const bool modified = doc != NULL && rt_path_compare(document, rt_doc_path(doc)) == 0 &&
+	                      txt_buffer_is_modified(rt_doc_buffer(doc));
 	const bool searching = app->flow.mode.search;
 	const bool review_panel = app->sidebar.tab == RT_TAB_REVIEW;
 	const rt_view_content content = app->flow.mode.content;

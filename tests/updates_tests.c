@@ -27,12 +27,14 @@ typedef struct post_count
 {
 	size_t posts;
 	bool version;
+	bool cancellable;
 } post_count;
 
 static int32_t counting_post(void* ctx, const web_request* request)
 {
 	post_count* count = ctx;
 	++count->posts;
+	count->cancellable = request->cancel == &rt_state()->jobs.stopping;
 	static const char field[] = "name=\"diffractor\"\r\nContent-Type: text/plain; charset=\"utf-8\"\r\n\r\n1.2.3\r\n";
 	for (size_t i = 0; i + sizeof field - 1 <= request->body.len; ++i)
 	{
@@ -65,8 +67,10 @@ static void should_retry_a_report_with_the_crashed_release(rt_test_run* run)
 	sys_file_info info;
 	rt_test_expect_true(run,
 	                    rt_crash_send_pending(folder, stem, policy, &transport, &sent, NULL) == DD_OK && sent == 0 &&
-	                        counts.posts == 1 && counts.version && sys_path_info(path, &info, NULL) == DD_OK,
-	                    dd_string_cstr("the site gets the crashed release and 429 leaves the report"));
+	                        counts.posts == 1 && counts.version && counts.cancellable &&
+	                        sys_path_info(path, &info, NULL) == DD_OK,
+	                    dd_string_cstr(
+							"the site gets the crashed release, closing cancels the post, and 429 leaves the report"));
 	rt_test_expect_true(run,
 	                    rt_crash_send_pending(folder, stem, policy, &transport, &sent, NULL) == DD_OK && sent == 1 &&
 	                        counts.posts == 2 && sys_path_info(path, &info, NULL) == DD_NOT_FOUND,
@@ -131,6 +135,10 @@ static void should_read_the_release_as_the_release_check_does(rt_test_run* run)
 	expect_release(run, 404, "", "1.1.0", RT_RELEASE_NONE, "");
 	expect_release(run, 0, "", "1.1.0", RT_RELEASE_FAILED, "Could not reach GitHub to check for updates.");
 	expect_release(run, 500, "{}", "1.1.0", RT_RELEASE_FAILED, "GitHub update check returned HTTP 500.");
+	expect_release(run, 403, "{}", "1.1.0", RT_RELEASE_FAILED,
+	               "GitHub is limiting update checks from this network. Try again later.");
+	expect_release(run, 429, "{}", "1.1.0", RT_RELEASE_FAILED,
+	               "GitHub is limiting update checks from this network. Try again later.");
 	expect_release(run, 200, "not json", "1.1.0", RT_RELEASE_FAILED, "GitHub returned an invalid release response.");
 	expect_release(run, 200, "[1]", "1.1.0", RT_RELEASE_FAILED, "GitHub returned an invalid release response.");
 	expect_release(run, 200, "{\"tag_name\":\"v1.2.0\",\"draft\":true}", "1.1.0", RT_RELEASE_NONE, "");
@@ -265,6 +273,100 @@ static void should_offer_a_new_release_from_the_startup_job(rt_test_run* run)
 	sys_event_destroy(&f.delivered);
 }
 
+// What the next start finds: an updates state with nothing offered.
+static void forget_the_offer(rt_app* app)
+{
+	dd_arena_free(&app->updates.text);
+	app->updates = (rt_updates_state){0};
+}
+
+static void should_ask_once_a_day_and_keep_the_offer(rt_test_run* run)
+{
+	rt_app* app = rt_state();
+	const sys_settings_config config = {.max_entries = 64, .max_bytes = 4096};
+	const dd_slice_u8 storage = dd_arena_bytes(rt_test_arena(run), sys_settings_size(&config));
+	sys_settings* ini = NULL;
+	if (!rt_test_expect_true(run, sys_settings_open_overlay(storage, &config, NULL, &ini) == DD_OK,
+	                         dd_string_cstr("private settings")))
+		return;
+	update_fixture f = {.status = 503};
+	if (sys_event_init(&f.delivered, false, false, NULL) != DD_OK)
+	{
+		rt_test_expect_true(run, false, dd_string_cstr("the delivery event starts"));
+		return;
+	}
+	const rt_seams saved = *rt_seams_get();
+	rt_seams seams = saved;
+	seams.ctx = &f;
+	seams.fetch_text = fetch_release;
+	seams.post = release_post;
+	rt_seams_set(&seams);
+	sys_settings* const original = app->ini;
+	const bool self_test = app->shell.self_test;
+	app->ini = ini;
+	app->shell.self_test = false;
+	const bool started = rt_jobs_start(&app->jobs, 2, NULL) == DD_OK;
+	rt_test_expect_true(run, started, dd_string_cstr("the scheduler starts"));
+	if (started)
+	{
+		uint8_t text[64];
+		const dd_slice_u8 room = dd_slice_u8_make(text, sizeof text);
+		uint32_t day = 0;
+		dd_string version = {0};
+		(void)rt_updates_startup(false);
+		(void)finish_check(run, &f);
+		rt_test_expect_true(run, !rt_settings_read_update_check(ini, room, &day, &version),
+		                    dd_string_cstr("a check with no answer is not remembered"));
+
+		f.status = 200;
+		f.body = dd_string_cstr("{\"tag_name\":\"v99.10.2\"}");
+		(void)rt_updates_startup(false);
+		(void)finish_check(run, &f);
+		rt_test_expect_equal_size(run, 2, f.requests, dd_string_cstr("the start after a failure asks again"));
+
+		forget_the_offer(app);
+		rt_test_expect_true(run, rt_updates_startup(false) == DD_OK && !app->updates.checking && f.requests == 2,
+		                    dd_string_cstr("a second start that day does not ask"));
+		rt_test_expect_equal_string(run, dd_string_cstr("99.10.2"), rt_updates_available_version(),
+		                            dd_string_cstr("and still offers the version found"));
+
+		forget_the_offer(app);
+		rt_test_expect_true(run, rt_settings_read_update_check(ini, room, &day, &version),
+		                    dd_string_cstr("the check is in the store"));
+		rt_settings_save_update_check(ini, day, dd_string_cstr("0.0.1"));
+		(void)rt_updates_startup(false);
+		rt_test_expect_true(run, !app->updates.checking && rt_updates_available_version().len == 0,
+		                    dd_string_cstr("a version since installed is not offered"));
+
+		rt_settings_save_update_check(ini, day - 1, dd_string_cstr("99.10.2"));
+		f.body = dd_string_cstr("{\"tag_name\":\"v0.0.1\"}");
+		(void)rt_updates_startup(false);
+		rt_test_expect_true(run, app->updates.checking, dd_string_cstr("the next day asks again"));
+		(void)finish_check(run, &f);
+		rt_test_expect_true(run,
+		                    rt_settings_read_update_check(ini, room, &day, &version) && version.len == 0 &&
+		                        rt_updates_available_version().len == 0,
+		                    dd_string_cstr("no newer release clears the offer"));
+
+		sys_settings_set_text(ini, dd_string_cstr("Help"), dd_string_cstr("LastUpdateCheck"), dd_string_cstr("soon"));
+		(void)rt_updates_startup(false);
+		rt_test_expect_true(run, app->updates.checking, dd_string_cstr("a value that is no day is no check"));
+		(void)finish_check(run, &f);
+		rt_jobs_stop(&app->jobs);
+	}
+	app->ini = original;
+	app->shell.self_test = self_test;
+	rt_updates_message_done();
+	forget_the_offer(app);
+	rt_seams_set(&saved);
+	sys_event_destroy(&f.delivered);
+}
+
+static void should_ask_once_a_day_and_keep_the_offer_case(dd_test* t)
+{
+	rt_test_case(t, should_ask_once_a_day_and_keep_the_offer);
+}
+
 static void should_read_the_release_as_the_release_check_does_case(dd_test* t)
 {
 	rt_test_case(t, should_read_the_release_as_the_release_check_does);
@@ -364,6 +466,7 @@ static const dd_test_case cases[] = {
 	{"should_read_a_release_through_the_web_layer", should_read_a_release_through_the_web_layer_case},
 	{"should_send_nothing_when_the_folder_holds_no_report", should_send_nothing_when_the_folder_holds_no_report_case},
 	{"should_offer_a_new_release_from_the_startup_job", should_offer_a_new_release_from_the_startup_job_case},
+	{"should_ask_once_a_day_and_keep_the_offer", should_ask_once_a_day_and_keep_the_offer_case},
 	{"should_send_the_crash_reports_on_a_job", should_send_the_crash_reports_on_a_job_case},
 };
 

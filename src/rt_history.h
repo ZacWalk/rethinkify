@@ -83,6 +83,7 @@ typedef struct rt_history_state
 	rt_history_step running;
 	uint32_t workspace;
 	uint32_t limit;
+	size_t older_from; // the first commit past those listed when older ones were asked for, or 0
 	uint64_t restore_file;
 	uint32_t landing; // what a step does with the files and the patch being read (rt_history_landing)
 	bool shown;

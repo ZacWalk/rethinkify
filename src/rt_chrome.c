@@ -154,11 +154,7 @@ dd_string rt_chrome_place(char* out, size_t cap)
 	if (cap == 0) return (dd_string){0};
 	const dd_string root = rt_flow_root();
 	dd_string path = rt_state()->flow.changes_folder;
-	if (path.len == 0)
-	{
-		const rt_doc* doc = rt_docs_active(&rt_state()->docs);
-		if (doc != NULL) path = rt_doc_path(doc);
-	}
+	if (path.len == 0) path = rt_changes_file_shown();
 	if (path.len == 0) path = root;
 	if (root.len > 0 && (rt_path_compare(root, path) == 0 || rt_path_contains(root, path)))
 	{
@@ -185,11 +181,11 @@ static dd_string folder_name(void)
 	return leaf.len > 0 ? leaf : root;
 }
 
-static void sync_repository(rt_status_view* v, rt_doc* doc)
+static void sync_repository(rt_status_view* v, dd_string path)
 {
 	v->repository_text[0] = '\0';
-	if (doc == NULL || rt_doc_path(doc).len == 0) return;
-	const uint32_t index = rt_workspace_repo_index_of(rt_doc_path(doc));
+	if (path.len == 0) return;
+	const uint32_t index = rt_workspace_repo_index_of(path);
 	rt_repo repo;
 	if (index == RT_WORKSPACE_NO_REPO || !rt_workspace_repo_at(index, &repo) || !repo.git) return;
 	rt_repo_status status = {0};
@@ -327,7 +323,10 @@ void rt_chrome_sync_status(void)
 {
 	rt_status_view* v = &rt_state()->chrome.status;
 	rt_doc* doc = rt_docs_active(&rt_state()->docs);
-	if (rt_state()->flow.changes_folder.len != 0) doc = NULL;
+	const bool folder_changes = rt_state()->flow.changes_folder.len != 0;
+	const dd_string shown = folder_changes ? (dd_string){0} : rt_changes_file_shown();
+	// A deleted file Changes shows leaves the last document open behind it
+	if (doc != NULL && (folder_changes || rt_path_compare(shown, rt_doc_path(doc)) != 0)) doc = NULL;
 	const rt_view_content content = rt_state()->flow.mode.content;
 	const bool history = rt_state()->timeline.shown;
 	const bool changes = rt_changes_shown();
@@ -335,7 +334,7 @@ void rt_chrome_sync_status(void)
 	const bool editing_text = document_controls && !changes && content == RT_VIEW_EDIT_TEXT;
 	const dd_string folder = folder_name();
 	put_text(v->folder_text, sizeof v->folder_text, folder.len > 0 ? folder : dd_string_cstr("Open Folder"));
-	sync_repository(v, history ? NULL : doc);
+	sync_repository(v, history ? (dd_string){0} : shown);
 	const dd_string hover = rt_docview_hover_text();
 	put_text(v->message_text, sizeof v->message_text, hover.len == 0 ? message_text() : hover);
 	if (history && !rt_state()->address.open)

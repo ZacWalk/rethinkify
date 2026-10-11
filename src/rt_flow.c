@@ -2029,7 +2029,7 @@ static void show_folder(dd_string path)
 	if (rt_state()->timeline.shown) rt_history_show(false);
 	rt_changes_close();
 	f->changes_folder = copy;
-	rt_flow_set_focus(RT_FOCUS_LIST);
+	rt_sidebar_take_keyboard();
 	rt_flow_invalidate(RT_INVALID_TITLE);
 }
 

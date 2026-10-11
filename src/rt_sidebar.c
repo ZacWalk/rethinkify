@@ -85,11 +85,12 @@ static const ui_field tree_fields[] = {
 };
 
 static const ui_def file_row[] = {
-	{.kind = UI_ROW, .children = 5, .gap = 4, .align = UI_ALIGN_CENTRE},
+	{.kind = UI_ROW, .children = 4, .gap = 4, .align = UI_ALIGN_CENTRE},
 	{.kind = UI_ICON, .field = FILE_ICON},
-	// Give the name the remaining space rather than clipping digits off the counts.
-	{.kind = UI_LABEL, .width = 1, .grow = 1, .field = FILE_TITLE},
-	{.kind = UI_LABEL, .style = UI_TEXT_SMALL, .field = FILE_BADGE},
+	// The counts keep their digits, the name takes what it needs of the rest, and the project's detail has what is left.
+	{.kind = UI_ROW, .children = 2, .width = 1, .grow = 1, .gap = 4, .align = UI_ALIGN_CENTRE},
+	{.kind = UI_LABEL, .field = FILE_TITLE},
+	{.kind = UI_LABEL, .width = 1, .grow = 1, .align = UI_JUSTIFY_END, .style = UI_TEXT_SMALL, .field = FILE_BADGE},
 	{.kind = UI_LABEL, .style = UI_TEXT_BADGE, .field = FILE_ADDED},
 	{.kind = UI_LABEL, .style = UI_TEXT_ERROR, .field = FILE_REMOVED},
 };
@@ -229,7 +230,8 @@ void rt_sidebar_sync(uint32_t bits)
 	}
 	rt_queue_bind();
 	ui_update_view(&v->view);
-	if (keyboard_moves) rt_sidebar_focus();
+	if (keyboard_moves || (s->takes_keyboard && rt_state()->flow.focus == RT_FOCUS_LIST)) rt_sidebar_focus();
+	s->takes_keyboard = false;
 }
 
 uint32_t rt_sidebar_fn(void* app, ui_view* view, const ui_event* e, ui_reply* reply)
@@ -310,6 +312,12 @@ void rt_sidebar_focus(void)
 	                    : rt_state()->sidebar.tab == RT_TAB_REVIEW ? RT_SIDE_REVIEW
 	                                                               : RT_SIDE_FILES;
 	(void)ui_focus(&rt_state()->sidebar.view.view, id);
+}
+
+void rt_sidebar_take_keyboard(void)
+{
+	rt_flow_set_focus(RT_FOCUS_LIST);
+	rt_state()->sidebar.takes_keyboard = true;
 }
 
 void rt_sidebar_select(rt_sidebar_tab tab)

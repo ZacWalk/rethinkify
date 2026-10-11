@@ -68,12 +68,16 @@ system, not one under `/mnt/c`. Check the payload's modes with `dpkg-deb -c` bef
 The program asks GitHub's latest-release API for the newest stable release and never downloads or installs one:
 
 - **A desktop start** checks on a worker (`RT_JOB_UPDATES`). An agent's session, a `-tool:` call, the self-test and
-  the console modes do not check.
+  the console modes do not check. It asks once a day: an answer is kept in `Help/LastUpdateCheck`, the day and any
+  newer version found, and a later start that day shows that version again without asking. A check that failed is not
+  kept, so the next start asks.
 - The tag is read without its leading `v` and compared with the compiled version; only a strictly newer one counts.
   The title bar's lightbulb and **Help > Open Update Downloads** then show, and both open the latest release's page in
   the browser.
 - **Help > Check for Updates** asks again and reports the outcome in a question: the new version, with Download and
-  Later; that no newer release is available; or the error. A failed check at the start is only logged.
+  Later; that no newer release is available; or the error. It asks whatever the day. GitHub limits the requests of a
+  network that has not signed in (403 or 429), and the message then says to try later. A failed check at the start is
+  only logged.
 - The fetch, as each registry check's, gives up on an answer over 64 MB or a transfer longer than two minutes, and
   closing the program cancels it.
 
@@ -93,6 +97,7 @@ and record delivery outcomes. The site's `diffractor` form field carries the rel
   changes so that a crash before the window closes still honours it: with it off, the next desktop start removes the
   reports unsent. A report whose run said it may not be sent is removed by any start, and one
   that cannot be sent for want of a network is kept for the next.
+- **Closing** cancels a send under way, and its reports are kept for the next start.
 
 ## Where this lives
 
@@ -104,4 +109,4 @@ and record delivery outcomes. The site's `diffractor` form field carries the rel
   (`rt_crash_start`, `rt_crash_send_in`, `rt_crash_send_pending`); `tests/updates_tests.c` tests the check, a send
   with no report and the send's job.
 - `src/rt_main.c`: `rt_start` and the run's crash text (`set_crash_text`); `src/main.c`: the `pf_config`.
-- `src/rt_settings.c`: `Help/SendCrashReports`; `src/rt_cmd.c`: the Help commands.
+- `src/rt_settings.c`: `Help/SendCrashReports` and `Help/LastUpdateCheck`; `src/rt_cmd.c`: the Help commands.

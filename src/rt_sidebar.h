@@ -101,6 +101,7 @@ typedef struct rt_sidebar_state
 	rt_sidebar_tab tab;
 	bool projects_expanded; // View/ProjectsExpanded
 	bool keyboard;          // one of its lists, or the search box, has the keyboard
+	bool takes_keyboard;    // the next sync gives it the keyboard
 } rt_sidebar_state;
 
 // The rows of the sidebar's right-click menus that are its own (rt_menu.c answers RT_SECTION_SIDE with them, as
@@ -144,6 +145,9 @@ uint8_t rt_sidebar_item_state(bool selected, bool focused, bool open);
 
 // Gives the keyboard to the list the sidebar shows, or to the search box.
 void rt_sidebar_focus(void);
+
+// Gives it the keyboard at the next sync, when the page to have it shows.
+void rt_sidebar_take_keyboard(void);
 
 // Shows tab, and asks for a sync.
 void rt_sidebar_select(rt_sidebar_tab tab);
