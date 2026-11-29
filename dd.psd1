@@ -6,12 +6,16 @@
         'default-target' = 'dde'
     }
     dependencies = @{
-        owner = 'application'
+        owner = 'dd'
     }
     build = @{
         'x64-windows' = @{
             debug = 'debug'
             release = 'release'
+        }
+        'x64-linux' = @{
+            debug = 'linux-debug'
+            release = 'linux-release'
         }
     }
     targets = @(

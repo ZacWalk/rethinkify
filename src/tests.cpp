@@ -39,6 +39,18 @@ static core::file_path test_file_path(const std::string_view name)
 	return platform::current_directory().combine_file(name);
 }
 
+// A path the tests write the Windows way, as this platform spells it: core writes its own separator
+static std::string spelled(const std::string_view path)
+{
+	return core::file_path{path}.str();
+}
+
+// A rooted folder that need not exist: on a drive on Windows, under the root elsewhere
+static core::file_path rooted_test_folder(const std::string_view name)
+{
+	return core::file_path{std::format("{}{}", core::windows_path_semantics ? "c:\\" : "/", name)};
+}
+
 // The window and measurement stubs live in libdesktop-ui, so every application that
 // tests a view shares one copy and only one has to change when the shared control contract does.
 using stub_control_host = ui::test::fake_control_host;
@@ -89,7 +101,7 @@ public:
 	ui::frame_ptr create_popup(const ui::frame_host_weak_ptr&, const render::color_style&) override { return nullptr; }
 	std::shared_ptr<ui::frame_host> listener() const override { return frame_host; }
 	void text_input(bool, core::recti) override {}
-	void caret_timer(bool, uint32_t) override {}
+	void caret_timer(bool, std::chrono::milliseconds) override {}
 	bool is_dialog() const override { return false; }
 	void close(bool) override {}
 };
@@ -348,6 +360,70 @@ static void should_find_in_text()
 	should::is_equal(static_cast<int>(std::string_view::npos), static_cast<int>(find_in_text("Hello", "xyz")));
 	should::is_equal(static_cast<int>(std::string_view::npos), static_cast<int>(find_in_text("", "abc")));
 	should::is_equal(static_cast<int>(std::string_view::npos), static_cast<int>(find_in_text("abc", "")));
+	should::is_equal(4, static_cast<int>(find_in_text("say Hello", "Hello", true)), "case kept, a capital first");
+	should::is_equal(static_cast<int>(std::string_view::npos), static_cast<int>(find_in_text("hello", "Hello", true)));
+}
+
+// Find's matches: smart case, never overlapping, and the next one after the selection either way round
+static void should_find_text_in_lines_and_step_through_it()
+{
+	const std::vector<std::string> lines{"Alpha beta", "gamma ALPHA", "", "alphalpha"};
+	const auto where = [](const std::vector<quick_open::text_match>& matches)
+	{
+		return join(matches, [](const quick_open::text_match& m) { return std::format("{}:{}", m.line, m.column); },
+		            " ");
+	};
+	const auto matches = quick_open::find_text(lines, "alpha");
+	should::is_equal("0:0 1:6 3:0", where(matches), "case ignored, and a match never overlaps the one before");
+	should::is_equal("0:0", where(quick_open::find_text(lines, "Alpha")), "a capital makes case count");
+	should::is_equal("0:0 1:6", where(quick_open::find_text(lines, "alpha", 2)), "as many as asked for");
+
+	const auto next = [&](const text_selection& s, const bool forward)
+	{
+		return quick_open::next_match(matches, s, forward);
+	};
+	should::is_equal(0, next(text_selection{0, 0, 0, 0}, true), "the caret on a match finds it");
+	should::is_equal(1, next(text_selection{0, 0, 5, 0}, true), "the match selected finds the one after it");
+	should::is_equal(0, next(text_selection{9, 3, 9, 3}, true), "past the last, round to the first");
+	should::is_equal(0, next(text_selection{6, 1, 11, 1}, false), "back from a match, the one before it");
+	should::is_equal(2, next(text_selection{0, 0, 5, 0}, false), "back from the first, round to the last");
+	should::is_equal(-1, quick_open::next_match({}, text_selection{}, true), "none where nothing matched");
+}
+
+// The rows a side-by-side view shows: lines kept across from each other, one replaced beside its replacement, and
+// what only one side has across from a gap
+static void should_line_up_two_versions_side_by_side()
+{
+	const auto kinds = [](const std::vector<diff::row>& rows)
+	{
+		return join(rows, [](const diff::row& r)
+		{
+			switch (r.kind)
+			{
+			case diff::row_kind::same: return std::format("{}={}", r.left, r.right);
+			case diff::row_kind::changed: return std::format("{}~{}", r.left, r.right);
+			case diff::row_kind::removed: return std::format("{}-", r.left);
+			default: return std::format("+{}", r.right);
+			}
+		}, " ");
+	};
+
+	const std::vector<std::string> head{"a", "b", "c", "d", "e"};
+	const std::vector<std::string> work{"a", "B", "c", "e", "f"};
+	const auto rows = diff::side_by_side(head, work);
+	should::is_equal("0=0 1~1 2=2 3- 4=3 +4", kinds(rows), "kept, replaced, removed and added");
+	should::is_equal("1 3 5", join(diff::change_starts(rows), [](const int i) { return std::to_string(i); }, " "),
+	                 "where each change starts");
+	should::is_equal("0=0 1=1", kinds(diff::side_by_side(head, std::vector<std::string>{"a", "b"})).substr(0, 7),
+	                 "what both start with is kept");
+	should::is_equal("0~0 1~1 +2", kinds(diff::side_by_side(std::vector<std::string>{"x", "y"},
+	                                                        std::vector<std::string>{"p", "q", "r"}, 1)),
+	                 "too different to align, all of one replaced by all of the other");
+
+	const auto ends = diff::common_ends("int two;", "int deux;");
+	should::is_equal_true(ends.prefix == 4 && ends.suffix == 1, "a replaced line marks only what changed in it");
+	const auto accented = diff::common_ends("caf\xC3\xA9 x", "caf\xC3\xA8 x");
+	should::is_equal_true(accented.prefix == 3 && accented.suffix == 2, "never in the middle of a character");
 }
 
 static void should_combine_lines()
@@ -458,17 +534,20 @@ static void should_file_path_ops()
 
 	const core::file_path p("C:\\code\\project");
 	const auto combined = core::folder_path{p.str()}.combine_file("file.txt");
-	should::is_equal("C:\\code\\project\\file.txt", combined.str());
+	should::is_equal(spelled("C:\\code\\project\\file.txt"), combined.str());
 
 	should::is_equal_true(core::is_path_sep('/'));
 	should::is_equal_true(core::is_path_sep('\\'));
 	should::is_equal(false, core::is_path_sep('x'));
 
-	// Path separator normalization
+	// Path separator normalization: either separator in, the platform's own out
 	should::is_equal_true(core::file_path{"c:\\folder"} == core::file_path{"c:/folder"}, "slash vs backslash");
-	should::is_equal("c:\\folder", core::file_path{"c:/folder"}.str(), "forward slash normalized");
-	should::is_equal("c:\\folder", core::file_path{"c:\\folder\\"}.str(), "trailing sep stripped");
-	should::is_equal("C:\\", core::file_path{"C:\\"}.str(), "root preserved");
+	const auto native = core::windows_path_semantics ? "c:\\folder" : "c:/folder";
+	const auto foreign = core::windows_path_semantics ? "c:/folder" : "c:\\folder";
+	should::is_equal(native, core::file_path{foreign}.str(), "the other separator normalized");
+	should::is_equal(native, core::file_path{"c:\\folder\\"}.str(), "trailing sep stripped");
+	const auto root = core::windows_path_semantics ? "C:\\" : "/";
+	should::is_equal(root, core::file_path{root}.str(), "root preserved");
 }
 
 // ── encoding detection tests ───────────────────────────────────────────────────
@@ -657,13 +736,13 @@ static void should_md_highlight_heading()
 
 	const auto h1_count = test_md_parse("# Hello", blocks);
 	should::is_equal(2, h1_count, "md h1 block count");
-	should::is_equal(0, blocks[0]._char_pos, "md h1 marker pos");
-	should::is_equal(2, blocks[1]._char_pos, "md h1 content pos");
+	should::is_equal(0, blocks[0].pos, "md h1 marker pos");
+	should::is_equal(2, blocks[1].pos, "md h1 content pos");
 
 	const auto h2_count = test_md_parse("## World", blocks);
 	should::is_equal(2, h2_count, "md h2 block count");
-	should::is_equal(0, blocks[0]._char_pos, "md h2 marker pos");
-	should::is_equal(3, blocks[1]._char_pos, "md h2 content pos");
+	should::is_equal(0, blocks[0].pos, "md h2 marker pos");
+	should::is_equal(3, blocks[1].pos, "md h2 content pos");
 }
 
 static void should_md_highlight_bold()
@@ -692,7 +771,7 @@ static void should_md_highlight_list()
 	text_block blocks[64];
 	const auto count = test_md_parse("- list item", blocks);
 	should::is_equal_true(count >= 2, "md list block count");
-	should::is_equal(0, blocks[0]._char_pos, "md list bullet pos");
+	should::is_equal(0, blocks[0].pos, "md list bullet pos");
 }
 
 // ── Code highlighting ──────────────────────────────────────────────────────────────────
@@ -706,7 +785,7 @@ struct highlight_result
 	[[nodiscard]] style style_at(const int char_pos) const
 	{
 		auto result = style::normal_text;
-		for (int i = 0; i < count && blocks[i]._char_pos <= char_pos; i++) result = blocks[i]._color;
+		for (int i = 0; i < count && blocks[i].pos <= char_pos; i++) result = blocks[i].style;
 		return result;
 	}
 };
@@ -805,9 +884,12 @@ static void should_highlight_powershell()
 	should::is_equal(static_cast<int>(style::code_keyword), static_cast<int>(keyword.style_at(0)), "ps1 keyword");
 
 	// PowerShell keywords are case-insensitive
-	const auto upper = run_highlighter(path, "FOREACH ($x in $y) {}");
+	const auto upper = run_highlighter(path, "FUNCTION Get-Thing {}");
 	should::is_equal(static_cast<int>(style::code_keyword), static_cast<int>(upper.style_at(0)),
 	                 "ps1 keyword is case insensitive");
+	const auto loop = run_highlighter(path, "FOREACH ($x in $y) {}");
+	should::is_equal(static_cast<int>(style::code_control), static_cast<int>(loop.style_at(0)),
+	                 "ps1 control flow is set apart, whatever its case");
 
 	const auto comment = run_highlighter(path, "$x = 1 # note");
 	should::is_equal(static_cast<int>(style::code_comment), static_cast<int>(comment.style_at(7)), "ps1 comment");
@@ -910,46 +992,33 @@ static void should_match_gitignore_double_star()
 
 // ── app_state tests ────────────────────────────────────────────────────────────────────
 
-// sync_scheduler — Test stub that executes tasks immediately on the calling thread.
-class sync_scheduler final : public async_scheduler
+// Holds the work it is handed until pump() runs it, as the message loop would, so a test sees production's order rather
+// than each piece run at once, as platform::executor::immediate() runs it
+struct deferred_executor
 {
-public:
-	void run_async(const std::function<void()> task) override
-	{
-		if (task) task();
-	}
-	void run_ui(const std::function<void()> task) override
-	{
-		if (task) task();
-	}
-};
+	std::vector<std::function<void()>> background;
+	std::vector<std::function<void()>> foreground;
 
-// deferred_scheduler — Queues work the way the real message loop does, so tests
-// see the same ordering as production instead of everything completing inline.
-class deferred_scheduler final : public async_scheduler
-{
-	std::vector<std::function<void()>> _async;
-	std::vector<std::function<void()>> _ui;
-
-public:
-	void run_async(std::function<void()> task) override
+	platform::executor executor()
 	{
-		if (task) _async.push_back(std::move(task));
-	}
-	void run_ui(std::function<void()> task) override
-	{
-		if (task) _ui.push_back(std::move(task));
+		const auto holds = [](std::vector<std::function<void()>>& held)
+		{
+			return [&held](std::function<void()> task)
+			{
+				if (!task) return false;
+				held.push_back(std::move(task));
+				return true;
+			};
+		};
+		return {holds(background), holds(foreground)};
 	}
 
 	void pump()
 	{
-		for (int round = 0; round < 32 && !(_async.empty() && _ui.empty()); round++)
+		for (int round = 0; round < 32 && !(background.empty() && foreground.empty()); round++)
 		{
-			auto async_tasks = std::exchange(_async, {});
-			for (auto& t : async_tasks) t();
-
-			auto ui_tasks = std::exchange(_ui, {});
-			for (auto& t : ui_tasks) t();
+			for (auto& task : std::exchange(background, {})) task();
+			for (auto& task : std::exchange(foreground, {})) task();
 		}
 	}
 };
@@ -963,7 +1032,7 @@ static platform::child_process_ptr refuse_spawn(const core::file_path&, std::spa
 
 static std::shared_ptr<app_state> create_test_app()
 {
-	auto state = std::make_shared<app_state>(std::make_shared<sync_scheduler>());
+	auto state = std::make_shared<app_state>(platform::executor::immediate());
 	state->spawn = refuse_spawn;
 	return state;
 }
@@ -986,7 +1055,7 @@ static void remove_test_root(const core::file_path& root)
 	if (std::ranges::find(s_test_roots, root.str()) == s_test_roots.end()) return;
 
 	std::error_code ec;
-	std::filesystem::remove_all(std::filesystem::path(core::utf8_to_utf16(root.str())), ec);
+	std::filesystem::remove_all(platform::to_stream_path(root), ec);
 }
 
 static void write_test_text_file(const core::file_path& path, const std::string_view text)
@@ -996,6 +1065,15 @@ static void write_test_text_file(const core::file_path& path, const std::string_
 	const auto written = handle->write(reinterpret_cast<const uint8_t*>(text.data()),
 	                                   static_cast<uint32_t>(text.size()));
 	should::is_equal_true(written == text.size(), "test file written");
+}
+
+// dd.ps1 and the .dd beside it, as dd vendors itself; nothing a test writes is ever run
+static void write_dd_driver(const core::file_path& root)
+{
+	write_test_text_file(core::folder_path{root.str()}.combine_file("dd.ps1"), "# never run by a test\n");
+	platform::create_folder(core::folder_path{root.str()}.combine(".dd"));
+	write_test_text_file(core::folder_path{root.str()}.combine(".dd").combine_file("core.ps1"),
+	                     "# never run by a test\n");
 }
 
 static std::string read_test_text_file(const core::file_path& path)
@@ -1030,7 +1108,7 @@ static index_item_ptr find_test_item(const index_item_ptr& item, const core::fil
 static void should_app_state_new_doc_is_markdown()
 {
 	const auto state = create_test_app();
-	const auto root = std::make_shared<index_item>(core::file_path{"c:\\folder"}, "folder", true);
+	const auto root = std::make_shared<index_item>(rooted_test_folder("folder"), "folder", true);
 	state->set_root(root);
 
 	const auto result = state->create_new_file(core::folder_path{state->save_folder().str()}.combine_file_ext("new",
@@ -1060,8 +1138,8 @@ static void should_cap_search_results()
 	for (int i = 0; i < max_search_results + 50; i++) many_lines += "x\n";
 
 	std::vector<app_state::search_input> inputs;
-	inputs.push_back({core::file_path{"c:\\folder\\a.txt"}, std::make_shared<document>(null_ev, many_lines)});
-	inputs.push_back({core::file_path{"c:\\folder\\b.txt"}, std::make_shared<document>(null_ev, "x\nx\nx")});
+	inputs.push_back({core::file_path{"c:\\folder\\a.txt"}, std::make_shared<document>(null_ev, many_lines), {}});
+	inputs.push_back({core::file_path{"c:\\folder\\b.txt"}, std::make_shared<document>(null_ev, "x\nx\nx"), {}});
 
 	const auto results = app_state::perform_search(inputs, "x");
 
@@ -1398,8 +1476,8 @@ static void should_remember_recent_root_folders_most_recent_first()
 	state->remember_root_folder(core::file_path{"c:\\one"});
 
 	should::is_equal(2, static_cast<int>(state->recent_root_folders().size()), "deduped list size");
-	should::is_equal("c:\\one", state->recent_root_folders()[0].str(), "latest folder moved to front");
-	should::is_equal("c:\\two", state->recent_root_folders()[1].str(), "older folder shifted back");
+	should::is_equal(spelled("c:\\one"), state->recent_root_folders()[0].str(), "latest folder moved to front");
+	should::is_equal(spelled("c:\\two"), state->recent_root_folders()[1].str(), "older folder shifted back");
 }
 
 static void should_cap_recent_root_folders_at_eight()
@@ -1411,8 +1489,46 @@ static void should_cap_recent_root_folders_at_eight()
 	for (int i = 0; i < 10; ++i) state->remember_root_folder(core::file_path{std::format("c:\\folder{}", i)});
 
 	should::is_equal(8, static_cast<int>(state->recent_root_folders().size()), "capped at eight");
-	should::is_equal("c:\\folder9", state->recent_root_folders()[0].str(), "newest folder kept first");
-	should::is_equal("c:\\folder2", state->recent_root_folders()[7].str(), "oldest retained folder kept last");
+	should::is_equal(spelled("c:\\folder9"), state->recent_root_folders()[0].str(), "newest folder kept first");
+	should::is_equal(spelled("c:\\folder2"), state->recent_root_folders()[7].str(), "oldest retained folder kept last");
+}
+
+// dde.ini is read as the types dde holds: what an earlier dde wrote, every value as text, and what it writes now
+static void should_read_the_settings_it_wrote()
+{
+	const auto root = create_temp_test_root();
+	const auto store = platform::create_ini_file_settings(core::folder_path{root.str()});
+	// As dde wrote them before its settings were typed: a ratio with six decimals, a flag as 1 or 0
+	store->write("Font", "TextSize", "30");
+	store->write("Font", "ListSize", "100");
+	store->write("Splitter", "PanelRatio", "0.300000");
+	store->write("Output", "Visible", "1");
+	store->write("View", "WordWrap", "0");
+	store->write("View", "SpellCheck", "1");
+	store->write("dd", "Configuration", "both");
+
+	const auto state = create_test_app();
+	should::is_equal_true(state->load_settings(store), "the store it is given is read");
+	should::is_equal(30, state->_styles.text_font_height, "a size");
+	should::is_equal(72, state->_styles.list_font_height, "kept within its range");
+	should::is_equal_true(state->_panel_splitter._ratio == 0.3, "a ratio");
+	should::is_equal_true(state->_output_visible, "a flag set");
+	should::is_equal(false, state->word_wrap(), "and one cleared");
+	should::is_equal_true(state->_spell_check_mode == spell_check_mode::enabled, "the spell check mode");
+	should::is_equal("both", state->_dd_config, "the configuration");
+
+	state->_panel_splitter._ratio = 0.25;
+	state->_output_visible = false;
+	state->save_config();
+	const auto next = create_test_app();
+	(void)next->load_settings(store);
+	should::is_equal(30, next->_styles.text_font_height, "what it writes reads back: a size");
+	should::is_equal_true(next->_panel_splitter._ratio == 0.25, "a ratio");
+	should::is_equal(false, next->_output_visible, "a flag");
+	should::is_equal(false, next->word_wrap(), "another");
+	should::is_equal("both", next->_dd_config, "and text");
+
+	remove_test_root(root);
 }
 
 static void should_select_word_containing_non_ascii()
@@ -1421,8 +1537,8 @@ static void should_select_word_containing_non_ascii()
 	const auto d = std::make_shared<document>(null_ev, "caf\xC3\xA9 latte");
 
 	const auto sel = d->word_selection(text_location(1, 0), false);
-	should::is_equal(0, sel._start.x, "word starts at line start");
-	should::is_equal(5, sel._end.x, "word ends after the two-byte codepoint");
+	should::is_equal(0, sel.start.x, "word starts at line start");
+	should::is_equal(5, sel.end.x, "word ends after the two-byte codepoint");
 
 	d->move_to(text_location(0, 0), false);
 	d->move_word_right(false);
@@ -1511,10 +1627,10 @@ static void should_restore_recent_root_folders_in_saved_order()
 	state->restore_recent_root_folders(entries);
 
 	should::is_equal(3, static_cast<int>(state->recent_root_folders().size()), "all entries restored");
-	should::is_equal("c:\\newest", state->recent_root_folders()[0].str(), "most recent stays first");
-	should::is_equal("c:\\middle", state->recent_root_folders()[1].str(), "middle entry keeps position");
-	should::is_equal("c:\\oldest", state->recent_root_folders()[2].str(), "oldest stays last");
-	should::is_equal("c:\\newest\\a.md", state->recent_root_document(core::file_path{"c:\\newest"}).str(),
+	should::is_equal(spelled("c:\\newest"), state->recent_root_folders()[0].str(), "most recent stays first");
+	should::is_equal(spelled("c:\\middle"), state->recent_root_folders()[1].str(), "middle entry keeps position");
+	should::is_equal(spelled("c:\\oldest"), state->recent_root_folders()[2].str(), "oldest stays last");
+	should::is_equal(spelled("c:\\newest\\a.md"), state->recent_root_document(core::file_path{"c:\\newest"}).str(),
 	                 "document restored alongside its folder");
 }
 
@@ -1537,9 +1653,10 @@ static void should_restore_last_open_file_when_switching_recent_root_folder()
 	state->refresh_index(second_root);
 	state->load_doc(second_file);
 
-	const auto menu = state->build_recent_root_folder_menu();
-	should::is_equal_true(menu.size() >= 2, "recent root menu contains both roots");
-	menu[1]->invoke();
+	const auto menu = state->build_recent_menu();
+	should::is_equal_true(!menu.empty() && menu[0] && menu[0]->text.ends_with(first_root.str()),
+	                      "Open Recent offers the folder before, and not the one open");
+	menu[0]->invoke();
 
 	should::is_equal(first_root.str(), state->root_item()->path.str(), "recent folder switch restored root");
 	should::is_equal(first_file.str(), state->active_item()->path.str(),
@@ -1557,10 +1674,10 @@ static void should_select_search_match_after_deferred_load()
 	const auto file = core::folder_path{root.str()}.combine_file_ext("match", "txt");
 	write_test_text_file(file, "alpha\r\nbeta needle gamma\r\n");
 
-	const auto scheduler = std::make_shared<deferred_scheduler>();
-	const auto state = std::make_shared<app_state>(scheduler);
+	deferred_executor deferred;
+	const auto state = std::make_shared<app_state>(deferred.executor());
 	state->refresh_index(root);
-	scheduler->pump();
+	deferred.pump();
 
 	const auto item = find_test_item(state->root_item(), file);
 	should::is_equal_true(item != nullptr, "indexed file found");
@@ -1569,12 +1686,12 @@ static void should_select_search_match_after_deferred_load()
 	state->open_path_and_select(item, 1, 5, 6);
 	should::is_equal_true(state->active_item()->doc->size() == 1, "document not yet loaded");
 
-	scheduler->pump();
+	deferred.pump();
 
 	const auto sel = state->active_item()->doc->selection();
-	should::is_equal(1, sel._start.y, "match line selected after load");
-	should::is_equal(5, sel._start.x, "match start selected after load");
-	should::is_equal(11, sel._end.x, "match end selected after load");
+	should::is_equal(1, sel.start.y, "match line selected after load");
+	should::is_equal(5, sel.start.x, "match start selected after load");
+	should::is_equal(11, sel.end.x, "match end selected after load");
 
 	remove_test_root(root);
 }
@@ -1589,16 +1706,16 @@ static void should_scroll_to_search_match_after_deferred_load()
 	text += "beta needle gamma\r\n";
 	write_test_text_file(file, text);
 
-	const auto scheduler = std::make_shared<deferred_scheduler>();
-	const auto state = std::make_shared<app_state>(scheduler);
+	deferred_executor deferred;
+	const auto state = std::make_shared<app_state>(deferred.executor());
 	state->refresh_index(root);
-	scheduler->pump();
+	deferred.pump();
 
 	const auto item = find_test_item(state->root_item(), file);
 	should::is_equal_true(item != nullptr, "indexed file found");
 
 	state->open_path_and_select(item, 200, 5, 6);
-	scheduler->pump();
+	deferred.pump();
 
 	// The view metrics still described the placeholder document, so the scroll clamped to zero
 	should::is_equal_true(state->_doc_view->scroll_offset().y > 0, "view scrolled to the match");
@@ -1692,20 +1809,63 @@ static void should_save_preserves_utf16_encoding()
 	should::is_equal(std::string("\xFF\xFE\x68\x00\x69\x00", 6), read_test_text_file(path),
 	                 "written back as UTF-16 with its BOM");
 
+	// Each unit goes out as two bytes in the file's order, a surrogate pair's too, whatever the size of wchar_t
+	const auto big_endian = core::folder_path{root.str()}.combine_file("utf16be.txt");
+	const std::string be_bytes("\xFE\xFF\x00\x68\xD8\x3D\xDE\x00", 8);
+	write_test_text_file(big_endian, be_bytes);
+	const auto be = std::make_shared<document>(null_ev);
+	be->apply_loaded_data(big_endian, load_lines(big_endian));
+	should::is_equal("h\xF0\x9F\x98\x80", be->str(), "big-endian decoded to UTF-8 in memory");
+	should::is_equal_true(be->save_to_file(big_endian), "saved UTF-16 BE file");
+	should::is_equal(be_bytes, read_test_text_file(big_endian), "written back big-endian, byte for byte");
+
+	remove_test_root(root);
+}
+
+// A document with no line ending of its own, a new one, is written with the system's
+static void should_write_a_new_document_with_the_systems_line_ending()
+{
+	const auto root = create_temp_test_root();
+	const auto path = core::folder_path{root.str()}.combine_file("new.txt");
+
+	const auto d = std::make_shared<document>(null_ev, "one\ntwo");
+	should::is_equal_true(d->save_to_file(path), "saved");
+	should::is_equal(windows_host ? "one\r\ntwo" : "one\ntwo", read_test_text_file(path),
+	                 "CRLF on Windows, LF elsewhere");
+
 	remove_test_root(root);
 }
 
 static void should_doc_reformat_json()
 {
-	const auto d = std::make_shared<document>(null_ev, "{\"a\":\"b\"}");
-	d->reformat_json();
+	const auto reformat = [](const std::string_view text, const bool is_json, const std::string_view expected,
+	                         const std::string_view message)
+	{
+		const auto d = std::make_shared<document>(null_ev, text);
+		should::is_equal(is_json, d->reformat_json(), message);
+		should::is_equal(expected, d->str(), message);
+	};
 
-	// After reformat, the doc should contain formatted JSON with braces on separate lines
-	const auto result = d->str();
-	should::is_equal_true(result.find(u8'{') != std::string::npos, "json has open brace");
-	should::is_equal_true(result.find(u8'}') != std::string::npos, "json has close brace");
-	// The key-value should have spaces around colon
-	should::is_equal_true(result.find(" : ") != std::string::npos, "json has spaced colon");
+	const auto compact = R"({"name":"sample","items":[1,2.5e3,-0],"nested":{"a":true,"b":null},"none":{},"list":[]})";
+	const auto laid_out = "{\n"
+	                      "\t\"name\": \"sample\",\n"
+	                      "\t\"items\": [\n\t\t1,\n\t\t2.5e3,\n\t\t-0\n\t],\n"
+	                      "\t\"nested\": {\n\t\t\"a\": true,\n\t\t\"b\": null\n\t},\n"
+	                      "\t\"none\": {},\n"
+	                      "\t\"list\": []\n"
+	                      "}\n";
+	reformat(compact, true, laid_out, "a member or element to a line, as VS Code lays JSON out");
+
+	const auto again = std::make_shared<document>(null_ev, laid_out);
+	should::is_equal_true(again->reformat_json() && !again->can_undo() && again->str() == laid_out,
+	                      "reformatting laid-out JSON again changes nothing");
+
+	reformat("{\n  // the theme\n  \"theme\" :\"dark\", // or light\n  \"tabs\":[ 4 , ], /* spare */\n}", true,
+	         "{\n\t// the theme\n\t\"theme\": \"dark\", // or light\n\t\"tabs\": [\n\t\t4,\n\t], /* spare */\n}\n",
+	         "comments stay on their lines and a trailing comma stays, as in VS Code's settings");
+
+	for (const auto* text : {"[section]\nkey=value", "{\"a\":1", "{\"a\" 1}", "{'a':1}", "hello world", "{}{}"})
+		reformat(text, false, text, "what is not JSON is left alone");
 }
 
 static void should_undo_back_to_clean()
@@ -2091,6 +2251,41 @@ static void should_search_no_match()
 	should::is_equal(0, static_cast<int>(item->search_results.size()), "no match");
 }
 
+// A right-click on a search result or a file's header offers Copy first, where every right-click menu has it
+static void should_offer_copy_first_on_a_search_result()
+{
+	const auto state = create_test_app();
+	const auto item = std::make_shared<index_item>(test_file_path("a.txt"), "a.txt", false,
+	                                               std::make_shared<document>(null_ev, "foo bar"));
+	const auto root = std::make_shared<index_item>(core::file_path{"root"}, "root", true);
+	root->children.push_back(item);
+	state->set_root(root);
+	state->execute_search("bar");
+
+	auto& search = *state->_search_view;
+	stub_measure_context measure;
+	static_cast<ui::element&>(search).layout(measure, {0, 0, 300, 400});
+	search.populate();
+	headless_control_fixture controls;
+	controls.attach(state->_search_view);
+
+	list_view_item_ptr last;
+	auto header = false;
+	auto result = false;
+	for (auto y = 0; y < 400; y += 2)
+	{
+		const auto row = search.selection_from_point({20, y});
+		if (!row || row == last) continue;
+		last = row;
+		controls.input->context_menu({20, y});
+		const auto& menu = controls.host->last_menu;
+		should::is_equal_true(!menu.empty() && menu.front() && menu.front()->id == command_name(command_id::edit_copy),
+		                      std::format("Copy comes first on {}", row->is_group ? "a file's header" : "a result"));
+		(row->is_group ? header : result) = true;
+	}
+	should::is_equal_true(header && result, "on a file's header and on a result");
+}
+
 static void should_json_read_every_kind()
 {
 	const auto parsed = json::parse(
@@ -2358,17 +2553,19 @@ static void should_copy_every_selected_row_as_a_path()
 	search.navigate_next(true);
 	search.navigate_next(true, false, true);
 	search.navigate_next(true, false, true);
-	should::is_equal("c:\\folder\\a.txt\r\nc:\\folder\\a.txt:1\r\nc:\\folder\\a.txt:5", search.selected_rows_text(),
+	const auto a = spelled("c:\\folder\\a.txt");
+	should::is_equal(std::format("{0}\r\n{0}:1\r\n{0}:5", a), search.selected_rows_text(),
 	                 "the header and both results, as path and path:line");
 
 	search.navigate_next(false);
-	should::is_equal("c:\\folder\\a.txt:1", search.selected_rows_text(), "one row is one path, as before");
+	should::is_equal(a + ":1", search.selected_rows_text(), "one row is one path, as before");
 
 	// Populating selects the open document, which the search above opened: a.txt
 	auto& files = *state->_files_view;
 	files.populate();
 	files.navigate_next(true, false, true);
-	should::is_equal("c:\\folder\\a.txt\r\nc:\\folder\\b.txt", files.selected_rows_text(), "the folder browser too");
+	should::is_equal(std::format("{}\r\n{}", a, spelled("c:\\folder\\b.txt")), files.selected_rows_text(),
+	                 "the folder browser too");
 }
 
 // The shared list leaves a Shift range alone when a right-click lands inside it, so the menu's Copy
@@ -2412,7 +2609,7 @@ static void should_keep_a_shift_range_when_right_clicked_inside_it()
 	const auto enabled = [&](const std::vector<ui::command_ptr>& menu, const std::string_view text)
 	{
 		const auto found = std::ranges::find_if(menu, [&](const ui::command_ptr& command)
-		{ return command && command->text.find(text) != std::string::npos; });
+		{ return command && ui::parse_mnemonic(command->text).text.find(text) != std::string::npos; });
 		should::is_equal_true(found != menu.end(), std::format("the menu offers {}", text));
 		return found != menu.end() && (*found)->enable;
 	};
@@ -2420,7 +2617,8 @@ static void should_keep_a_shift_range_when_right_clicked_inside_it()
 	files.navigate_next(true);
 	files.navigate_next(true, false, true);
 	files.navigate_next(true, false, true);
-	const auto range = std::string("c:\\folder\\a.txt\r\nc:\\folder\\b.txt\r\nc:\\folder\\c.txt");
+	const auto range = std::format("{}\r\n{}\r\n{}", spelled("c:\\folder\\a.txt"), spelled("c:\\folder\\b.txt"),
+	                               spelled("c:\\folder\\c.txt"));
 	should::is_equal(range, files.selected_rows_text(), "a, b and c are selected");
 
 	auto menu = menu_at("b.txt");
@@ -2430,21 +2628,141 @@ static void should_keep_a_shift_range_when_right_clicked_inside_it()
 	should::is_equal(false, enabled(menu, "Delete"), "and so would Delete");
 
 	menu = menu_at("d.txt");
-	should::is_equal("c:\\folder\\d.txt", files.selected_rows_text(), "a right-click outside it selects that row");
+	should::is_equal(spelled("c:\\folder\\d.txt"), files.selected_rows_text(),
+	                 "a right-click outside it selects that row");
 	should::is_equal_true(enabled(menu, "Rename") && enabled(menu, "Delete"), "which can then be renamed or deleted");
+}
+
+// A row dragged in the browser onto a folder - the folder's row, or a file's in it - moves there
+static void should_drag_a_file_onto_a_folder()
+{
+	const auto state = create_test_app();
+	const auto root = create_temp_test_root();
+	const auto docs = core::folder_path{root.str()}.combine_file("docs");
+	platform::create_folder(core::folder_path{docs.str()});
+	write_test_text_file(core::folder_path{root.str()}.combine_file("a.txt"), "a\n");
+	state->set_root(app_state::load_index(root, {}));
+
+	auto& files = *state->_files_view;
+	stub_measure_context measure;
+	static_cast<ui::element&>(files).layout(measure, {0, 0, 300, 400});
+	files.populate();
+	headless_control_fixture controls;
+	controls.attach(state->_files_view);
+
+	const auto point_of = [&](const std::string_view name)
+	{
+		for (auto y = 0; y < 400; y += 2)
+		{
+			const auto row = files.selection_from_point({20, y});
+			const auto source = row ? row->as<index_item>() : nullptr;
+			if (source && source->name == name) return core::pointi{20, y};
+		}
+		return core::pointi{-1, -1};
+	};
+
+	const auto from = point_of("a.txt");
+	const auto to = point_of("docs");
+	controls.input->pointer_down({.loc = from});
+	controls.input->pointer_move({.loc = {from.x, from.y - 1}});
+	should::is_equal(false, files.is_dragging(), "a shaky press is no drag");
+	controls.input->pointer_move({.loc = to});
+	should::is_equal_true(files.is_dragging(), "a press moved a few pixels is");
+	should::is_equal_true(files.drop_folder() && files.drop_folder()->name == "docs", "over the folder it would go to");
+	controls.input->pointer_up({.loc = to});
+	should::is_equal_true(platform::exists(core::folder_path{docs.str()}.combine_file("a.txt")), "and let go, it goes");
+	should::is_equal(false, files.is_dragging(), "the drag over");
+	const auto selected = src_of(files.selected_item());
+	should::is_equal_true(selected && selected->name == "a.txt" && files.selected_item()->depth == 1,
+	                      "showing where it went, its folder opened");
+	should::is_equal_true(state->active_item() != selected, "a file dragged is not opened");
+	remove_test_root(root);
 }
 
 static void run_enabled_command(app_state& state, const command_id id, const std::string_view what)
 {
-	const auto* def = state.get_commands().find_by_menu_id(static_cast<int>(id));
-	should::is_equal_true(def && (!def->is_enabled || def->is_enabled()), std::format("{} is enabled", what));
-	if (def && def->execute) def->execute();
+	const auto* def = state.get_commands().find(id);
+	should::is_equal_true(def && ui::run_command(def->command), std::format("{} is enabled", what));
 }
 
 static bool is_command_enabled(app_state& state, const command_id id)
 {
-	const auto* def = state.get_commands().find_by_menu_id(static_cast<int>(id));
-	return def && (!def->is_enabled || def->is_enabled());
+	const auto* def = state.get_commands().find(id);
+	if (!def) return false;
+	ui::update_command(*def->command);
+	return def->command->enable;
+}
+
+// Delete names where a file goes - the system's wastebasket, the Recycle Bin on Windows and the Trash on Linux - where
+// a file the wastebasket cannot take is destroyed only once that has been agreed to, as nothing else asks
+static void should_say_where_a_deleted_file_goes()
+{
+	const auto state = create_test_app();
+	const auto root = create_temp_test_root();
+	const auto file = core::folder_path{root.str()}.combine_file("gone.txt");
+	write_test_text_file(file, "x");
+	state->set_root(app_state::load_index(root, {}));
+	std::string asked;
+	state->ask_user = [&](const std::string_view text, uint32_t)
+	{
+		asked = text;
+		return static_cast<int>(platform::message_box_result::no);
+	};
+
+	state->delete_item(find_test_item(state->root_item(), file));
+
+	const auto wastebasket = platform::wastebasket_name();
+	const auto expected =
+		platform::can_recycle({file}, {})
+			? std::format("Move 'gone.txt' to the {}?", wastebasket)
+			: std::format("'gone.txt' cannot be moved to the {}. Delete it permanently?", wastebasket);
+	should::is_equal(expected, asked, "the question names the wastebasket");
+	should::is_equal_true(platform::exists(file), "and No leaves the file where it is");
+	remove_test_root(root);
+}
+
+// Rows dragged onto a folder move there, on disk and in the tree, a document open in them with them
+static void should_move_files_and_folders_into_a_folder()
+{
+	const auto state = create_test_app();
+	const auto root = create_temp_test_root();
+	const auto in = [](const core::file_path& folder, const std::string_view name)
+	{
+		return core::folder_path{folder.str()}.combine_file(name);
+	};
+	const auto docs = in(root, "docs");
+	const auto src = in(root, "src");
+	platform::create_folder(core::folder_path{docs.str()});
+	platform::create_folder(core::folder_path{src.str()});
+	platform::create_folder(core::folder_path{in(docs, "inner").str()});
+	write_test_text_file(in(root, "a.txt"), "a\n");
+	write_test_text_file(in(root, "b.txt"), "root's b\n");
+	write_test_text_file(in(src, "b.txt"), "src's b\n");
+	state->set_root(app_state::load_index(root, {}));
+	const auto item = [&](const core::file_path& path) { return find_test_item(state->root_item(), path); };
+
+	const auto a = item(in(root, "a.txt"));
+	state->load_doc(a);
+	should::is_equal_true(state->move_items({a}, item(docs)), "a.txt moves into docs");
+	should::is_equal_true(platform::exists(in(docs, "a.txt")) && !platform::exists(in(root, "a.txt")), "on disk");
+	should::is_equal_true(item(in(docs, "a.txt")) == a, "and in the tree");
+	should::is_equal(in(docs, "a.txt").str(), a->doc->path().str(), "the document open in it going with it");
+
+	should::is_equal(false, state->move_items({item(docs)}, item(docs)), "a folder never moves into itself");
+	should::is_equal(false, state->move_items({item(docs)}, item(in(docs, "inner"))), "nor below itself");
+	should::is_equal(false, state->move_items({a}, item(docs)), "nor anything to where it is");
+
+	should::is_equal(false, state->move_items({item(in(root, "b.txt"))}, item(src)), "a name taken there is kept");
+	should::is_equal("'src' already holds something named 'b.txt'.", std::string(state->message_bar_text()),
+	                 "which says so");
+	should::is_equal_true(platform::exists(in(root, "b.txt")), "leaving the file where it was");
+
+	const auto moved_folder = item(src);
+	should::is_equal_true(state->move_items({moved_folder}, item(docs)), "a folder moves");
+	should::is_equal_true(platform::exists(in(in(docs, "src"), "b.txt")), "with what it holds");
+	should::is_equal(in(in(docs, "src"), "b.txt").str(), moved_folder->children.front()->path.str(),
+	                 "which the tree has where it went");
+	remove_test_root(root);
 }
 
 // Windows gives an activated window the focus itself; the pane that had it must get it back
@@ -2535,7 +2853,7 @@ static void should_leave_room_for_the_search_result_count()
 	static_cast<ui::element&>(view).layout(measure, {0, 0, 300, 600});
 	headless_control_fixture controls;
 	controls.attach(state->_search_view);
-	controls.input->mouse_down({10, 10}, {});
+	controls.input->pointer_down({.loc = {10, 10}});
 	controls.input->text_input("x");
 	view.populate();
 	const auto& styles = state->styles();
@@ -2567,14 +2885,43 @@ static void should_resolve_a_diagnostic_path()
 {
 	const core::file_path root{R"(C:\root)"};
 
-	should::is_equal(R"(C:\root\src\a.cpp)", app_state::resolve_diagnostic_path(root, "src/a.cpp").str(),
+	should::is_equal(spelled(R"(C:\root\src\a.cpp)"), app_state::resolve_diagnostic_path(root, "src/a.cpp").str(),
 	                 "a relative path is rooted at the working directory");
-	should::is_equal(R"(D:\other\b.cpp)", app_state::resolve_diagnostic_path(root, R"(D:\other\b.cpp)").str(),
+	should::is_equal(spelled(R"(D:\other\b.cpp)"), app_state::resolve_diagnostic_path(root, R"(D:\other\b.cpp)").str(),
 	                 "an absolute path is left alone");
-	should::is_equal(R"(\\server\share\c.cpp)",
+	should::is_equal(spelled(R"(\\server\share\c.cpp)"),
 	                 app_state::resolve_diagnostic_path(root, R"(\\server\share\c.cpp)").str(), "and so is a UNC path");
+	if constexpr (!core::windows_path_semantics)
+		should::is_equal("/other/d.cpp", app_state::resolve_diagnostic_path(root, "/other/d.cpp").str(),
+		                 "and one from the root, as GCC names most files");
 	should::is_equal_true(app_state::resolve_diagnostic_path(root, "").is_empty(), "no file, no path");
 	should::is_equal_true(app_state::resolve_diagnostic_path({}, "a.cpp").is_empty(), "nor without a root");
+}
+
+// A file named on the command line opens with the window; a switch names none
+static void should_open_a_file_named_on_the_command_line()
+{
+	const auto state = create_test_app();
+	should::is_equal_true(state->parse_command_line("/test"), "a test run opens no window");
+	should::is_equal_true(state->_command_line_file.is_empty(), "and names no file");
+
+	const auto file = core::windows_path_semantics ? std::string(R"(C:\My Files\a.cpp)") : "/my files/a.cpp";
+	should::is_equal(false, state->parse_command_line(std::format("--x \"{}\"", file)), "a file opens the window");
+	should::is_equal(file, state->_command_line_file.str(), "from its whole path, the root included");
+
+	should::is_equal(false, state->parse_command_line(std::format("-mcp -mcp-allow:write,capture \"{}\"", file)),
+	                 "an agent's session opens a window");
+	should::is_equal_true(state->_agent && !state->_agent->is_console(), "which it serves");
+	should::is_equal(file, state->_command_line_file.str(), "with the file open");
+	should::is_equal_true(state->parse_command_line("-tool:status"), "a single tool call opens none");
+	should::is_equal_true(state->_agent && state->_agent->is_console(), "and is answered in the console");
+
+	// As a document in the folder's index is: in the folder the path names, by its own name
+	const auto relative = core::windows_path_semantics ? std::string(R"(src\b.cpp)") : "src/b.cpp";
+	should::is_equal(false, state->parse_command_line(relative), "a path from the current folder opens the window");
+	should::is_equal_true(state->_command_line_file ==
+	                          core::file_path{platform::current_directory().combine("src"), "b.cpp"},
+	                      "with the file in the folder it names");
 }
 
 static void should_recognise_indexable_sources()
@@ -2602,7 +2949,7 @@ static void should_name_the_header_and_source_counterparts()
 
 static void should_rank_a_definition_above_a_declaration()
 {
-	const auto state = std::make_shared<app_state>(std::make_shared<sync_scheduler>());
+	const auto state = std::make_shared<app_state>(platform::executor::immediate());
 	auto idx = std::make_shared<cpp::index>();
 
 	idx->update_file(idx->add_file("a.h"), "void f();");
@@ -2616,7 +2963,7 @@ static void should_rank_a_definition_above_a_declaration()
 
 static void should_track_back_and_forward()
 {
-	const auto state = std::make_shared<app_state>(std::make_shared<sync_scheduler>());
+	const auto state = std::make_shared<app_state>(platform::executor::immediate());
 
 	should::is_equal(false, state->can_go_back(), "nowhere to go back to at first");
 	should::is_equal(false, state->can_go_forward());
@@ -2630,10 +2977,9 @@ static void should_track_back_and_forward()
 	should::is_equal(false, state->can_go_forward(), "and discards anything that was ahead");
 }
 
-static std::shared_ptr<app_state> create_navigation_app(
-	async_scheduler_ptr scheduler = std::make_shared<sync_scheduler>())
+static std::shared_ptr<app_state> create_navigation_app(platform::executor executor = platform::executor::immediate())
 {
-	const auto state = std::make_shared<app_state>(std::move(scheduler));
+	const auto state = std::make_shared<app_state>(std::move(executor));
 	state->set_root(std::make_shared<index_item>(core::file_path{R"(C:\navigation-unit-tests)"}, "root", true));
 	state->set_focus(view_focus::text);
 	return state;
@@ -2702,11 +3048,10 @@ public:
 	using doc_view::text_to_client;
 };
 
-static int ui_command_id(const ui::command_ptr& command)
+// Whether a menu's row is a copy of the table's command
+static bool is_command(const ui::command_ptr& command, const command_id id)
 {
-	if (!command || !command->opaque.has_value()) return 0;
-	if (const auto* id = std::any_cast<int>(&command->opaque)) return *id;
-	return 0;
+	return command && command->id == command_name(id);
 }
 
 static std::vector<ui::command_ptr> ui_command_children(const ui::command_ptr& command)
@@ -2738,17 +3083,26 @@ static void should_navigate_the_right_clicked_name_without_losing_copy_selection
 	const auto menu = controls.host->last_menu;
 	should::is_equal(static_cast<int>(view_focus::text), static_cast<int>(state->_focus),
 	                 "right-click focuses its pane through the view policy");
-	should::is_equal(selected._start.x, caller->doc->selection()._start.x, "copy selection start retained");
-	should::is_equal(selected._end.x, caller->doc->selection()._end.x, "copy selection end retained");
+	should::is_equal(selected.start.x, caller->doc->selection().start.x, "copy selection start retained");
+	should::is_equal(selected.end.x, caller->doc->selection().end.x, "copy selection end retained");
 	const auto lookup = [&](const command_id id) -> ui::command_ptr
 	{
-		const auto found = std::ranges::find_if(menu, [&](const ui::command_ptr& command)
-		{ return ui_command_id(command) == static_cast<int>(id); });
-		should::is_equal_true(found != menu.end(), "menu command exists");
-		return found == menu.end() ? ui::command_ptr{} : *found;
+		for (const auto& command : menu)
+		{
+			if (is_command(command, id)) return command;
+			if (!command) continue;
+			for (const auto& button : command->buttons)
+				if (is_command(button, id)) return button;
+		}
+		should::is_equal_true(false, "menu command exists");
+		return {};
 	};
+	should::is_equal_true(!menu.empty() && menu.front() && menu.front()->buttons.size() == 3 &&
+	                          is_command(menu.front()->buttons[0], command_id::edit_cut) &&
+	                          is_command(menu.front()->buttons[2], command_id::edit_paste),
+	                      "Cut, Copy and Paste come first, one row of buttons");
 	should::is_equal(static_cast<int>(platform::keys::F12),
-	                 static_cast<int>(lookup(command_id::nav_go_to_definition)->kba.front().key),
+	                 static_cast<int>(lookup(command_id::nav_go_to_definition)->accelerators.front().key),
 	                 "popup retains the command binding");
 	(void)lookup(command_id::nav_switch_header_source);
 	(void)lookup(command_id::edit_copy);
@@ -2765,15 +3119,27 @@ static void should_navigate_the_right_clicked_name_without_losing_copy_selection
 	should::is_equal(7, caller->doc->cursor_pos().x, "click outside selection moves to the UTF-8 byte target");
 	controls.input->context_menu(view->text_to_client(caller->doc->cursor_pos()));
 	const auto keyboard_menu = controls.host->last_menu;
-	should::is_equal(static_cast<int>(command_id::nav_go_to_definition), ui_command_id(keyboard_menu.front()),
-	                 "keyboard popup also offers navigation");
-	keyboard_menu.front()->invoke();
+	const auto keyboard_definition = std::ranges::find_if(keyboard_menu, [](const ui::command_ptr& command)
+	{ return is_command(command, command_id::nav_go_to_definition); });
+	should::is_equal_true(keyboard_definition != keyboard_menu.end(), "keyboard popup also offers navigation");
+	if (keyboard_definition != keyboard_menu.end()) (*keyboard_definition)->invoke();
 	should::is_equal_true(state->active_item() == target, "keyboard popup uses the current caret");
+
+	// Dimmed, each says what is missing
+	state->set_focus(view_focus::list);
+	should::is_equal("Only in the text editor", state->disabled_reason(command_id::nav_go_to_definition),
+	                 "a C or C++ source on screen waits for the keyboard in the editor");
+	state->set_focus(view_focus::text);
+	should::is_equal("The clipboard holds no text", state->disabled_reason(command_id::edit_paste),
+	                 "and the editor, which takes text, for text to paste");
+	state->set_focus(view_focus::list);
+	should::is_equal("Nothing here takes text", state->disabled_reason(command_id::edit_paste),
+	                 "which the folder browser does not take");
 	state->set_focus(view_focus::output);
 	const auto output_menu = state->_output_view->on_popup_menu({});
 	should::is_equal(false,
 	                 std::ranges::any_of(output_menu, [](const ui::command_ptr& command)
-	{ return ui_command_id(command) == static_cast<int>(command_id::nav_go_to_definition); }),
+	{ return is_command(command, command_id::nav_go_to_definition); }),
 	                 "the Output pane's popup only copies and selects");
 }
 
@@ -2797,6 +3163,41 @@ static void should_cycle_definitions_without_reranking_the_destination_first()
 	c->doc->select(text_location{5, 0});
 	state->go_to_definition();
 	should::is_equal_true(state->active_item() == c, "moving the caret starts a fresh lookup");
+	should::is_equal_true(state->message_bar_text().find("1 of 3") != std::string_view::npos &&
+	                          state->message_bar_text().find("press F12 for the next") != std::string_view::npos,
+	                      "the message names the key for the next, however Go to Definition was reached");
+}
+
+// A qualified name means what its qualifier's scope declares, so std::string never lands on some other string in the
+// folder, and after . or -> a class's member is meant rather than a free function of the same name
+static void should_follow_a_qualified_name_to_its_scope()
+{
+	const auto state = create_navigation_app();
+	const auto header = add_navigation_document(
+		state, "json.h",
+		"namespace json\n{\n\tstruct value\n\t{\n\t\tstd::string string() const;\n\t\tint size() const;\n\t};\n}\n"
+		"int size(int n);\n");
+	const auto caller = add_navigation_document(
+		state, "caller.cpp", "std::string s = text();\nauto n = v.size();\nauto t = &json::value::string;\n");
+	state->set_active_item(caller);
+	state->_cpp_index = std::make_shared<cpp::index>();
+
+	caller->doc->select(text_location{7, 0});
+	state->go_to_definition();
+	should::is_equal_true(state->active_item() == caller, "std::string does not go to json's string");
+	should::is_equal("std::string is in the C++ standard library, outside this folder.",
+	                 std::string(state->message_bar_text()), "and says where std::string is");
+
+	caller->doc->select(text_location{24, 2});
+	state->go_to_definition();
+	should::is_equal_true(state->active_item() == header, "json::value::string goes to json's string");
+	should::is_equal(4, header->doc->cursor_pos().y, "on the line declaring it");
+
+	state->set_active_item(caller);
+	caller->doc->select(text_location{12, 1});
+	state->go_to_definition();
+	should::is_equal_true(state->active_item() == header, "v.size() goes to the member");
+	should::is_equal(5, header->doc->cursor_pos().y, "rather than the free function of the same name");
 }
 
 static void should_refresh_unsaved_and_undone_inactive_sources()
@@ -2823,15 +3224,15 @@ static void should_refresh_unsaved_and_undone_inactive_sources()
 
 static void should_discard_cpp_index_work_for_a_previous_root()
 {
-	const auto scheduler = std::make_shared<deferred_scheduler>();
-	const auto state = create_navigation_app(scheduler);
+	deferred_executor deferred;
+	const auto state = create_navigation_app(deferred.executor());
 	const auto old = add_navigation_document(state, "old.cpp", "void old_name();");
 	state->set_active_item(old);
 	state->record_location();
 	state->rebuild_cpp_index();
 	state->set_root(std::make_shared<index_item>(core::file_path{R"(C:\another-navigation-root)"}, "next", true));
 	state->rebuild_cpp_index();
-	scheduler->pump();
+	deferred.pump();
 	should::is_equal_true(!state->_cpp_index, "empty new root cannot receive the previous worker result");
 	should::is_equal(false, state->can_go_back(), "old root history is cleared");
 
@@ -2841,7 +3242,7 @@ static void should_discard_cpp_index_work_for_a_previous_root()
 		undo_group group(fresh->doc);
 		fresh->doc->replace_text(group, fresh->doc->all(), "void latest();");
 	}
-	scheduler->pump();
+	deferred.pump();
 	should::is_equal(size_t{1}, state->_cpp_index->find("latest").size(), "publish merges current unsaved text");
 	should::is_equal(size_t{0}, state->_cpp_index->find("initial").size(), "stale snapshot cannot replace edits");
 }
@@ -2896,19 +3297,19 @@ static void should_navigate_utf16_sources_after_deferred_and_repeated_loads()
 	}
 	write_test_text_file(path, encoded);
 
-	const auto scheduler = std::make_shared<deferred_scheduler>();
-	const auto state = create_navigation_app(scheduler);
+	deferred_executor deferred;
+	const auto state = create_navigation_app(deferred.executor());
 	state->set_root(std::make_shared<index_item>(core::file_path{scratch}, std::string(scratch.name().sv()), true));
 	const auto target = std::make_shared<index_item>(path, std::string(path.name().sv()), false);
 	state->root_item()->children.push_back(target);
 	const auto caller = add_navigation_document(state, "caller.cpp", "loaded");
 	state->set_active_item(caller);
 	state->rebuild_cpp_index();
-	scheduler->pump();
+	deferred.pump();
 	should::is_equal(size_t{1}, state->_cpp_index->find("loaded").size(), "disk index decodes UTF-16");
 
 	state->go_to_definition();
-	scheduler->pump();
+	deferred.pump();
 	should::is_equal_true(state->active_item() == target, "deferred definition opens the target");
 	should::is_equal("loaded", target->doc->copy(), "symbol is selected after disk load");
 	should::is_equal_true(state->message_bar_text().find("loaded") != std::string_view::npos,
@@ -2918,9 +3319,9 @@ static void should_navigate_utf16_sources_after_deferred_and_repeated_loads()
 	target->doc.reset();
 	state->open_path_and_select(target, 0, 5, 6);
 	state->open_path_and_select(target, 1, 5, 5, "latest navigation");
-	scheduler->pump();
+	deferred.pump();
 	should::is_equal("other", target->doc->copy(), "newer jump waits for an already pending load");
-	should::is_equal(1, target->doc->selection()._start.y, "newer jump wins");
+	should::is_equal(1, target->doc->selection().start.y, "newer jump wins");
 	should::is_equal("latest navigation", state->message_bar_text(), "newer description wins too");
 	(void)platform::delete_file(path);
 }
@@ -2950,18 +3351,23 @@ constexpr std::string_view libdos_commands =
 
 static void should_read_a_dd_manifest()
 {
-	const auto project = dd::parse_manifest(dde_manifest);
+	const auto project = dd::parse_manifest(dde_manifest, "x64-windows");
 
 	should::is_equal_true(project.manifest, "the manifest was read");
 	should::is_equal("dde", project.name);
 	should::is_equal("dde", project.default_target);
 	should::is_equal(size_t{1}, project.targets.size(), "one target");
 	should::is_equal("gui", project.targets[0].kind);
-	should::is_equal_true(project.targets[0].runnable(), "a Windows GUI target runs here");
+	should::is_equal_true(project.targets[0].runnable(), "a Windows GUI target runs on Windows");
 	should::is_equal(size_t{1}, project.test_labels().size());
 	should::is_equal("dde", project.test_labels()[0]);
 	should::is_equal("dde", project.run_target(), "Run starts the default target");
 	should::is_equal_true(project.commands.empty(), "no project commands");
+
+	const auto on_linux = dd::parse_manifest(dde_manifest, "x64-linux");
+	should::is_equal(false, on_linux.targets[0].runnable(), "but not on Linux, which dd builds no GUI for");
+	should::is_equal(false, on_linux.can_run(), "so there is nothing to run there");
+	should::is_equal("dde", on_linux.test_labels()[0], "though its tests keep their label");
 }
 
 // ConvertTo-Json writes a one-element list as the element, and a hand-written manifest may too
@@ -2971,7 +3377,8 @@ static void should_read_lists_collapsed_into_single_values()
 		"project":{"name":"one","default-target":"app"},
 		"targets":{"id":"app","kind":"cli","test-label":"app","platforms":"x64-windows"},
 		"commands":{"bump":{"description":"Bump the version","effects":"write","platforms":"x64-windows",
-			"parameters":{"part":{"type":"string","choices":"patch","default":"patch"}}}}})json");
+			"parameters":{"part":{"type":"string","choices":"patch","default":"patch"}}}}})json",
+	                                        "x64-windows");
 
 	should::is_equal(size_t{1}, project.targets.size(), "a target written as an object is one target");
 	should::is_equal_true(project.targets[0].runnable(), "and a platform written as a string still names this host");
@@ -2979,15 +3386,31 @@ static void should_read_lists_collapsed_into_single_values()
 	should::is_equal_true(project.commands[0].runnable(), "the command's only parameter has a default");
 	should::is_equal_true(project.commands[0].writes, "and it writes");
 
-	const auto linux_only = dd::parse_manifest(
-		R"json({"targets":{"id":"tool","kind":"cli","platforms":"x64-linux"}})json");
-	should::is_equal(false, linux_only.targets[0].runnable(), "a Linux-only target does not run here");
-	should::is_equal(false, linux_only.can_run(), "so there is nothing to run");
+	const auto linux_only = R"json({"targets":{"id":"tool","kind":"cli","platforms":"x64-linux"}})json";
+	should::is_equal(false, dd::parse_manifest(linux_only, "x64-windows").targets[0].runnable(),
+	                 "a Linux-only target does not run on Windows");
+	should::is_equal(false, dd::parse_manifest(linux_only, "x64-windows").can_run(), "so there is nothing to run");
+	should::is_equal_true(dd::parse_manifest(linux_only, "x64-linux").can_run(), "and on Linux it runs");
+}
+
+// A target that names no platforms runs where dd builds its kind: a GUI on Windows alone
+static void should_follow_dd_where_a_target_names_no_platforms()
+{
+	const auto manifest = R"json({"targets":[{"id":"app","kind":"gui"},{"id":"tool","kind":"cli"}],
+		"commands":{"check":{"effects":"read"}}})json";
+
+	const auto windows = dd::parse_manifest(manifest, "x64-windows");
+	should::is_equal(size_t{2}, windows.runnable_targets().size(), "on Windows both run");
+
+	const auto on_linux = dd::parse_manifest(manifest, "x64-linux");
+	should::is_equal(size_t{1}, on_linux.runnable_targets().size(), "on Linux the GUI does not");
+	should::is_equal("tool", on_linux.run_target(), "so Run starts the other");
+	should::is_equal_true(on_linux.commands[0].runnable(), "and a command that names no platforms runs everywhere");
 }
 
 static void should_read_several_targets_and_commands()
 {
-	const auto project = dd::parse_manifest(imagewalker_manifest);
+	const auto project = dd::parse_manifest(imagewalker_manifest, "x64-windows");
 
 	should::is_equal("imagewalker", project.name);
 	should::is_equal(size_t{5}, project.runnable_targets().size(), "five applications");
@@ -3014,7 +3437,7 @@ static void should_not_run_a_library()
 	should::is_equal("", library.run_target(), "not even its default target");
 	should::is_equal("libfiles", library.test_labels()[0], "but its tests still have a label");
 
-	const auto mixed = dd::parse_manifest(lib64_manifest);
+	const auto mixed = dd::parse_manifest(lib64_manifest, "x64-windows");
 	should::is_equal_true(mixed.can_run(), "a library with an application beside it");
 	should::is_equal(size_t{1}, mixed.runnable_targets().size(), "only the application runs");
 	should::is_equal("app", mixed.run_target());
@@ -3074,7 +3497,8 @@ static void should_name_the_values_a_command_needs()
 
 	const auto other = dd::parse_manifest(R"json({"commands":{
 		"strict":{"effects":"read","parameters":{"verbose":{"type":"boolean","required":true}}},
-		"elsewhere":{"effects":"read","platforms":["x64-linux"]}}})json");
+		"elsewhere":{"effects":"read","platforms":["x64-linux"]}}})json",
+	                                      "x64-windows");
 	should::is_equal("elsewhere", other.commands[0].name);
 	should::is_equal(false, other.commands[0].runnable(), "a command for another host");
 	should::is_equal(false, other.commands[1].runnable(), "a required flag without a default");
@@ -3090,7 +3514,7 @@ static void should_build_the_dd_command_line()
 	should::is_equal(pwsh.str(), cmd.exe.str());
 	should::is_equal(root.str(), cmd.working_dir.str(), "dd runs from the root");
 
-	const std::vector<std::string> expected{"-NoProfile", "-NonInteractive", "-File", R"(C:\work\app\dd.ps1)",
+	const std::vector<std::string> expected{"-NoProfile", "-NonInteractive", "-File", spelled(R"(C:\work\app\dd.ps1)"),
 	                                        "test",       "--label",         "unit",  "--non-interactive"};
 	should::is_equal(expected.size(), cmd.args.size(), "an argument array, one argument each");
 
@@ -3126,15 +3550,17 @@ struct dd_fixture
 	int answer = static_cast<int>(platform::message_box_result::no);
 	std::vector<std::string> asked;
 
-	explicit dd_fixture(const std::string_view manifest = dde_manifest)
+	// The manifest is read for Windows unless a test names another host, so the menu checks hold everywhere
+	explicit dd_fixture(const std::string_view manifest = dde_manifest, const std::string_view host = "x64-windows")
 	{
 		root = create_temp_test_root();
-		write_test_text_file(core::folder_path{root.str()}.combine_file("dd.ps1"), "# never run by a test\n");
+		write_dd_driver(root);
 		write_test_text_file(core::folder_path{root.str()}.combine_file("dd.psd1"), "@{ schema = 1 }\n");
 
-		state = std::make_shared<app_state>(std::make_shared<sync_scheduler>());
+		state = std::make_shared<app_state>(platform::executor::immediate());
 		state->spawn = spawner.function();
 		state->_pwsh = core::file_path{R"(C:\tools\pwsh.exe)"};
+		state->_dd_host = host;
 		state->ask_user = [this](const std::string_view text, uint32_t)
 		{
 			asked.emplace_back(text);
@@ -3169,15 +3595,15 @@ struct dd_fixture
 
 	[[nodiscard]] std::string dd_line(const std::string_view args) const
 	{
-		return std::format(R"(C:\tools\pwsh.exe -NoProfile -NonInteractive -File {}\dd.ps1 {} --non-interactive)",
-		                   root.str(), args);
+		return std::format("{} -NoProfile -NonInteractive -File {} {} --non-interactive", state->_pwsh.str(),
+		                   core::folder_path{root.str()}.combine_file("dd.ps1").str(), args);
 	}
 
 	// Runs a command from the table, and says what it started, if anything
 	std::string run(const command_id id)
 	{
 		const auto before = spawner.launched.size();
-		run_enabled_command(*state, id, std::format("command {}", static_cast<int>(id)));
+		run_enabled_command(*state, id, std::format("command {}", command_name(id)));
 		return spawner.launched.size() > before ? spawner.launched.back() : std::string{};
 	}
 
@@ -3205,7 +3631,7 @@ static void should_offer_dd_only_in_a_dd_project()
 	should::is_equal("(No dd.ps1 in this folder)", menu.front()->text, "the menu says why");
 	should::is_equal(false, menu.front()->enable, "and the note is not a command");
 
-	for (const auto id : {command_id::dd_build, command_id::dd_test, command_id::dd_run, command_id::dd_launch,
+	for (const auto id : {command_id::dd_build, command_id::dd_test, command_id::dd_run,
 	                      command_id::dd_format, command_id::dd_clean, command_id::dd_doctor})
 		should::is_equal(false, is_command_enabled(*state, id), "every dd command is disabled");
 
@@ -3244,9 +3670,11 @@ static void should_discover_dd_from_the_manifest()
 		return found == menu.end() ? ui::command_ptr{} : *found;
 	};
 
-	should::is_equal(size_t{5}, ui_command_children(submenu("Run Tar&get")).size(), "a Run item per application");
-	should::is_equal(size_t{5}, ui_command_children(submenu("La&unch Target")).size(), "and a Launch item");
-	should::is_equal(size_t{6}, ui_command_children(submenu("Test Lab&el")).size(), "All and each label");
+	should::is_equal(size_t{5}, ui_command_children(submenu("Run &Target")).size(), "a Run item per application");
+	should::is_equal_true(std::ranges::none_of(menu, [](const ui::command_ptr& command)
+	{ return command && (command->text == "&Launch" || command->text == "&Launch Target"); }),
+	                      "Run is the only way to start a target");
+	should::is_equal(size_t{6}, ui_command_children(submenu("Test &Label")).size(), "All and each label");
 	should::is_equal(size_t{2}, ui_command_children(submenu("&Project Commands")).size(), "and the project's commands");
 
 	dd.state->discover_dd();
@@ -3264,6 +3692,18 @@ static void should_discover_dd_from_the_manifest()
 	should::is_equal_true(dd.state->_dd_root.is_empty(), "the new folder has no dd.ps1");
 	should::is_equal("", dd.state->_dd.name, "and the old folder's reply changed nothing");
 	remove_test_root(other);
+}
+
+// On Linux dd runs no GUI target, so Run has nothing to start; Build and Test still go to dd, which decides
+static void should_build_but_not_run_a_windows_gui_on_linux()
+{
+	dd_fixture dd{dde_manifest, "x64-linux"};
+
+	should::is_equal(dd.dd_line("build debug"), dd.run(command_id::dd_build), "Build goes to dd as on Windows");
+	dd.running().exit_with(0);
+	should::is_equal(dd.dd_line("test"), dd.run(command_id::dd_test), "and so does Test");
+	dd.running().exit_with(0);
+	should::is_equal(false, is_command_enabled(*dd.state, command_id::dd_run), "Run has nothing to start");
 }
 
 static void should_run_dd_from_the_menu_and_keys()
@@ -3285,7 +3725,7 @@ static void should_run_dd_from_the_menu_and_keys()
 	// Choosing a label from the generated submenu narrows the next test run
 	const auto menu = dd.state->build_dd_menu();
 	const auto labels_it = std::ranges::find_if(menu, [](const ui::command_ptr& command)
-	{ return command && command->text == "Test Lab&el"; });
+	{ return command && command->text == "Test &Label"; });
 	should::is_equal_true(labels_it != menu.end(), "the label submenu exists");
 	const auto labels = labels_it == menu.end() ? std::vector<ui::command_ptr>{} : ui_command_children(*labels_it);
 	should::is_equal("dde", labels[1]->text);
@@ -3295,8 +3735,6 @@ static void should_run_dd_from_the_menu_and_keys()
 	dd.running().exit_with(0);
 
 	should::is_equal(dd.dd_line("run dde"), dd.run(command_id::dd_run), "Ctrl+F5 runs the default target");
-	dd.running().exit_with(0);
-	should::is_equal(dd.dd_line("launch dde"), dd.run(command_id::dd_launch), "Ctrl+Shift+F5 launches it");
 	dd.running().exit_with(0);
 	should::is_equal(dd.dd_line("fmt"), dd.run(command_id::dd_format));
 	dd.running().exit_with(0);
@@ -3375,19 +3813,41 @@ static void should_run_project_commands_as_declared()
 static void should_keep_every_binding_unique()
 {
 	const auto state = create_test_app();
-	std::map<std::pair<char32_t, uint32_t>, std::string> seen;
+	const auto& commands = state->get_commands();
+	std::map<std::tuple<char32_t, uint32_t, char32_t, uint32_t>, std::string> seen;
 
-	for (const auto& def : state->get_commands().defs())
+	const auto same = [](const platform::keyboard_accelerator_t& a, const platform::keyboard_accelerator_t& b)
 	{
-		for (const auto& binding : {def.accel, def.accel_alt})
+		return a.key == b.key && a.key_state == b.key_state;
+	};
+	// The command a key runs alone, enabled or not: never a chord's
+	const auto alone = [&](const platform::keyboard_accelerator_t& key) -> const command_def*
+	{
+		const auto found = std::ranges::find_if(commands.defs(), [&](const command_def& def)
 		{
-			if (binding.key == 0) continue;
+			return def.command->chord.key == 0 &&
+			       std::ranges::any_of(def.command->accelerators, [&](const auto& a) { return same(a, key); });
+		});
+		return found == commands.defs().end() ? nullptr : &*found;
+	};
 
-			const auto [found, added] = seen.emplace(std::pair{binding.key, binding.key_state}, def.menu_text);
-			should::is_equal_true(added, std::format("{} is bound to both '{}' and '{}'",
-			                                         platform::format_keyboard_accelerator({binding}), found->second,
-			                                         def.menu_text));
+	for (const auto& def : commands.defs())
+	{
+		const auto& c = *def.command;
+		for (const auto& binding : c.accelerators)
+		{
+			// A chord's second key is its own beside the first, so Ctrl+K Ctrl+O and Ctrl+O are two bindings
+			const auto [found, added] = seen.emplace(std::tuple{c.chord.key, c.chord.key_state, binding.key,
+			                                                    binding.key_state},
+			                                         c.text);
+			should::is_equal_true(added, std::format("{} is bound to both '{}' and '{}'", ui::accelerator_text(c),
+			                                         found->second, c.text));
 		}
+
+		// A chord whose first key is a command's own could never be finished
+		if (c.chord.key != 0)
+			should::is_equal_true(!alone(c.chord), std::format("{} starts '{}' and nothing else",
+			                                                   dde::format_accelerator(c.chord), c.text));
 	}
 
 	// Generated items take no key, so no manifest can add a conflict
@@ -3396,26 +3856,24 @@ static void should_keep_every_binding_unique()
 		for (const auto& item : items)
 		{
 			if (!item) continue;
-			if (!item->kba.empty())
+			if (!item->accelerators.empty())
 			{
-				should::is_equal_true(state->get_commands().find_by_menu_id(ui_command_id(item)) != nullptr,
+				should::is_equal_true(commands.find(item->id) != nullptr,
 				                      std::format("'{}' takes its key from the command table", item->text));
 			}
 			self(self, ui_command_children(item));
+			self(self, item->buttons);
 		}
 	};
 	check(check, state->build_menu());
 
 	const auto bound = [&](const platform::keyboard_accelerator_t binding, const command_id id)
 	{
-		const auto* def = state->get_commands().find_by_menu_id(static_cast<int>(id));
-		const auto matches = [&](const platform::keyboard_accelerator_t& b)
-		{
-			return b.key == binding.key && b.key_state == binding.key_state;
-		};
-		should::is_equal_true(def && (matches(def->accel) || matches(def->accel_alt)),
+		const auto* def = commands.find(id);
+		should::is_equal_true(def && std::ranges::any_of(def->command->accelerators,
+		                                                 [&](const auto& b) { return same(b, binding); }),
 		                      std::format("{} is {}", platform::format_keyboard_accelerator({binding}),
-		                                  def ? def->menu_text : std::string("missing")));
+		                                  def ? def->command->text : std::string("missing")));
 	};
 
 	using platform::keyboard_accelerator_t;
@@ -3423,13 +3881,1247 @@ static void should_keep_every_binding_unique()
 	bound({'B', dde::key_mod::ctrl | dde::key_mod::shift}, command_id::dd_build);
 	bound({'T', dde::key_mod::ctrl | dde::key_mod::shift}, command_id::dd_test);
 	bound({platform::keys::F5, dde::key_mod::ctrl}, command_id::dd_run);
-	bound({platform::keys::F5, dde::key_mod::ctrl | dde::key_mod::shift}, command_id::dd_launch);
 	bound({platform::keys::F5, dde::key_mod::shift}, command_id::dd_stop);
 	bound({platform::keys::F8, dde::key_mod::none}, command_id::dd_next_diagnostic);
 	bound({platform::keys::F8, dde::key_mod::shift}, command_id::dd_prev_diagnostic);
 	bound({platform::keys::F3, dde::key_mod::none}, command_id::view_next_result);
 	bound({'U', dde::key_mod::ctrl | dde::key_mod::shift}, command_id::view_toggle_output);
-	bound({'T', dde::key_mod::ctrl}, command_id::help_run_tests);
+
+	// VS Code's keys for the address box, and where the two they displaced went
+	bound({'P', dde::key_mod::ctrl}, command_id::nav_quick_open);
+	bound({'P', dde::key_mod::ctrl | dde::key_mod::shift}, command_id::nav_command_palette);
+	bound({'G', dde::key_mod::ctrl}, command_id::nav_go_to_line);
+	bound({'O', dde::key_mod::ctrl | dde::key_mod::shift}, command_id::nav_go_to_symbol);
+	bound({'T', dde::key_mod::ctrl}, command_id::nav_go_to_workspace_symbol);
+	bound({platform::keys::F7, dde::key_mod::shift}, command_id::edit_spell_check);
+	const auto* tests = commands.find(command_id::help_run_tests);
+	should::is_equal_true(tests && tests->command->accelerators.empty(),
+	                      "Run Tests is on the menu and in the palette, with no key");
+
+	// Edge's and Chrome's key for the main menu, their full screen, and VS Code's chord for Open Folder
+	bound({'F', dde::key_mod::alt}, command_id::app_menu);
+	bound({platform::keys::F11, dde::key_mod::none}, command_id::view_full_screen);
+	const auto* folder = commands.find(command_id::file_open_folder);
+	should::is_equal_true(folder && same(folder->command->chord, dde::accelerator('K', dde::key_mod::ctrl)) &&
+	                          folder->command->accelerators.size() == 1 &&
+	                          same(folder->command->accelerators.front(), dde::accelerator('O', dde::key_mod::ctrl)),
+	                      "Ctrl+K Ctrl+O is Open Folder");
+	should::is_equal("ctrl+K ctrl+O", folder ? ui::accelerator_text(*folder->command) : std::string{},
+	                 "and says so as two keys");
+	should::is_equal_true(alone(dde::accelerator('O', dde::key_mod::ctrl)) == commands.find(command_id::file_open),
+	                      "while Ctrl+O alone is still Open File");
+	should::is_equal_true(!alone(dde::accelerator('K', dde::key_mod::ctrl)), "and Ctrl+K only starts the chord");
+}
+
+// About lists the table's keys as the keyboard reference: a chord as its two keys, a second binding after "or"
+static void should_list_every_key_in_about()
+{
+	const auto state = create_test_app();
+	(void)state->on_about();
+	const auto text = state->doc()->str();
+	const auto lists = [&text](const std::string_view line)
+	{
+		return text.find(line) != std::string::npos;
+	};
+	should::is_equal_true(lists("- **ctrl+N** Create a new document\n"), "a key and what it does");
+	should::is_equal_true(lists("- **ctrl+K ctrl+O** Open a folder as the workspace\n"), "a chord as its two keys");
+	should::is_equal_true(lists("- **ctrl+Z or alt+backspace** Undo the last edit\n"),
+	                      "a second binding after the first");
+	should::is_equal(false, lists("Run all tests"), "and a command with no key not at all");
+}
+
+// ── The window's bars, the workspace, git and quick open ──────────────────────────────
+
+// A window with none behind it, as ImageWalker's tests have one: it lays its host out at its size when asked, as a
+// window does, and keeps the menus dropped down from it for the test to choose from
+class recording_frame final : public ui::null_frame
+{
+public:
+	std::weak_ptr<ui::frame_host> host;
+	core::sizei extent{1280, 800};
+	std::string shown_title;
+	int layouts = 0;
+	std::vector<std::vector<ui::command_ptr>> menus;
+
+	std::string title() const override { return shown_title; }
+	void title(const std::string_view value) override { shown_title = value; }
+	core::sizei client_extent() const override { return extent; }
+	void track_menu(core::recti, const std::vector<ui::command_ptr>& commands) override { menus.push_back(commands); }
+
+	void layout() override
+	{
+		++layouts;
+		ui::test::fake_measure_context measure;
+		if (const auto h = host.lock()) h->on_window_layout(measure, extent, false);
+	}
+};
+
+static std::shared_ptr<recording_frame> attach_recording_frame(const std::shared_ptr<app_state>& state)
+{
+	auto frame = std::make_shared<recording_frame>();
+	frame->host = std::static_pointer_cast<ui::frame_host>(state);
+	state->_frame = frame;
+	state->build_window_content();
+	frame->layout();
+	return frame;
+}
+
+static std::string target_name(const app_state& state)
+{
+	const auto* repo = state.target_repository();
+	return repo ? repo->name : std::string("(none)");
+}
+
+static void should_put_the_menus_behind_the_title_bar()
+{
+	const auto state = create_test_app();
+	const auto frame = attach_recording_frame(state);
+
+	std::vector<ui::element_ptr> parts;
+	state->_root_element->visit_children([&](const ui::element_ptr& e) { parts.push_back(e); });
+	should::is_equal(size_t{3}, parts.size(), "the title bar, the panes and the status bar, and no menu bar");
+	should::is_equal_true(parts[0] == state->_title_bar && parts[2] == state->_status_bar, "in that order");
+	should::is_equal_true(state->_root_element->bounds == core::recti(frame->extent),
+	                      "the resize hit band does not inset the window's layout");
+
+	const auto& wide = state->_title_bar->arrangement();
+	should::is_equal_true(wide.leading == state->_history_bar, "Back and Forward lead");
+	should::is_equal_true(wide.trailing == state->_actions_bar, "dd's buttons follow the address");
+	should::is_equal_true(std::abs(wide.address.center().x - 640) <= 2, "the address box is centred in the window");
+	should::is_equal_true(state->_title_bar->address() == state->_breadcrumbs, "showing breadcrumbs");
+
+	const auto shown = state->_menu_bar->buttons();
+	should::is_equal_true(shown.size() == 1 && shown.front().command == state->_menu_command,
+	                      "the main menu's button has its own place in the bar");
+	should::is_equal_true(state->_caption_bar->buttons().size() == state->_caption_commands.size(),
+	                      "apart from the window's own buttons");
+	should::is_equal_true(wide.menu.left > wide.trailing_bounds.right && wide.menu.right < wide.caption.left &&
+	                          wide.menu.left - wide.trailing_bounds.right < wide.caption.left - wide.menu.right,
+	                      "the menu stays with the address tools rather than the window buttons");
+	should::is_equal_true(state->_menu_command->icon == icon_index::more, "drawn as \"...\"");
+	should::is_equal("Settings and more (Alt+F)", state->_menu_command->tooltip_text, "and named as Edge names it");
+	should::is_equal_true(state->_menu_command->menu && !state->_menu_command->invoke, "it drops the menu down");
+
+	frame->extent = {560, 400};
+	frame->layout();
+	should::is_equal_true(state->_title_bar->arrangement().trailing == nullptr,
+	                      "a narrow window gives dd's buttons up, the menu holding them");
+	const auto& narrow = state->_title_bar->arrangement();
+	should::is_equal_true(!narrow.menu.is_empty() && narrow.menu.left > narrow.address.right &&
+	                          narrow.menu.right < narrow.caption.left,
+	                      "and keeps \"...\" beside the address");
+}
+
+static void should_dispatch_keys_from_the_command_table()
+{
+	const auto state = create_test_app();
+	(void)attach_recording_frame(state);
+
+	should::is_equal_true(state->key_down('P', {.control = true}), "Ctrl+P is taken");
+	should::is_equal_true(state->_address->active(), "and opens quick open");
+	should::is_equal_true(state->_title_bar->address() == state->_address->edit(), "in the title bar");
+
+	should::is_equal(false, state->key_down(platform::keys::F12, {}), "a disabled command leaves its key alone");
+
+	state->_address->key(platform::keys::ESCAPE, {});
+	should::is_equal(false, state->_address->active(), "Escape closes the box");
+	should::is_equal_true(state->_title_bar->address() == state->_breadcrumbs, "and the breadcrumbs come back");
+
+	should::is_equal_true(state->key_down('P', {.control = true, .shift = true}), "Ctrl+Shift+P");
+	should::is_equal(std::string(">"), state->_address->text(), "opens the box on the commands");
+	should::is_equal(false, state->_address->key('G', {.control = true}), "a shortcut typed in the box is not its own");
+	should::is_equal_true(state->_address->edit()->traits.forwards_unhandled_keys,
+	                      "the edit passes it on, as the window then does");
+	should::is_equal_true(state->key_down('G', {.control = true}), "to the table");
+	should::is_equal(std::string(":"), state->_address->text(), "so Ctrl+G there goes to a line instead");
+}
+
+// A menu's text as it shows: its marked letter unmarked and && a single &
+static std::string plain_menu_text(const std::string_view text)
+{
+	std::string result;
+	for (size_t i = 0; i < text.size(); ++i)
+	{
+		if (text[i] == '&' && i + 1 < text.size() && text[i + 1] == '&') ++i;
+		else if (text[i] == '&') continue;
+		result += text[i];
+	}
+	return result;
+}
+
+// A menu as one line: each entry by its name - a button by its command's, as Reset Zoom rather than 100% - | for a
+// separator and [ ] round a row of buttons
+static std::string describe_menu(const app_state& state, const std::vector<ui::command_ptr>& items)
+{
+	const auto name = [](const ui::command_ptr& c)
+	{
+		return plain_menu_text(c->text);
+	};
+	const auto button = [&state, &name](const ui::command_ptr& c)
+	{
+		const auto* def = state.get_commands().find(c->id);
+		return def ? plain_menu_text(def->command->text) : name(c);
+	};
+	std::vector<std::string> parts;
+	for (const auto& c : items)
+	{
+		if (!c) parts.emplace_back("|");
+		else if (!c->buttons.empty()) parts.push_back("[" + join(c->buttons, button, ", ") + "]");
+		else parts.push_back(name(c));
+	}
+	return join(parts, [](const std::string& s) { return s; }, ", ");
+}
+
+static ui::command_ptr find_command(const std::vector<ui::command_ptr>& items, const command_id id)
+{
+	for (const auto& c : items)
+	{
+		if (!c) continue;
+		if (is_command(c, id)) return c;
+		if (const auto found = find_command(c->buttons, id)) return found;
+	}
+	return nullptr;
+}
+
+// The status bar starts with the folder dde works on, whose menu opens another or one opened before
+static void should_name_the_folder_in_the_status_bar()
+{
+	const auto state = create_test_app();
+	(void)attach_recording_frame(state);
+	should::is_equal("Open Folder", state->_folder_command->toolbar_text, "with no folder, how to open one");
+
+	const std::vector<app_state::recent_root_entry> recent{{core::file_path{R"(C:\code\apps)"}, {}},
+	                                                       {core::file_path{R"(C:\code\other)"}, {}}};
+	state->restore_recent_root_folders(recent);
+	state->set_root(std::make_shared<index_item>(core::file_path{R"(C:\code\apps)"}, "apps", true));
+	should::is_equal("apps", state->_folder_command->toolbar_text, "with one, its name");
+	should::is_equal(std::format("Open Folder..., |, 1 C:\\code\\other, |, {}, Copy Path, Refresh",
+	                             plain_menu_text(reveal_menu_text)),
+	                 describe_menu(*state, state->_folder_command->menu()),
+	                 "Open Folder, the folders opened before but the one open, and the folder open itself");
+}
+
+static void should_lay_the_main_menu_out_as_chrome_does()
+{
+	const auto state = create_test_app();
+	(void)attach_recording_frame(state);
+	const auto menu = state->_menu_command->menu();
+
+	should::is_equal(std::string(
+						 "New File, Open File..., Open Folder..., Open Recent, |, Save, Save As..., Save All, |, "
+						 "[Cut, Copy, Paste], |, [Zoom Out, Reset Zoom, Zoom In, Full Screen], |, Find in Files, "
+						 "Command Palette..., File, Edit, View, Go, Git, dd, |, Help, Exit"),
+	                 describe_menu(*state, menu), "VS Code's commands in groups, as Chrome's menu has them");
+	should::is_equal_true(menu.size() <= 24, "few enough rows to fit a small screen");
+
+	const auto submenu = [&](const std::string_view text)
+	{
+		const auto found = std::ranges::find_if(menu, [&](const ui::command_ptr& c)
+		{ return c && plain_menu_text(c->text) == text; });
+		return found == menu.end() ? std::vector<ui::command_ptr>{} : ui_command_children(*found);
+	};
+	should::is_equal(std::string("Undo, Redo, |, Find..., Find Next, Find Previous, |, Delete, Select All, |, "
+	                             "Reformat JSON, Sort & Remove Duplicates, Calculate Selection, Spell Check"),
+	                 describe_menu(*state, submenu("Edit")), "the editor's commands, in Edit");
+	should::is_equal(std::string("Back, Forward, |, Go to File..., Go to Symbol in File..., "
+	                             "Go to Symbol in Workspace..., Go to Line..., |, Go to Definition, "
+	                             "Switch Header/Source, |, Next Diagnostic, Previous Diagnostic"),
+	                 describe_menu(*state, submenu("Go")), "where to go, in Go");
+	should::is_equal(std::format("Rename..., New Folder, |, {}, Copy Path, Copy Relative Path, |, Compare with Disk, "
+	                             "Reload from Disk, |, Refresh",
+	                             plain_menu_text(reveal_menu_text)),
+	                 describe_menu(*state, submenu("File")), "what the browser does to a file, in File");
+	should::is_equal(std::string("Output, Word Wrap, Markdown Preview"), describe_menu(*state, submenu("View")),
+	                 "what the window shows, in View");
+	should::is_equal(std::string("Show Changes, Next Change, Previous Change, |, Refresh Git Status"),
+	                 describe_menu(*state, submenu("Git")), "and what git says, in Git");
+	should::is_equal(std::string("About dde, Run Tests"), describe_menu(*state, submenu("Help")), "and Help");
+	should::is_equal_true(submenu("dd").size() > 10, "dd's whole menu is a submenu of its own");
+
+	// Each command in one place: the menu, its submenus and their rows of buttons hold none twice
+	std::map<std::string, int> placed;
+	const auto count = [&](const auto& self, const std::vector<ui::command_ptr>& items) -> void
+	{
+		for (const auto& c : items)
+		{
+			if (!c) continue;
+			if (!c->id.empty()) ++placed[c->id];
+			self(self, c->buttons);
+			self(self, ui_command_children(c));
+		}
+	};
+	count(count, menu);
+	for (const auto& [id, times] : placed) should::is_equal(1, times, std::format("{} is in the menu once", id));
+
+	// Each with its symbol and its keys
+	const auto check = [&](const auto& self, const std::vector<ui::command_ptr>& items) -> void
+	{
+		for (const auto& c : items)
+		{
+			if (!c) continue;
+			if (!c->buttons.empty())
+			{
+				self(self, c->buttons);
+				continue;
+			}
+			should::is_equal_true(c->icon != icon_index::none || is_command(c, command_id::view_zoom_reset),
+			                      std::format("'{}' has an icon", c->text));
+			if (const auto* def = state->get_commands().find(c->id); def && !def->command->accelerators.empty())
+				should::is_equal(ui::accelerator_text(*def->command), ui::accelerator_text(*c),
+				                 std::format("'{}' shows its keys", c->text));
+		}
+	};
+	check(check, menu);
+	for (const auto* name : {"Edit", "Go", "File", "View", "Git"}) check(check, submenu(name));
+	should::is_equal("ctrl+K ctrl+O", ui::accelerator_text(*find_command(menu, command_id::file_open_folder)),
+	                 "Open Folder's chord, as two keys");
+
+	// No label shows an ampersand it meant as the marker of its letter
+	const auto marks = [&](const auto& self, const std::vector<ui::command_ptr>& items) -> void
+	{
+		for (const auto& c : items)
+		{
+			if (!c) continue;
+			if (c->text.find("&&") == std::string::npos)
+				should::is_equal_true(ui::parse_mnemonic(c->text).text.find('&') == std::string::npos,
+				                      std::format("'{}' shows no '&'", c->text));
+			self(self, c->buttons);
+			self(self, ui_command_children(c));
+		}
+	};
+	marks(marks, menu);
+
+	// A dimmed item says why, which the drawn menu shows beside it as the pointer rests on it
+	should::is_equal("Cu&t", find_command(menu, command_id::edit_cut)->text,
+	                 "a button marks its letter as VS Code's Cut does");
+	const auto dd_menu = submenu("dd");
+	should::is_equal_true(!dd_menu.empty() && plain_menu_text(dd_menu.front()->text) == "(No dd.ps1 in this folder)",
+	                      "dd's own menu says why on its first line");
+	const auto dd_build = find_command(dd_menu, command_id::dd_build);
+	// Brought up to date, as the drawn menu brings each row as it opens
+	if (dd_build) ui::update_command(*dd_build);
+	should::is_equal_true(dd_build && !dd_build->enable && dd_build->disabled_reason.empty(),
+	                      "so its commands do not each say it again");
+	const auto stop = find_command(dd_menu, command_id::dd_stop);
+	if (stop) ui::update_command(*stop);
+	should::is_equal_true(stop && !stop->enable && stop->disabled_reason == "Nothing is running",
+	                      "but one dimmed for a reason of its own says it: Stop has nothing to stop");
+	should::is_equal("&Stop", stop ? stop->text : std::string{}, "and keeps its name");
+	const auto& build = state->get_commands().find(command_id::dd_build)->command;
+	ui::update_command(*build);
+	should::is_equal("No dd.ps1 in this folder", build->disabled_reason, "the title bar's Build says what dd lacks");
+
+	// The zoom row: the editor's text, smaller, as it is, larger, and the window full screen
+	const auto zoom_label = [&]
+	{
+		return find_command(state->build_menu(), command_id::view_zoom_reset)->text;
+	};
+	should::is_equal("100%", zoom_label(), "the editor's text at its usual size");
+	find_command(menu, command_id::view_zoom_in)->invoke();
+	should::is_equal("108%", zoom_label(), "Zoom In makes it larger");
+	find_command(state->build_menu(), command_id::view_zoom_reset)->invoke();
+	should::is_equal("100%", zoom_label(), "and the size, chosen, puts it back");
+	find_command(menu, command_id::view_full_screen)->invoke();
+	should::is_equal_true(state->_full_screen, "Full Screen fills the screen");
+	should::is_equal("Exit Full Screen", find_command(state->build_menu(), command_id::view_full_screen)->text,
+	                 "and is the way back");
+	should::is_equal_true(state->key_down(platform::keys::F11, {}) && !state->_full_screen, "as F11 is");
+
+	// Open Recent: the folders opened before, then the files, then the rest in the address box
+	const auto folder = create_temp_test_root();
+	const auto file = core::folder_path{folder.str()}.combine_file("a.md");
+	write_test_text_file(file, "a");
+	state->remember_root_folder(folder);
+	state->remember_file(file);
+	should::is_equal(std::format("1 {}, |, {}, |, More...", folder.str(), file.str()),
+	                 describe_menu(*state, submenu("Open Recent")), "folders, files, and more");
+	remove_test_root(folder);
+}
+
+static void should_open_the_main_menu_with_alt_f()
+{
+	const auto state = create_test_app();
+	const auto frame = attach_recording_frame(state);
+
+	should::is_equal_true(state->key_down('F', {.alt = true}), "Alt+F is taken");
+	should::is_equal(size_t{1}, frame->menus.size(), "and drops a menu down");
+	should::is_equal(describe_menu(*state, state->_menu_command->menu()), describe_menu(*state, frame->menus.back()),
+	                 "the one \"...\" drops down");
+
+	(void)state->key_down('P', {.control = true});
+	should::is_equal_true(state->key_down('F', {.alt = true}), "from the address box too");
+	should::is_equal(size_t{2}, frame->menus.size(), "where the box passes it on");
+	state->_address->cancel();
+}
+
+static void should_open_a_folder_with_a_chord()
+{
+	const auto folder = create_temp_test_root();
+	write_test_text_file(core::folder_path{folder.str()}.combine_file("notes.md"), "notes");
+
+	const auto state = create_test_app();
+	(void)attach_recording_frame(state);
+	std::vector<std::string> asked;
+	auto choice = std::optional<core::file_path>(folder);
+	state->pick_folder = [&](core::folder_path& path)
+	{
+		asked.emplace_back(path.text().sv());
+		if (choice) path = core::folder_path{choice->str()};
+		return choice.has_value();
+	};
+
+	should::is_equal_true(state->key_down('K', {.control = true}), "Ctrl+K is taken");
+	should::is_equal_true(state->message_bar_text().find("Waiting for the second key") != std::string_view::npos,
+	                      "and waits for the next key");
+	should::is_equal_true(state->key_down(platform::keys::CONTROL, {.control = true}), "Ctrl held is no second key");
+	should::is_equal_true(state->key_down('K', {.control = true, .repeat = true}), "nor is K repeating");
+	should::is_equal_true(asked.empty(), "so nothing has been asked yet");
+	should::is_equal_true(state->key_down('O', {.control = true}), "Ctrl+O finishes the chord");
+	should::is_equal(size_t{1}, asked.size(), "Open Folder asks the picker for a folder");
+	should::is_equal(folder.str(), state->root_item()->path.str(), "and makes the one chosen the workspace");
+	should::is_equal(folder.str(), state->recent_root_folders().front().str(), "first among the recent folders");
+	should::is_equal_true(find_item_recursively(state->root_item(),
+	                                            core::folder_path{folder.str()}.combine_file("notes.md")) != nullptr,
+	                      "indexed");
+
+	(void)state->key_down('K', {.control = true});
+	should::is_equal_true(state->key_down('X', {}), "any other second key");
+	should::is_equal_true(state->message_bar_text().find("is not a command") != std::string_view::npos,
+	                      "is no command");
+	(void)state->key_down('K', {.control = true});
+	(void)state->key_down(platform::keys::ESCAPE, {});
+	should::is_equal_true(state->message_bar_text().find("Waiting") == std::string_view::npos, "Escape ends a chord");
+	(void)state->key_down('K', {.control = true});
+	state->activate(false);
+	should::is_equal_true(state->message_bar_text().find("Waiting") == std::string_view::npos,
+	                      "as does another application taking the keyboard");
+	should::is_equal(false, state->key_down('X', {}), "after which a key is a key again");
+	should::is_equal(size_t{1}, asked.size(), "and neither ran a command");
+
+	// A picker answered as cancelled, as in an agent session, changes nothing
+	choice.reset();
+	run_enabled_command(*state, command_id::file_open_folder, "Open Folder");
+	should::is_equal(size_t{2}, asked.size(), "the picker was asked");
+	should::is_equal(folder.str(), state->root_item()->path.str(), "and the folder stays");
+	remove_test_root(folder);
+}
+
+static void should_list_the_menu_commands_in_the_palette()
+{
+	dd_fixture dd;
+	const auto& state = dd.state;
+	const auto find = [&](const std::string_view text) -> const ui::completion_items&
+	{
+		if (!state->_address->active()) state->open_address(nullptr, {});
+		state->_address->typed(text);
+		return state->_address->list()->items();
+	};
+
+	const auto& folder = find(">open folder");
+	should::is_equal_true(!folder.empty() && folder.front().text == "Open Folder...", "Open Folder is a command");
+	should::is_equal("ctrl+K ctrl+O", folder.front().detail, "with its chord");
+
+	const auto& zoom = find(">reset zoom");
+	should::is_equal_true(!zoom.empty() && zoom.front().text == "Reset Zoom", "a row's button is named by the table");
+
+	const auto& build = find(">build");
+	should::is_equal(1,
+	                 static_cast<int>(std::ranges::count_if(build, [](const ui::completion_item& i)
+	{ return i.text == "Build" || i.text == "dd: Build"; })),
+	                 "Build is listed once");
+	should::is_equal_true(std::ranges::any_of(build, [](const ui::completion_item& i) { return i.text == "dd: Build"; }),
+	                      "titled by the menu it is in");
+	state->_address->cancel();
+}
+
+static void should_read_git_status_without_writing()
+{
+	const auto status = git::parse_status("# branch.oid 0123abcd\n"
+	                                      "# branch.head main\n"
+	                                      "# branch.upstream origin/main\n"
+	                                      "# branch.ab +2 -1\n"
+	                                      "1 .M N... 100644 100644 100644 aaa bbb src/a.cpp\n"
+	                                      "2 R. N... 100644 100644 100644 aaa bbb R100 b.cpp\ta.cpp\n"
+	                                      "u UU N... 100644 100644 100644 100644 aaa bbb ccc c.cpp\n"
+	                                      "? new.txt\n"
+	                                      "? scratch/\n");
+	should::is_equal("main", status.branch, "the branch");
+	should::is_equal("origin/main", status.upstream, "its upstream");
+	should::is_equal(2, status.ahead, "commits ahead");
+	should::is_equal(1, status.behind, "and behind");
+	should::is_equal(3, status.changed, "changed, renamed and unmerged files");
+	should::is_equal(2, status.untracked, "untracked ones");
+	should::is_equal(5, status.changes(), "all of them together");
+	should::is_equal("(detached)", git::parse_status("# branch.head (detached)\n").branch, "a detached HEAD");
+
+	// Each path, with how it changed
+	const auto code = [&](const std::string_view path)
+	{
+		const auto* f = status.find(path);
+		return f ? std::string(1, f->code) : std::string("none");
+	};
+	should::is_equal("M", code("src/a.cpp"), "a file changed in the working tree");
+	should::is_equal("R", code("b.cpp"), "a rename, by its new path");
+	should::is_equal("!", code("c.cpp"), "an unmerged file");
+	should::is_equal("U", code("new.txt"), "an untracked file");
+	should::is_equal("U", code("scratch/inside/notes.txt"), "and anything in an untracked folder");
+	should::is_equal("none", code("src/b.cpp"), "and nothing else");
+	should::is_equal(5, status.folder({})->files, "the repository holds every change");
+	should::is_equal(1, status.folder("src")->files, "and each folder those below it");
+	should::is_equal("caf\xC3\xA9 \"x\".txt", git::unquote_path("\"caf\\303\\251 \\\"x\\\".txt\""),
+	                 "a path git quotes is read back");
+
+	git::numstat_parser counts;
+	counts.line("12\t3\tsrc/a.cpp");
+	counts.line("-\t-\tlogo.png");
+	should::is_equal(size_t{2}, counts.result().size(), "numstat's lines");
+	should::is_equal_true(counts.result()[0].added == 12 && counts.result()[0].removed == 3, "count a file's lines");
+	should::is_equal_true(counts.result()[1].added == -1, "and none for a binary file");
+
+	const auto arguments = [](const core::file_path& repo)
+	{
+		return join(git::status_arguments(repo), [](const std::string& s) { return s; }, " ");
+	};
+	should::is_equal(std::string("--no-optional-locks -c core.fsmonitor=false -c core.quotePath=false status "
+	                             "--porcelain=v2 --branch"),
+	                 arguments(rooted_test_folder("repo")), "git writes no index refresh and starts no monitor");
+	should::is_equal(std::string("--no-optional-locks -c core.fsmonitor=false -c core.quotePath=false diff HEAD "
+	                             "--numstat --no-renames --no-ext-diff --no-textconv --no-color"),
+	                 join(git::numstat_arguments(rooted_test_folder("repo")), [](const std::string& s) { return s; },
+	                      " "),
+	                 "the line counts run no diff tool or conversion a repository configures");
+	should::is_equal_true(git::on_windows_drive("/mnt/c/code/apps/dd") && git::on_windows_drive("/mnt/d"),
+	                      "a Windows drive as WSL mounts it");
+	should::is_equal_true(!git::on_windows_drive("/mnt/data/dd") && !git::on_windows_drive("/mnt/") &&
+	                          !git::on_windows_drive("/home/me/dd") && !git::on_windows_drive(R"(C:\code\apps\dd)"),
+	                      "is a drive's own mount, and nothing else");
+	if constexpr (!core::windows_path_semantics)
+		should::is_equal(std::string("--no-optional-locks -c core.fsmonitor=false -c core.quotePath=false -c "
+		                             "core.autocrlf=true status --porcelain=v2 --branch"),
+		                 arguments(core::file_path{"/mnt/c/code/apps/dd"}),
+		                 "where git compares the files with the line endings Git for Windows gave them");
+
+	fake_spawner spawner;
+	git::status_runner runner;
+	runner.spawn = spawner.function();
+	runner.git = core::file_path{R"(C:\tools\git.exe)"};
+	std::vector<std::optional<git::status>> answers;
+	runner.on_status = [&](const core::file_path&, const std::optional<git::status>& s)
+	{
+		answers.push_back(s);
+	};
+
+	const auto repo = rooted_test_folder("repo");
+	runner.queue(repo);
+	runner.queue(repo);
+	should::is_equal(size_t{1}, spawner.launched.size(), "asked twice while it runs, git runs once");
+	spawner.live.back()->say("# branch.head work");
+	spawner.live.back()->say("1 .M N... 100644 100644 100644 aaa bbb src/a.cpp");
+	spawner.live.back()->say("? x.txt");
+	spawner.live.back()->exit_with(0);
+	should::is_equal(size_t{2}, spawner.launched.size(), "status answered, the lines are counted");
+	should::is_equal_true(spawner.launched.back().find("--numstat") != std::string::npos, "by diff --numstat");
+	should::is_equal_true(answers.empty(), "before anything is answered");
+	spawner.live.back()->say("3\t1\tsrc/a.cpp");
+	spawner.live.back()->exit_with(0);
+	should::is_equal(size_t{1}, answers.size(), "its answer");
+	should::is_equal("work", answers.front()->branch, "is parsed");
+	const auto* counted = answers.front()->find("src/a.cpp");
+	should::is_equal_true(counted && counted->added == 3 && counted->removed == 1, "with each file's lines");
+	should::is_equal(3, answers.front()->folder("src")->added, "summed into its folders");
+	should::is_equal(size_t{3}, spawner.launched.size(), "and then once more, for the second ask");
+	spawner.live.back()->exit_with(128);
+	should::is_equal_true(answers.size() == 2 && !answers.back().has_value(), "a failure says nothing");
+
+	for (const auto* name : {"a", "b", "c", "d"}) runner.queue(rooted_test_folder(name));
+	should::is_equal(git::status_runner::parallel, runner.running(), "a few at a time");
+	runner.cancel_all();
+	should::is_equal(false, runner.busy(), "and none once the workspace goes");
+}
+
+// apps\ holding two repositories - alpha in git, beta with a dd.ps1 of its own - a scratch folder and a file of its own
+struct workspace_fixture
+{
+	core::file_path root;
+	core::file_path alpha;
+	core::file_path beta;
+	std::shared_ptr<app_state> state;
+
+	core::file_path folder(const core::file_path& parent, const std::string_view name) const
+	{
+		const auto path = core::folder_path{parent.str()}.combine_file(name);
+		platform::create_folder(core::folder_path{path.str()});
+		return path;
+	}
+
+	void file(const core::file_path& folder_path, const std::string_view name, const std::string_view text) const
+	{
+		write_test_text_file(core::folder_path{folder_path.str()}.combine_file(name), text);
+	}
+
+	workspace_fixture()
+	{
+		root = create_temp_test_root();
+		file(root, "AGENTS.md", "# The workspace\n");
+		alpha = folder(root, "alpha");
+		(void)folder(alpha, ".git");
+		file(alpha, ".gitignore", "build/\n");
+		file(alpha, "README.md", "# Alpha\n\n## Building\n\n```\n# not a heading\n```\n\n## Testing\n");
+		file(alpha, "AGENTS.md", "# Rules\n");
+		const auto src = folder(alpha, "src");
+		file(src, "app_state.cpp", "int one;\nint two;\nint three;\n");
+		file(src, "app_state.h", "#pragma once\n");
+		file(folder(alpha, "build"), "generated.cpp", "int g;\n");
+		beta = folder(root, "beta");
+		file(beta, "dd.ps1", "# its own build script, never run by a test\n");
+		file(beta, "README.md", "# Beta\n");
+		file(folder(root, "scratch"), "huge.txt", "scratch\n");
+
+		state = create_test_app();
+		state->spawn_git = refuse_spawn;
+		state->refresh_index(root);
+	}
+
+	~workspace_fixture() { remove_test_root(root); }
+
+	workspace_fixture(const workspace_fixture&) = delete;
+	workspace_fixture& operator=(const workspace_fixture&) = delete;
+
+	// What quick open shows for text, as typed
+	const ui::completion_items& find(const std::string_view text) const
+	{
+		if (!state->_address->active()) state->open_address(nullptr, {});
+		state->_address->typed(text);
+		return state->_address->list()->items();
+	}
+
+	void choose(const std::string_view text) const
+	{
+		(void)find(text);
+		state->_address->key(platform::keys::RETURN, {});
+	}
+};
+
+static void should_open_a_workspace_of_repositories()
+{
+	workspace_fixture w;
+	const auto& state = w.state;
+
+	should::is_equal(std::string("alpha beta"), join(state->_repos, [](const repository& r) { return r.name; }, " "),
+	                 "the folders holding .git or dd.ps1 are its repositories");
+	const auto scratch = find_item_recursively(state->root_item(),
+	                                           core::folder_path{w.root.str()}.combine_file("scratch"));
+	should::is_equal_true(scratch && scratch->lazy && scratch->children.empty(),
+	                      "a folder that is no repository is listed only when opened");
+	state->list_folder(scratch);
+	should::is_equal(size_t{1}, scratch->children.size(), "which lists it then");
+	should::is_equal_true(!find_item_recursively(state->root_item(),
+	                                             core::folder_path{w.alpha.str()}.combine("build").combine_file(
+													 "generated.cpp")),
+	                      "each repository's .gitignore applies within it");
+
+	// dd follows the document into its repository, and stays there for one outside every repository
+	w.choose("app_state.cpp");
+	should::is_equal("alpha", target_name(*state), "the document's repository");
+	w.choose("AGENTS.md");
+	should::is_equal_true(state->active_item()->path == core::folder_path{w.root.str()}.combine_file("AGENTS.md"),
+	                      "the workspace's own file, its shorter path first");
+	should::is_equal("alpha", target_name(*state), "leaves dd where it was");
+	should::is_equal("(No dd.ps1 in alpha)", state->build_dd_menu().front()->text, "alpha has no dd");
+
+	state->choose_repository(w.beta);
+	should::is_equal("(dd.ps1 in beta is its own script, not dd)", state->build_dd_menu().front()->text,
+	                 "a project's own dd.ps1 is never run as dd");
+	should::is_equal(false, is_command_enabled(*state, command_id::dd_build), "so Build is off");
+	state->choose_repository({});
+	should::is_equal("alpha", target_name(*state), "following the document again");
+
+	// git's answer puts the branch and the changes in columns at the rows' end: the repository's, a folder's totals
+	// and each file's lines and how it changed
+	git::status status;
+	status.branch = "main";
+	status.changed = 2;
+	status.untracked = 1;
+	status.files = {{"src/app_state.cpp", 'M', 10, 2}, {"README.md", 'M', 1, 1}, {"notes.txt", 'U'}};
+	status.finish();
+	state->on_git_status(w.alpha, status);
+	const auto cells = [&](const core::file_path& path)
+	{
+		return join(state->row_cells(find_item_recursively(state->root_item(), path)),
+		            [](const ui::list_cell& c) { return c.text; }, " ");
+	};
+	should::is_equal("main +11 \xE2\x88\x92" "3 3", cells(w.alpha),
+	                 "the repository's row: its branch, its lines added and removed, and how many files changed");
+	const auto src = core::folder_path{w.alpha.str()}.combine_file("src");
+	should::is_equal("+10 \xE2\x88\x92" "2 ", cells(src), "a folder's totals, a column left for a mark");
+	should::is_equal("+10 \xE2\x88\x92" "2 ", cells(core::folder_path{src.str()}.combine_file("app_state.cpp")),
+	                 "a file's lines, which say it was modified without an M");
+	should::is_equal("", cells(core::folder_path{src.str()}.combine_file("app_state.h")), "an unchanged file none");
+	const auto row = find_item_recursively(state->root_item(), w.alpha);
+	should::is_equal("alpha", row->name, "and the name is the name alone");
+}
+
+// A file's changes against HEAD show in the document pane's place: git's text of HEAD, read with one command, beside
+// the document as it is; they follow the document chosen, and Escape goes back to the editor
+static void should_show_a_files_changes_beside_head()
+{
+	workspace_fixture w;
+	const auto& state = w.state;
+	fake_spawner spawner;
+	state->spawn_git = spawner.function();
+	state->_git_searched = true;
+	state->_git_path = core::file_path{R"(C:\tools\git.exe)"};
+	const auto head_read = [&](const std::string_view file) -> fake_process*
+	{
+		for (auto i = spawner.launched.size(); i-- > 0;)
+			if (spawner.launched[i].ends_with(std::format("cat-file -p HEAD:{}", file))) return spawner.live[i];
+		return nullptr;
+	};
+
+	w.choose("app_state.cpp");
+	const auto d = state->doc();
+	{
+		undo_group ug(d);
+		d->replace_text(ug, text_selection{4, 1, 7, 1}, "deux");
+	}
+	state->set_focus(view_focus::text);
+	run_enabled_command(*state, command_id::git_show_changes, "Show Changes");
+	should::is_equal_true(state->changes_shown(), "the changes show in the editor's place");
+	const auto read = head_read("src/app_state.cpp");
+	should::is_equal_true(read != nullptr, "git is asked for HEAD's text of the file, by its path in the repository");
+	should::is_equal_true(state->agent_busy().size() == 1, "which an agent waits for");
+	for (const auto* line : {"int one;", "int two;", "int three;"}) read->say(line);
+	read->exit_with(0);
+
+	const auto& model = state->_diff_view->model();
+	should::is_equal_true(model && model->added == 1 && model->removed == 1, "one line replaced by another");
+	should::is_equal_true(model->unsaved, "by an edit not yet saved");
+	const auto keys = ui::accelerator_text(*state->get_commands().find(command_id::git_next_change)->command);
+	should::is_equal(std::format("app_state.cpp: +1 \xE2\x88\x92"
+	                             "1 against HEAD; {} for the next change. Escape goes back to the editor.",
+	                             keys),
+	                 std::string(state->message_bar_text()), "the message says how much changed, and the keys");
+	should::is_equal(false, is_command_enabled(*state, command_id::edit_undo), "nothing edits while they show");
+	should::is_equal_true(state->agent_busy().empty(), "and the agent's wait is over");
+
+	w.choose("alpha readme");
+	const auto readme = head_read("README.md");
+	should::is_equal_true(state->changes_shown() && readme, "the changes follow the document chosen");
+	readme->exit_with(128);
+	should::is_equal_true(state->_diff_view->model()->head_missing, "a file HEAD lacks is all new");
+
+	(void)state->_diff_view->on_key(platform::keys::ESCAPE, {});
+	should::is_equal(false, state->changes_shown(), "Escape goes back to the editor");
+	should::is_equal(static_cast<int>(view_focus::text), static_cast<int>(state->_focus), "with the keyboard");
+}
+
+// The map of changes down the diff view's right edge is its scrollbar, along the window's edge, so it is as wide as a
+// bar there must be: the window's resize border takes the outer 9 pixels, and a press beside them reaches the map
+static void should_keep_the_changes_map_pressable_beside_the_resize_border()
+{
+	const auto state = create_test_app();
+	const auto view = std::make_shared<diff_view>(*state);
+	auto model = std::make_shared<diff_model>();
+	for (auto i = 0; i < 400; ++i)
+	{
+		model->left.push_back(std::format("line {}", i));
+		model->right.push_back(i % 50 == 0 ? std::format("changed {}", i) : std::format("line {}", i));
+	}
+	model->build();
+	view->set_model(model);
+	stub_measure_context measure;
+	static_cast<ui::element&>(*view).layout(measure, {0, 0, 800, 400});
+	const auto press = [&](const int x)
+	{
+		view->on_pointer_down({.loc = {x, 395}});
+		view->on_pointer_up({.loc = {x, 395}});
+		return view->scroll_offset().y;
+	};
+
+	should::is_equal(0, press(800 - 40), "a press on the text does not scroll");
+	should::is_equal_true(press(800 - 20) > 0, "a press 20 pixels in from the edge, beside the resize border, does");
+}
+
+// Writes a file again until its time on disk has moved on from the one read, as a change made elsewhere moves it
+static void rewrite_test_file(const core::file_path& path, const std::string_view text, const uint64_t read_time)
+{
+	write_test_text_file(path, text);
+	for (auto attempt = 0; attempt < 50 && platform::file_attributes(path).modified == read_time; ++attempt)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		write_test_text_file(path, text);
+	}
+}
+
+// The watcher reports a folder, and the burst it was part of settles
+static void report_disk_change(app_state& state, const core::file_path& folder)
+{
+	state.folder_changed(core::folder_path{folder.str()});
+	state._disk_change_ms -= app_state::disk_settle_ms;
+	state.frame_tick();
+}
+
+// A file changed on disk while its document is open and unedited is read again, the caret where it was
+static void should_read_a_file_changed_on_disk_again_where_it_was()
+{
+	workspace_fixture w;
+	const auto& state = w.state;
+	const auto src = core::folder_path{w.alpha.str()}.combine_file("src");
+	const auto file = core::folder_path{src.str()}.combine_file("app_state.cpp");
+	w.choose("app_state.cpp");
+	const auto d = state->doc();
+	{
+		undo_group ug(d);
+		d->replace_text(ug, text_selection{4, 2, 9, 2}, "THREE");
+	}
+	run_enabled_command(*state, command_id::file_save, "Save");
+	d->select(text_selection{4, 1, 7, 1});
+
+	rewrite_test_file(file, "int one;\nint two;\nint three;\nint four;\n", d->disk_modified_time());
+	report_disk_change(*state, src);
+	should::is_equal("int one;\nint two;\nint three;\nint four;\n", d->str(), "the document is the file as it is now");
+	should::is_equal_true(d->selection() == text_selection{4, 1, 7, 1}, "the selection where it was");
+	should::is_equal_true(!d->is_modified() && !d->can_undo() && !d->can_redo(),
+	                      "nothing to save, and no step taken in the text it replaced to undo or redo");
+	should::is_equal("app_state.cpp changed on disk and was read again.", std::string(state->message_bar_text()),
+	                 "the message bar says why the text changed");
+}
+
+// Edits are never thrown away for what is on disk: the document keeps them and says its file changed - whether the
+// watcher saw it, or the document is chosen again - and a right-click compares the two, or takes the disk's
+static void should_keep_edits_when_their_file_changes_on_disk()
+{
+	workspace_fixture w;
+	const auto& state = w.state;
+	const auto src = core::folder_path{w.alpha.str()}.combine_file("src");
+	const auto file = core::folder_path{src.str()}.combine_file("app_state.cpp");
+	w.choose("app_state.cpp");
+	const auto item = state->active_item();
+	const auto d = state->doc();
+	{
+		undo_group ug(d);
+		d->replace_text(ug, text_selection{4, 1, 7, 1}, "deux");
+	}
+	auto questions = 0;
+	state->ask_user = [&](std::string_view, uint32_t)
+	{
+		++questions;
+		return static_cast<int>(platform::message_box_result::yes);
+	};
+
+	rewrite_test_file(file, "int one;\nint two;\nint three;\nint four;\n", d->disk_modified_time());
+	report_disk_change(*state, src);
+	const auto said = std::string("app_state.cpp changed on disk; your edits are kept. Right-click to compare, or to "
+	                              "reload it.");
+	should::is_equal("int one;\nint deux;\nint three;\n", d->str(), "the edits are kept");
+	should::is_equal_true(item->disk_conflict != 0, "the change on disk is noted");
+	should::is_equal(said, std::string(state->message_bar_text()), "and said");
+
+	state->load_doc(
+		find_item_recursively(state->root_item(), core::folder_path{src.str()}.combine_file("app_state.h")));
+	state->load_doc(item);
+	should::is_equal(said, std::string(state->message_bar_text()), "said again as the document is chosen again");
+	should::is_equal(0, questions, "without a question in the way");
+	const auto menu = state->popup_menu_items(*state->_doc_view, {0, 0});
+	const auto first = std::vector<ui::command_ptr>(menu.begin(),
+	                                                menu.begin() + std::min<ptrdiff_t>(5, std::ssize(menu)));
+	should::is_equal("[Cut, Copy, Paste], |, Compare with Disk, Reload from Disk, |", describe_menu(*state, first),
+	                 "a right-click offers the two after Cut, Copy and Paste");
+
+	run_enabled_command(*state, command_id::file_compare_disk, "Compare with Disk");
+	should::is_equal_true(state->changes_shown() && state->_diff_view->against_disk,
+	                      "the document shows beside its file as it is on disk");
+	const auto& model = state->_diff_view->model();
+	should::is_equal_true(model && model->added == 1 && model->removed == 2 && model->unsaved,
+	                      "a line replaced, and one only on disk");
+	const auto compared = std::string(state->message_bar_text());
+	should::is_equal_true(compared.starts_with("app_state.cpp: +1 \xE2\x88\x92"
+	                                           "2 against the file on disk"),
+	                      "the message says what it is against");
+
+	run_enabled_command(*state, command_id::file_reload, "Reload from Disk");
+	should::is_equal(1, questions, "Reload from Disk asks before throwing edits away");
+	should::is_equal("int one;\nint two;\nint three;\nint four;\n", d->str(), "then takes the disk's");
+	should::is_equal_true(!d->is_modified() && item->disk_conflict == 0 && !state->changes_shown(),
+	                      "and the comparison is over");
+}
+
+// A file gone from the disk: an unedited document out of sight goes with it, while the one in the editor stays, marked,
+// until Save writes it back
+static void should_keep_the_document_whose_file_was_deleted()
+{
+	workspace_fixture w;
+	const auto& state = w.state;
+	const auto frame = attach_recording_frame(state);
+	const auto src = core::folder_path{w.alpha.str()}.combine_file("src");
+	const auto header = core::folder_path{src.str()}.combine_file("app_state.h");
+	const auto source = core::folder_path{src.str()}.combine_file("app_state.cpp");
+	state->load_doc(find_item_recursively(state->root_item(), header));
+	state->load_doc(find_item_recursively(state->root_item(), source));
+
+	std::error_code ec;
+	std::filesystem::remove(platform::to_stream_path(header), ec);
+	std::filesystem::remove(platform::to_stream_path(source), ec);
+	report_disk_change(*state, src);
+	state->on_idle();
+
+	should::is_equal_true(!find_item_recursively(state->root_item(), header),
+	                      "the header, unedited and out of sight, goes with its file");
+	const auto item = find_item_recursively(state->root_item(), source);
+	should::is_equal_true(item && item == state->active_item() && item->missing_on_disk,
+	                      "the document in the editor stays");
+	should::is_equal_true(frame->shown_title.starts_with("app_state.cpp (deleted) - "), "the title says it is gone");
+	should::is_equal("D", join(state->row_cells(item), [](const ui::list_cell& c) { return c.text; }, " "),
+	                 "marked deleted in the folder browser");
+	should::is_equal("app_state.cpp was deleted on disk; your copy is kept, and Save writes it back.",
+	                 std::string(state->message_bar_text()), "the message bar says so");
+	should::is_equal(false, is_command_enabled(*state, command_id::file_reload), "with nothing on disk to read");
+
+	run_enabled_command(*state, command_id::file_save, "Save");
+	should::is_equal("int one;\nint two;\nint three;\n", read_test_text_file(source), "Save writes it back");
+	should::is_equal_true(!item->missing_on_disk && state->row_cells(item).empty(), "and it is the file again");
+}
+
+// Reading the whole folder again - F5, or a change on disk past patching - keeps a workspace's folder that was opened
+// listed, and a document open in it the item it was, unsaved edits and all
+static void should_keep_opened_folders_listed_as_the_folder_is_read_again()
+{
+	workspace_fixture w;
+	const auto& state = w.state;
+	const auto scratch = core::folder_path{w.root.str()}.combine_file("scratch");
+	const auto huge = core::folder_path{scratch.str()}.combine_file("huge.txt");
+	state->list_folder(find_item_recursively(state->root_item(), scratch));
+	const auto item = find_item_recursively(state->root_item(), huge);
+	state->load_doc(item);
+	{
+		undo_group ug(state->doc());
+		state->doc()->replace_text(ug, state->doc()->all(), "edited\n");
+	}
+	state->load_doc(
+		find_item_recursively(state->root_item(), core::folder_path{w.alpha.str()}.combine_file("README.md")));
+
+	state->refresh_index(w.root);
+	const auto folder = find_item_recursively(state->root_item(), scratch);
+	should::is_equal_true(folder && !folder->lazy && folder->children.size() == 1, "the folder opened is listed again");
+	should::is_equal_true(find_item_recursively(state->root_item(), huge) == item && item->doc->is_modified(),
+	                      "the document open in it is the item it was, its edits kept");
+}
+
+// What comes and goes on disk comes and goes in the folder browser, under the .gitignore rules the index applies, once
+// a burst of changes has settled; a change in .git asks git again; and a C/C++ source changed outside dde is indexed
+static void should_follow_the_folders_on_disk()
+{
+	workspace_fixture w;
+	const auto& state = w.state;
+	const auto in = [](const core::file_path& folder, const std::string_view name)
+	{
+		return core::folder_path{folder.str()}.combine_file(name);
+	};
+	const auto shown = [&](const core::file_path& path)
+	{
+		return find_item_recursively(state->root_item(), path) != nullptr;
+	};
+	const auto src = in(w.alpha, "src");
+
+	w.file(in(w.alpha, "build"), "more.cpp", "int m;\n");
+	state->folder_changed(core::folder_path{in(w.alpha, "build").str()});
+	should::is_equal(false, state->disk_changes_pending(), "a folder .gitignore leaves out is not followed");
+
+	w.file(src, "fresh.cpp", "void fresh() {}\n");
+	const auto sub = w.folder(src, "sub");
+	w.file(sub, "notes.txt", "notes\n");
+	state->folder_changed(core::folder_path{src.str()});
+	state->frame_tick();
+	should::is_equal_true(state->disk_changes_pending() && !shown(in(src, "fresh.cpp")),
+	                      "a change waits for the burst it is part of to settle");
+	state->_disk_change_ms -= app_state::disk_settle_ms;
+	state->frame_tick();
+	should::is_equal_true(shown(in(src, "fresh.cpp")) && shown(in(sub, "notes.txt")),
+	                      "then a new file shows, and a new folder with what it holds");
+	should::is_equal_true(!state->_cpp_index->find("fresh").empty(), "and a new source is indexed");
+
+	std::error_code ec;
+	std::filesystem::remove(platform::to_stream_path(in(w.alpha, "AGENTS.md")), ec);
+	report_disk_change(*state, w.alpha);
+	should::is_equal(false, shown(in(w.alpha, "AGENTS.md")), "a file gone goes");
+
+	const auto header = in(src, "app_state.h");
+	rewrite_test_file(header, "#pragma once\nvoid added_elsewhere();\n", platform::file_attributes(header).modified);
+	report_disk_change(*state, src);
+	should::is_equal_true(!state->_cpp_index->find("added_elsewhere").empty(),
+	                      "a source changed outside dde is indexed again");
+
+	const auto scratch = in(w.root, "scratch");
+	state->list_folder(find_item_recursively(state->root_item(), scratch));
+	w.file(scratch, "more.txt", "more\n");
+	report_disk_change(*state, scratch);
+	should::is_equal_true(shown(in(scratch, "more.txt")), "a workspace's folder listed as it was opened follows too");
+
+	const auto gitignore = in(w.alpha, ".gitignore");
+	write_test_text_file(gitignore, "build/\nsub/\n");
+	for (auto attempt = 0; attempt < 50 && platform::file_attributes(gitignore).modified <= state->_indexed_at;
+	     ++attempt)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		write_test_text_file(gitignore, "build/\nsub/\n");
+	}
+	report_disk_change(*state, w.alpha);
+	should::is_equal(false, shown(sub), "a .gitignore changed has the tree read again under its rules");
+
+	fake_spawner spawner;
+	state->_git.reset();
+	state->spawn_git = spawner.function();
+	state->_git_searched = true;
+	state->_git_path = core::file_path{R"(C:\tools\git.exe)"};
+	report_disk_change(*state, in(w.alpha, ".git"));
+	const auto asks_status = [](const std::string& line)
+	{
+		return line.find("status --porcelain") != std::string::npos;
+	};
+	should::is_equal_true(std::ranges::any_of(spawner.launched, asks_status),
+	                      "a change in .git asks git for the repository's status again");
+}
+
+// Ctrl+F finds text in the document - each line it is on, in the address box - and F3 and Shift+F3 step through it
+static void should_find_text_in_the_document()
+{
+	workspace_fixture w;
+	const auto& state = w.state;
+	w.choose("app_state.cpp");
+	run_enabled_command(*state, command_id::edit_find, "Find");
+	should::is_equal("/", state->_address->text(), "Find opens the address box at '/'");
+
+	const auto& found = w.find("/int");
+	should::is_equal("int one; int two; int three;",
+	                 join(found, [](const ui::completion_item& i) { return i.text; }, " "),
+	                 "a row for each match, showing its line");
+	state->_address->key(platform::keys::RETURN, {});
+	const auto selection = [&]
+	{
+		const auto s = state->doc()->selection().normalize();
+		return std::format("{}:{}-{}", s.start.y, s.start.x, s.end.x);
+	};
+	should::is_equal("0:0-3", selection(), "Enter selects the first after the caret");
+
+	run_enabled_command(*state, command_id::view_next_result, "Find Next");
+	should::is_equal("1:0-3", selection(), "F3 the next");
+	run_enabled_command(*state, command_id::view_prev_result, "Find Previous");
+	run_enabled_command(*state, command_id::view_prev_result, "Find Previous");
+	should::is_equal("2:0-3", selection(), "and Shift+F3 back, round past the first");
+	should::is_equal("Match 3 of 3 for 'int', from the bottom", std::string(state->message_bar_text()),
+	                 "saying which it is");
+}
+
+static void should_find_files_symbols_and_commands_from_the_address_box()
+{
+	workspace_fixture w;
+	const auto& state = w.state;
+
+	const auto& readme = w.find("alpha readme");
+	should::is_equal_true(!readme.empty(), "a file found by its repository and name");
+	should::is_equal("README.md", readme.front().text, "the README");
+	should::is_equal("alpha", readme.front().description, "of alpha");
+	should::is_equal(size_t{1}, readme.front().text_spans.size(), "its name highlighted");
+
+	const auto& named = w.find("alpha");
+	should::is_equal_true(named.size() >= 2 && named[0].description == "alpha" && named[1].description == "alpha",
+	                      "a repository's name puts its README and AGENTS first");
+	should::is_equal_true(std::ranges::any_of(named, [](const ui::completion_item& i)
+	{ return i.section == "repositories" && i.text == "alpha"; }),
+	                      "and offers the repository itself");
+
+	w.choose("alpha readme");
+	w.choose("app_state.cpp:2");
+	should::is_equal("app_state.cpp", std::string(state->active_item()->path.name().sv()), "file:line opens the file");
+	should::is_equal(1, state->doc()->cursor_pos().y, "on that line");
+
+	const auto& recent = w.find("");
+	should::is_equal_true(!recent.empty() && recent.front().section == "recently opened" &&
+	                          recent.front().text == "README.md",
+	                      "nothing typed lists what was opened, the document on screen left out");
+
+	w.choose(":3");
+	should::is_equal(2, state->doc()->cursor_pos().y, "':' goes to a line");
+
+	w.choose("alpha readme");
+	const auto& headings = w.find("@");
+	should::is_equal(std::string("Alpha Building Testing"),
+	                 join(headings, [](const ui::completion_item& i) { return i.text; }, " "),
+	                 "'@' lists a Markdown document's headings, none from its code");
+
+	const auto& help = w.find("?");
+	should::is_equal(std::string("... > : @ # / % ?"),
+	                 join(help, [](const ui::completion_item& i) { return i.text; }, " "), "'?' lists the prefixes");
+
+	const auto& commands = w.find(">go line");
+	should::is_equal_true(!commands.empty() && commands.front().text == "Go to Line...",
+	                      "'>' finds a command by its name");
+	should::is_equal(dde::format_accelerator(dde::accelerator('G', dde::key_mod::ctrl)), commands.front().detail,
+	                 "with its key");
+
+	w.choose("%needle");
+	should::is_equal_true(is_search(state->get_mode()), "'%' opens the search panel");
+	should::is_equal("needle", state->_search_view->search_text(), "searching for the text");
+
+	// A breadcrumb lists its folder, and a folder chosen there is gone into
+	w.choose("app_state.h");
+	should::is_equal(std::string("alpha src app_state.h"),
+	                 join(std::vector(state->_breadcrumbs->crumbs().begin() + 1, state->_breadcrumbs->crumbs().end()),
+	                      [](const ui::breadcrumbs::crumb& c) { return c.text; }, " "),
+	                 "the breadcrumbs name where the document is");
+	state->breadcrumb_pressed(1);
+	const auto& entries = state->_address->list()->items();
+	should::is_equal_true(!entries.empty() && entries.front().text == "src", "alpha's folders first");
+	state->_address->key(platform::keys::RETURN, {});
+	should::is_equal_true(state->_address->active(), "Enter on a folder goes into it");
+	should::is_equal_true(std::ranges::any_of(state->_address->list()->items(),
+	                                          [](const ui::completion_item& i) { return i.text == "app_state.cpp"; }),
+	                      "and lists what it holds");
+	state->_address->cancel();
+}
+
+static void should_open_a_folder_by_path()
+{
+	workspace_fixture w;
+	const auto state = create_test_app();
+	state->spawn_git = refuse_spawn;
+
+	should::is_equal_true(state->open_folder(w.root), "a folder's path opens it");
+	should::is_equal(w.root.str(), state->root_item()->path.str(), "as the workspace");
+	should::is_equal(std::string("alpha beta"), join(state->_repos, [](const repository& r) { return r.name; }, " "),
+	                 "its repositories found");
+	should::is_equal(w.root.str(), state->recent_root_folders().front().str(), "and remembered");
+
+	const auto file = core::folder_path{w.root.str()}.combine_file("AGENTS.md");
+	should::is_equal(false, state->open_folder(file), "a file is no folder");
+	should::is_equal_true(state->message_bar_text().find("is not a folder") != std::string_view::npos, "it says");
+	should::is_equal(w.root.str(), state->root_item()->path.str(), "and the workspace stays");
+
+	// The address box opens a folder typed whole
+	const auto other = create_temp_test_root();
+	const auto& found = w.find(other.str());
+	should::is_equal_true(!found.empty() && found.front().detail == "open folder", "a folder's path offers it");
+	w.choose(other.str());
+	should::is_equal(other.str(), w.state->root_item()->path.str(), "and opens it");
+
+	// As does the command line: dde-64 <folder>
+	const auto started = create_test_app();
+	(void)started->parse_command_line(std::format("\"{}\"", w.root.str()));
+	should::is_equal(w.root.str(), started->startup_root().str(), "a folder named is the folder opened");
+	(void)started->parse_command_line(std::format("\"{}\"", file.str()));
+	should::is_equal_true(started->startup_root() != w.root, "a file named is opened in the folder dde opens");
+	remove_test_root(other);
+}
+
+// An agent's session names the command table's commands by their ids, each with what it needs of the session: saving
+// and the clipboard need write, starting what dd built needs launch, and Exit, which would end the session, is the
+// user's; and it waits out what keeps the window busy
+static void should_name_its_commands_for_an_agent()
+{
+	const auto state = create_test_app();
+	const auto commands = state->agent_commands();
+	const auto need = [&commands](const std::string_view name)
+	{
+		const auto found = std::ranges::find_if(commands, [name](const ui::agent_command& c) { return c.name == name; });
+		return found == commands.end() ? std::optional<ui::agent_tier>{} : found->need;
+	};
+	should::is_equal_true(need("file_open_folder") == ui::agent_tier::read, "Open Folder by its id, for any session");
+	should::is_equal_true(need("file_save_all") == ui::agent_tier::write, "saving needs write");
+	should::is_equal_true(need("edit_copy") == ui::agent_tier::write, "as the clipboard does");
+	should::is_equal_true(need("dd_run") == ui::agent_tier::launch, "starting what dd built needs launch");
+	const auto exit = std::ranges::find_if(commands, [](const ui::agent_command& c) { return c.name == "app_exit"; });
+	should::is_equal_true(exit != commands.end() && exit->need == ui::agent_tier::refused && exit->user_may_run,
+	                      "and Exit is the user's alone");
+	std::set<std::string> names;
+	for (const auto& c : commands) names.insert(c.name);
+	should::is_equal_true(commands.size() == names.size() && !names.contains(""), "each named once");
+	should::is_equal(state->get_commands().defs().size(), commands.size(), "every one of them");
+	const auto copy = std::ranges::find_if(commands, [](const ui::agent_command& c) { return c.name == "edit_copy"; });
+	const auto* table_copy = state->get_commands().find(command_id::edit_copy);
+	should::is_equal_true(copy != commands.end() && table_copy && copy->command == table_copy->command,
+	                      "each the table's own command, which its keys run");
+
+	should::is_equal_true(state->agent_busy().empty(), "with nothing under way the window has settled");
+	++state->_indexing;
+	should::is_equal_true(!state->agent_busy().empty(), "while a folder is indexed it has not");
+	--state->_indexing;
+}
+
+// An agent's screenshot waits for a search's results, which a worker finds, as it waits for the keystrokes to settle
+static void should_wait_out_a_search_for_an_agent()
+{
+	const auto root = create_temp_test_root();
+	write_test_text_file(core::folder_path{root.str()}.combine_file_ext("found", "txt"), "a needle\r\n");
+
+	deferred_executor deferred;
+	const auto state = std::make_shared<app_state>(deferred.executor());
+	state->refresh_index(root);
+	deferred.pump();
+	should::is_equal_true(state->agent_busy().empty(), "the folder indexed, nothing is under way");
+
+	state->execute_search("needle");
+	should::is_equal_true(!state->agent_busy().empty(), "while the search runs the window is busy");
+	deferred.pump();
+	should::is_equal_true(state->agent_busy().empty(), "and once its results are shown it has settled");
+
+	remove_test_root(root);
+}
+
+// An agent's ui_state says what the window shows: the folder, the document and how it shows, the panel beside it and
+// where the keyboard is, which change as commands run
+static void should_say_what_the_window_shows_to_an_agent()
+{
+	workspace_fixture w;
+	const auto& state = w.state;
+	const auto view = [&state]
+	{
+		core::json::writer json;
+		json.object();
+		const auto text = state->agent_view(json, 20);
+		json.end_object();
+		return std::pair{json.str(), text};
+	};
+	const auto has = [](const std::string& json, const std::string_view part)
+	{
+		return json.find(part) != std::string::npos;
+	};
+
+	const auto [empty, nothing] = view();
+	should::is_equal_true(has(empty, R"("document":null)") && nothing.starts_with("No document from a file"),
+	                      "nothing open says so");
+
+	w.choose("app_state.cpp");
+	const auto file = core::folder_path{w.alpha.str()}.combine("src").combine_file("app_state.cpp");
+	const auto [shown, said] = view();
+	should::is_equal_true(said.starts_with(file.str() + " as text"), "the document and how it shows");
+	should::is_equal_true(has(shown, R"("view":"text")") && has(shown, R"("panel":"files")") &&
+	                          has(shown, R"("modified":false)") && has(shown, R"("repository":"alpha")"),
+	                      "in the folder browser's company, in alpha");
+
+	state->toggle_search_mode();
+	const auto searching = view().first;
+	should::is_equal_true(has(searching, R"("panel":"search")") && has(searching, R"("keyboard":"search panel")"),
+	                      "Find in Files shows the search panel, which has the keyboard");
+}
+
+static void should_say_how_to_open_something_when_nothing_is()
+{
+	const auto state = create_test_app();
+	state->update_info_message();
+	should::is_equal(std::string("Open a file with ctrl+P or ctrl+O, a folder with ctrl+K ctrl+O."),
+	                 std::string(state->message_bar_text()),
+	                 "the editor with nothing in it says how to open something");
+
+	workspace_fixture w;
+	const auto& empty = w.find("");
+	should::is_equal_true(!empty.empty() && empty.back().text == "Open Folder..." &&
+	                          empty.back().detail == "ctrl+K ctrl+O",
+	                      "the address box offers Open Folder after the folders opened before");
+	w.state->_address->cancel();
+	w.state->open_address(quick_open::recent_folders(*w.state), {});
+	const auto& recent = w.state->_address->list()->items();
+	should::is_equal_true(!recent.empty() && recent.back().text == "Open Folder...", "as Open Recent's More does");
+	w.state->_address->cancel();
 }
 
 static void should_stream_a_run_into_the_output_pane()
@@ -3495,7 +5187,7 @@ static void should_open_a_diagnostic_from_the_output_pane()
 		if (view.text_at({40, y}).y == 1) at = {40, y};
 	should::is_equal_true(at.y >= 0, "the error is on screen");
 
-	view.on_double_click(at, {});
+	view.on_double_click({.loc = at});
 
 	should::is_equal_true(dd.state->active_item() && dd.state->active_item()->path == source,
 	                      "a double-click opens the file");
@@ -3526,7 +5218,7 @@ static void should_restore_a_session_document_without_moving_the_root()
 	write_test_text_file(generated, "int g;\n");
 
 	// A diagnostic opened this ignored file last time, so the session remembers it
-	const auto state = std::make_shared<app_state>(std::make_shared<sync_scheduler>());
+	const auto state = std::make_shared<app_state>(platform::executor::immediate());
 	state->refresh_index(root);
 	state->load_doc(generated);
 
@@ -3571,16 +5263,16 @@ static void should_step_through_diagnostics_in_the_output()
 	// F8 works while the build is still running
 	run_enabled_command(*dd.state, command_id::dd_next_diagnostic, "F8 during the build");
 	should::is_equal(0, dd.state->_diagnostic_index, "the first diagnostic");
-	should::is_equal(2, dd.state->_output_doc->selection()._start.y, "its output line is selected");
+	should::is_equal(2, dd.state->_output_doc->selection().start.y, "its output line is selected");
 	should::is_equal_true(dd.state->message_bar_text().starts_with("1/2: C2065"), "and the message bar names it");
 
 	run_enabled_command(*dd.state, command_id::dd_next_diagnostic, "F8 again");
-	should::is_equal(3, dd.state->_output_doc->selection()._start.y, "the next one");
+	should::is_equal(3, dd.state->_output_doc->selection().start.y, "the next one");
 
 	dd.running().exit_with(1);
 	run_enabled_command(*dd.state, command_id::dd_prev_diagnostic, "Shift+F8 after the build");
 	should::is_equal(0, dd.state->_diagnostic_index, "Shift+F8 goes back, after the run as during it");
-	should::is_equal(2, dd.state->_output_doc->selection()._start.y);
+	should::is_equal(2, dd.state->_output_doc->selection().start.y);
 
 	// While the search panel is active, F8 steps through its results instead
 	const auto folder = std::make_shared<index_item>(core::file_path{"c:\\folder"}, "folder", true);
@@ -3677,7 +5369,7 @@ static void should_copy_but_never_edit_the_output()
 
 	const auto menu = dd.state->_output_view->on_popup_menu({});
 	const auto copy = std::ranges::find_if(menu, [](const ui::command_ptr& command)
-	{ return ui_command_id(command) == static_cast<int>(command_id::edit_copy); });
+	{ return is_command(command, command_id::edit_copy); });
 	should::is_equal_true(copy != menu.end() && (*copy)->enable, "the right-click Copy is enabled too");
 
 	const auto before = dd.state->_output_doc->str();
@@ -3716,9 +5408,9 @@ static void should_drag_select_part_of_the_output()
 	}
 	should::is_equal_true(from.x >= 0 && to.x >= 0, "the line is on screen");
 
-	view->on_mouse_down(from, {});
-	view->on_mouse_move(to, true);
-	view->on_mouse_up(to, {});
+	view->on_pointer_down({.loc = from});
+	view->on_pointer_move({.loc = to, .captured = true});
+	view->on_pointer_up({.loc = to});
 
 	should::is_equal("git", doc->copy(), "dragging over a word selects just that word");
 }
@@ -3734,13 +5426,13 @@ static void should_keep_the_output_selection_inside_its_text()
 
 	dd.state->set_focus(view_focus::output);
 	run_enabled_command(*dd.state, command_id::edit_select_all, "Select All");
-	should::is_equal_true(dd.state->_output_doc->selection()._end.y > 10, "the selection reaches the end");
+	should::is_equal_true(dd.state->_output_doc->selection().end.y > 10, "the selection reaches the end");
 
 	(void)dd.run(command_id::dd_build);
 	const auto& doc = dd.state->_output_doc;
 	const auto sel = doc->selection();
-	should::is_equal_true(sel._end.y < static_cast<int>(doc->size()) &&
-	                          sel._end.x <= static_cast<int>((*doc)[sel._end.y].size()),
+	should::is_equal_true(sel.end.y < static_cast<int>(doc->size()) &&
+	                          sel.end.x <= static_cast<int>((*doc)[sel.end.y].size()),
 	                      "it is inside the new text");
 	should::is_equal_true(doc->copy().find("output line") == std::string::npos, "and copies only what is there");
 	dd.running().exit_with(0);
@@ -3761,6 +5453,11 @@ static void should_save_before_running_dd()
 	dd.answer = static_cast<int>(platform::message_box_result::cancel);
 	should::is_equal("", dd.run(command_id::dd_build), "Cancel at the save prompt runs nothing");
 
+	// Linux has no message box to show under the offscreen driver, or under Wayland without zenity
+	dd.answer = static_cast<int>(platform::message_box_result::none);
+	should::is_equal("", dd.run(command_id::dd_build), "a question nothing could show runs nothing either");
+	should::is_equal_true(dd.state->doc()->is_modified(), "and discards no change");
+
 	dd.answer = static_cast<int>(platform::message_box_result::yes);
 	should::is_equal(dd.dd_line("build debug"), dd.run(command_id::dd_build), "Yes saves, then runs");
 	should::is_equal_true(read_test_text_file(file).starts_with("edited"), "so dd builds what is on screen");
@@ -3770,7 +5467,11 @@ static void should_save_before_running_dd()
 static void should_stop_a_running_dd_command()
 {
 	dd_fixture dd;
+#ifdef _WIN32
+	should::is_equal(dd.dd_line("run dde"), dd.run(command_id::dd_run), "Run stays active without an app timeout");
+#else
 	(void)dd.run(command_id::dd_build);
+#endif
 	should::is_equal("", dd.run(command_id::dd_test), "a second command waits its turn");
 	should::is_equal_true(dd.state->message_bar_text().find("will run when") != std::string_view::npos, "and says so");
 
@@ -3780,6 +5481,31 @@ static void should_stop_a_running_dd_command()
 	should::is_equal("> stopping", dd.output(dd.last_line() - 1), "the pane says it was asked to stop");
 	should::is_equal_true(dd.output(dd.last_line()).starts_with("> stopped after "), "and that it stopped");
 	should::is_equal(false, is_command_enabled(*dd.state, command_id::dd_stop), "Stop is idle again");
+}
+
+static void should_offer_play_again_when_the_target_exits()
+{
+	dd_fixture dd{imagewalker_manifest};
+	attach_recording_frame(dd.state);
+	const auto enabled = [&](const command_id id)
+	{
+		const auto buttons = dd.state->_actions_bar->buttons();
+		const auto button = std::ranges::find_if(buttons, [id](const auto& entry)
+		{
+			return entry.command->id == command_name(id);
+		});
+		return button != buttons.end() && button->enabled;
+	};
+	should::is_equal_true(enabled(command_id::dd_run), "Play is available before launch");
+	should::is_equal(dd.dd_line("run iw30"), dd.run(command_id::dd_run), "Play runs the default ImageWalker target");
+	should::is_equal_true(!enabled(command_id::dd_run) && enabled(command_id::dd_stop),
+	                      "while the command is alive Play is disabled and Stop is available");
+	dd.running().exit_with(0);
+	should::is_equal_true(enabled(command_id::dd_run) && !enabled(command_id::dd_stop),
+	                      "normal exit refreshes both toolbar snapshots without waiting for focus");
+	should::is_equal(dd.dd_line("run iw30"), dd.run(command_id::dd_run), "Play can run the target again");
+	dd.running().exit_with(5);
+	should::is_equal_true(enabled(command_id::dd_run), "a nonzero exit also releases Play");
 }
 
 // Format and project commands rewrite files; the editor shows what is on disk afterwards
@@ -3859,11 +5585,14 @@ tests::run_result run_all_tests_result()
 	tests.register_test("should copy every selected row as a path", should_copy_every_selected_row_as_a_path);
 	tests.register_test("should keep a shift range when right clicked inside it",
 	                    should_keep_a_shift_range_when_right_clicked_inside_it);
+	tests.register_test("should say where a deleted file goes", should_say_where_a_deleted_file_goes);
 
 	// dd integration tests
 	tests.register_test("should read a dd manifest", should_read_a_dd_manifest);
 	tests.register_test("should read lists collapsed into single values",
 	                    should_read_lists_collapsed_into_single_values);
+	tests.register_test("should follow dd where a target names no platforms",
+	                    should_follow_dd_where_a_target_names_no_platforms);
 	tests.register_test("should read several targets and commands", should_read_several_targets_and_commands);
 	tests.register_test("should not run a library", should_not_run_a_library);
 	tests.register_test("should degrade an unreadable manifest to core verbs",
@@ -3874,10 +5603,31 @@ tests::run_result run_all_tests_result()
 	tests.register_test("should offer dd only in a dd project", should_offer_dd_only_in_a_dd_project);
 	tests.register_test("should discover dd from the manifest", should_discover_dd_from_the_manifest);
 	tests.register_test("should run dd from the menu and keys", should_run_dd_from_the_menu_and_keys);
+	tests.register_test("should build but not run a Windows GUI on Linux",
+	                    should_build_but_not_run_a_windows_gui_on_linux);
 	tests.register_test("should run project commands as declared", should_run_project_commands_as_declared);
 	tests.register_test("should keep every binding unique", should_keep_every_binding_unique);
+	tests.register_test("should list every key in About", should_list_every_key_in_about);
+	tests.register_test("should put the menus behind the title bar", should_put_the_menus_behind_the_title_bar);
+	tests.register_test("should dispatch keys from the command table", should_dispatch_keys_from_the_command_table);
+	tests.register_test("should lay the main menu out as Chrome does", should_lay_the_main_menu_out_as_chrome_does);
+	tests.register_test("should name the folder in the status bar", should_name_the_folder_in_the_status_bar);
+	tests.register_test("should open the main menu with Alt+F", should_open_the_main_menu_with_alt_f);
+	tests.register_test("should open a folder with a chord", should_open_a_folder_with_a_chord);
+	tests.register_test("should open a folder by path", should_open_a_folder_by_path);
+	tests.register_test("should list the menu's commands in the palette", should_list_the_menu_commands_in_the_palette);
+	tests.register_test("should say how to open something when nothing is",
+	                    should_say_how_to_open_something_when_nothing_is);
+	tests.register_test("should name its commands for an agent", should_name_its_commands_for_an_agent);
+	tests.register_test("should wait out a search for an agent", should_wait_out_a_search_for_an_agent);
+	tests.register_test("should say what the window shows to an agent", should_say_what_the_window_shows_to_an_agent);
+	tests.register_test("should read git status without writing", should_read_git_status_without_writing);
+	tests.register_test("should open a workspace of repositories", should_open_a_workspace_of_repositories);
+	tests.register_test("should find files, symbols and commands from the address box",
+	                    should_find_files_symbols_and_commands_from_the_address_box);
 	tests.register_test("should save before running dd", should_save_before_running_dd);
 	tests.register_test("should stop a running dd command", should_stop_a_running_dd_command);
+	tests.register_test("should offer Play again when the target exits", should_offer_play_again_when_the_target_exits);
 	tests.register_test("should reload a file dd rewrote", should_reload_a_file_dd_rewrote);
 
 	// Output pane tests
@@ -3900,6 +5650,23 @@ tests::run_result run_all_tests_result()
 	tests.register_test("should unquote", should_unquote);
 	tests.register_test("should icmp", should_icmp);
 	tests.register_test("should find_in_text", should_find_in_text);
+	tests.register_test("should find text in lines and step through it", should_find_text_in_lines_and_step_through_it);
+	tests.register_test("should line up two versions side by side", should_line_up_two_versions_side_by_side);
+	tests.register_test("should show a file's changes beside HEAD", should_show_a_files_changes_beside_head);
+	tests.register_test("should keep the changes map pressable beside the resize border",
+	                    should_keep_the_changes_map_pressable_beside_the_resize_border);
+	tests.register_test("should read a file changed on disk again where it was",
+	                    should_read_a_file_changed_on_disk_again_where_it_was);
+	tests.register_test("should keep edits when their file changes on disk",
+	                    should_keep_edits_when_their_file_changes_on_disk);
+	tests.register_test("should keep the document whose file was deleted",
+	                    should_keep_the_document_whose_file_was_deleted);
+	tests.register_test("should follow the folders on disk", should_follow_the_folders_on_disk);
+	tests.register_test("should keep opened folders listed as the folder is read again",
+	                    should_keep_opened_folders_listed_as_the_folder_is_read_again);
+	tests.register_test("should find text in the document", should_find_text_in_the_document);
+	tests.register_test("should move files and folders into a folder", should_move_files_and_folders_into_a_folder);
+	tests.register_test("should drag a file onto a folder", should_drag_a_file_onto_a_folder);
 	tests.register_test("should combine lines", should_combine_lines);
 	tests.register_test("should replace string", should_replace_string);
 	tests.register_test("should is_empty", should_is_empty);
@@ -3912,6 +5679,8 @@ tests::run_result run_all_tests_result()
 	// Encoding tests
 	tests.register_test("should save preserve BOM presence", should_save_preserves_bom_presence);
 	tests.register_test("should save preserve UTF-16 encoding", should_save_preserves_utf16_encoding);
+	tests.register_test("should write a new document with the system's line ending",
+	                    should_write_a_new_document_with_the_systems_line_ending);
 
 	// Misc utility tests
 	tests.register_test("should clamp value", should_clamp_value);
@@ -3984,6 +5753,7 @@ tests::run_result run_all_tests_result()
 	tests.register_test("should remember recent root folders most recent first",
 	                    should_remember_recent_root_folders_most_recent_first);
 	tests.register_test("should cap recent root folders at eight", should_cap_recent_root_folders_at_eight);
+	tests.register_test("should read the settings it wrote", should_read_the_settings_it_wrote);
 	tests.register_test("should restore recent root folders in saved order",
 	                    should_restore_recent_root_folders_in_saved_order);
 	tests.register_test("should keep max line length after editing a short line",
@@ -4014,6 +5784,7 @@ tests::run_result run_all_tests_result()
 	tests.register_test("should search doc empty clears", should_search_doc_empty_clears);
 	tests.register_test("should search multiple files", should_search_multiple_files);
 	tests.register_test("should search no match", should_search_no_match);
+	tests.register_test("should offer copy first on a search result", should_offer_copy_first_on_a_search_result);
 	tests.register_test("should clip context of a very long result line",
 	                    should_clip_context_of_a_very_long_result_line);
 
@@ -4030,6 +5801,7 @@ tests::run_result run_all_tests_result()
 	// Diagnostics
 	tests.register_test("should step through diagnostics", should_step_through_diagnostics);
 	tests.register_test("should resolve a diagnostic path", should_resolve_a_diagnostic_path);
+	tests.register_test("should open a file named on the command line", should_open_a_file_named_on_the_command_line);
 
 	// Navigation
 	tests.register_test("should recognise indexable sources", should_recognise_indexable_sources);
@@ -4044,6 +5816,7 @@ tests::run_result run_all_tests_result()
 	                    should_navigate_the_right_clicked_name_without_losing_copy_selection);
 	tests.register_test("should cycle definitions without reranking the destination first",
 	                    should_cycle_definitions_without_reranking_the_destination_first);
+	tests.register_test("should follow a qualified name to its scope", should_follow_a_qualified_name_to_its_scope);
 	tests.register_test("should refresh unsaved and undone inactive sources",
 	                    should_refresh_unsaved_and_undone_inactive_sources);
 	tests.register_test("should discard C++ index work for a previous root",

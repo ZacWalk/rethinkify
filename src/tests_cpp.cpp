@@ -236,7 +236,7 @@ static void should_highlight_cpp_source_and_header_suffixes()
 		auto count = 0;
 		highlight(0, "int value;", blocks, count);
 		should::is_equal_true(std::ranges::any_of(std::span(blocks, count), [](const text_block& block)
-		{ return block._char_pos == 0 && block._color == style::code_keyword; }),
+		{ return block.pos == 0 && block.style == style::code_keyword; }),
 		                      suffix);
 	}
 }
@@ -1066,9 +1066,40 @@ static void should_index_this_repository()
 	}
 }
 
+// What is written before a name says which declarations it can mean
+static void should_read_the_qualifier_before_a_name()
+{
+	auto member = false;
+	const auto qualifier = [&](const std::string_view line, const std::string_view name)
+	{
+		return cpp::qualifier_before(line, line.rfind(name), member);
+	};
+
+	should::is_equal("std", qualifier("std::string s;", "string"), "one namespace");
+	should::is_equal(false, member, "a qualified name is no member");
+	should::is_equal("ui::style", qualifier("x = ui::style::colors;", "colors"), "nested scopes");
+	should::is_equal("std::vector", qualifier("std::vector<int>::iterator it;", "iterator"),
+	                 "a template's arguments are skipped");
+	should::is_equal("::std", qualifier("::std::move(x);", "move"), "a leading :: is the global scope");
+	should::is_equal("", qualifier("auto n = v.size();", "size"), "a member has no qualifier");
+	should::is_equal(true, member, "but is a member after .");
+	(void)qualifier("p->next", "next");
+	should::is_equal(true, member, "and after ->");
+	should::is_equal("", qualifier("plain(x);", "plain"), "nothing before");
+	should::is_equal(false, member, "is no member");
+
+	should::is_equal_true(cpp::scope_matches("json::value", "value"), "a scope ending with the qualifier");
+	should::is_equal_true(cpp::scope_matches("json::value", "json::value"), "or the qualifier itself");
+	should::is_equal(false, cpp::scope_matches("json::value", "std"), "but not another scope");
+	should::is_equal(false, cpp::scope_matches("myvalue", "value"), "nor a name merely ending the same");
+	should::is_equal(false, cpp::scope_matches("app::std", "::std"), "a leading :: matches only the global scope's");
+	should::is_equal_true(cpp::scope_matches("std", "::std"), "which it does");
+}
+
 void register_cpp_tests(tests& suite)
 {
 	// C++ lexer
+	suite.register_test("should read the qualifier before a name", should_read_the_qualifier_before_a_name);
 	suite.register_test("should lex basic tokens", should_lex_basic_tokens);
 	suite.register_test("should lex identifier bytes", should_lex_identifier_bytes);
 	suite.register_test("should lex keywords", should_lex_keywords);

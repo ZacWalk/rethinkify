@@ -8,8 +8,17 @@
 #include "gitignore.h"
 #include "dd_project.h"
 #include "cpp_index.h"
+#include "icons.h"
+#include "workspace.h"
+#include "quick_open.h"
 #include "ui.h"
 #include "view_doc.h"
+#include "view_diff.h"
+#include "libdesktop/ui/agent.h"
+#include "libdesktop/ui/app_bars.h"
+#include "libdesktop/ui/breadcrumbs.h"
+#include "libdesktop/ui/completion_box.h"
+#include "libdesktop/ui/menu_bar.h"
 
 struct search_result;
 class app_state;
@@ -29,6 +38,7 @@ class app_state final :
 	public app_events,
 	public ui::app,
 	public ui::frame_host,
+	public ui::agent_app,
 	public std::enable_shared_from_this<app_state>
 {
 public:
@@ -36,19 +46,21 @@ public:
 	static constexpr size_t max_recent_root_folders = 8;
 	static constexpr uint32_t search_debounce_ms = 150;
 	// How often the frame ticks while a search waits for typing to pause.
-	static constexpr int search_tick_ms = 25;
+	static constexpr std::chrono::milliseconds search_tick{25};
+	// A font's size in pixels, which zoom keeps within these, a step at a time as the editor's Ctrl++ does
+	static constexpr int min_font_height = 8;
+	static constexpr int max_font_height = 72;
+	static constexpr int zoom_step = 2;
 
 	// Unmodified documents past this count are dropped and reloaded on demand
 	static constexpr size_t max_resident_documents = 24;
 
-	ui::frame_ptr _frame;
+	ui::window_frame_ptr _frame;
 	platform::setting_file_ptr _settings;
 	ui::element_ptr _root_element;
 	ui::element_ptr _content_element;
 	std::shared_ptr<ui::split_element> _panel_element;
 	std::shared_ptr<ui::split_element> _output_element;
-	ui::control_ptr _menu_bar;
-	std::vector<ui::command_ptr> _menus;
 	view_focus _focus = view_focus::text;
 	view_focus _last_focus = view_focus::text;
 	bool _setting_focus = false;
@@ -56,6 +68,81 @@ public:
 	bool _console_mode = false;
 	int _console_exit_code = 0;
 	core::file_path _command_line_file;
+	// An agent's session (-mcp) or one tool call (-tool:), libdesktop's agent mode: the window out of sight unless the
+	// session asks to see it, on the folder named or the current directory, writing no configuration
+	ui::agent_host_ptr _agent;
+	// Folders being indexed, which an agent waits out
+	int _indexing = 0;
+
+	//
+	// The window's bars: the title bar - the history, the address box, dd's actions, and at its end the main menu,
+	// "..." beside the address tools - over the panes, and the status bar under them
+	//
+
+	ui::title_bar_ptr _title_bar;
+	ui::status_bar_ptr _status_bar;
+	ui::toolbar_ptr _history_bar;
+	ui::toolbar_ptr _history_compact;
+	ui::toolbar_ptr _actions_bar;
+	ui::toolbar_ptr _actions_compact;
+	// The main menu's button, "..."
+	ui::toolbar_ptr _menu_bar;
+	ui::toolbar_ptr _caption_bar;
+	// The status bar's: the folder open, the repository dd runs in, and the configuration it builds
+	ui::toolbar_ptr _folder_bar;
+	ui::toolbar_ptr _repository_bar;
+	ui::toolbar_ptr _configuration_bar;
+	std::vector<ui::command_ptr> _caption_commands;
+	// The bars' buttons that stand for table commands, whose state is the table's
+	std::vector<ui::command_ptr> _bar_commands;
+	ui::command_ptr _menu_command;
+	ui::command_ptr _folder_command;
+	ui::command_ptr _repository_command;
+	ui::command_ptr _configuration_command;
+	ui::command_tooltips _tooltips;
+	std::string _status_text;
+
+	// The address box: breadcrumbs of where the document is, and while it is typed in an edit with quick open's results
+	// under it
+	ui::breadcrumbs_ptr _breadcrumbs;
+	// What each breadcrumb names: the folder, or the document
+	std::vector<core::file_path> _crumb_paths;
+	ui::completion_box_ptr _address;
+	std::shared_ptr<ui::completion_router> _quick_open;
+	// The pane that had the keyboard before the box took it, which has it back when the box closes
+	view_focus _address_return = view_focus::text;
+
+	// Makes the bars, the address box and the element tree for _frame; split from init so a test can give a frame of
+	// its own
+	void build_window_content();
+	void create_bars();
+	// The icon font, the glyphs the chrome draws from it, and the dark fields of the address box and its popups
+	static void install_icons();
+	void update_bars();
+	// The bars' buttons' states, from the table, as the window idles: true when they changed size
+	bool refresh_bar_states(bool relayout = true);
+	void update_status();
+	void update_breadcrumbs();
+	[[nodiscard]] std::vector<ui::command_ptr> main_menu();
+	[[nodiscard]] ui::command_ptr bar_command(command_id id, icon_index icon);
+	// The main menu under its button, as a press on the button opens it: Alt+F
+	void open_main_menu();
+	// Why a command is dimmed, which its menu row and button say as the pointer rests on them
+	[[nodiscard]] std::string disabled_reason(command_id id) const;
+
+	// The window fills its screen
+	bool _full_screen = false;
+	void set_full_screen(bool full);
+
+	// Opens the address box with a provider of its own, or quick open's router, showing text
+	void open_address(const ui::completion_provider_ptr& provider, std::string_view text);
+	void address_ended(ui::completion_box::end_reason reason);
+	void breadcrumb_pressed(size_t index);
+	[[nodiscard]] bool address_has_focus() const;
+
+	// The one accelerator dispatcher: the command table's keys and chords, through its command set, a disabled
+	// command's key left to the focused control
+	bool dispatch_key(char32_t key, platform::key_state keys);
 
 	// Declared before the views: each of them holds a reference to it, so it has to
 	// be constructed first.
@@ -66,7 +153,8 @@ public:
 	search_view_ptr _search_view;
 	output_view_ptr _output_view;
 
-	async_scheduler_ptr _scheduler;
+	// Where background work runs and hands its result back: libdesktop's workers and the UI thread, or a test's
+	platform::executor _executor;
 
 	// Config-based startup state
 	core::file_path _startup_folder;
@@ -108,24 +196,37 @@ public:
 	[[nodiscard]] pane_bounds layout_bounds(const core::recti& bounds) const;
 
 	std::vector<command_def> make_commands();
-	explicit app_state(async_scheduler_ptr scheduler);
+	explicit app_state(platform::executor executor);
 
-	// platform::app / ui::app lifecycle. Console modes are parsed before any frame is created.
-	bool wants_gpu() const override { return true; }
+	// platform::app / ui::app lifecycle. Console modes are parsed before any frame is created. An agent's window out of
+	// sight is drawn by the software renderer, whose pictures a screenshot captures
+	bool wants_gpu() const override { return !_agent || _agent->options().presence == ui::agent_presence::visible; }
 	bool key_down(char32_t key, platform::key_state keys) override;
 	bool text_input(std::string_view text) override;
 	ui::focus_mode focus_mode() const override;
 	void track_menu(const ui::frame_ptr& parent, core::recti bounds,
 	                const std::vector<ui::command_ptr>& commands) override;
+	bool pre_init() override;
 	bool parse_command_line(std::string_view command_line) override;
 	int run_console_mode() override;
+	core::mcp::server_ptr agent_server() override { return ui::agent_server(_agent); }
 	bool load_settings(const platform::setting_file_ptr& store) override;
 	bool init(std::string_view command_line) override;
+	// The folder init opens: one named on the command line, else the folder open last time or the current directory
+	[[nodiscard]] core::file_path startup_root() const;
 	void idle() override;
 	void frame_tick() override;
 	bool can_exit() override;
 	void exit() override;
 	void final_exit() override;
+
+	// ui::agent_app: the window, its host, the command table's commands by their ids, what keeps it busy, and what it
+	// shows
+	ui::window_frame_ptr agent_window() override { return _frame ? _frame : ui::no_frame(); }
+	ui::frame_host* agent_window_host() override { return this; }
+	std::vector<ui::agent_command> agent_commands() override;
+	std::vector<std::string> agent_busy() override;
+	std::string agent_view(core::json::writer& json, size_t listed) override;
 
 	//
 	// Output pane
@@ -146,6 +247,8 @@ public:
 	// The output line each diagnostic of the run began on, -1 once that line was dropped
 	std::vector<int> _diagnostic_lines;
 	size_t _output_dropped = 0;
+	// The folder whose runs the pane shows
+	core::file_path _output_folder;
 
 	[[nodiscard]] bool output_has_focus() const;
 	void begin_output(std::string_view name);
@@ -160,30 +263,64 @@ public:
 	bool open_output_line(int line);
 
 	//
+	// The workspace: the repositories the root holds, the one dd commands run in, and what git says of each
+	//
+
+	std::vector<repository> _repos;
+	// The repository chosen in the status bar; empty to follow the document
+	core::file_path _dd_pick;
+	// The last repository a document was in, which dd keeps to while a document outside every repository is open
+	core::file_path _dd_follow;
+
+	[[nodiscard]] const repository* target_repository() const;
+	[[nodiscard]] repository* find_repository(const core::file_path& path);
+	// Chooses the repository dd runs in; empty follows the document again
+	void choose_repository(const core::file_path& repo);
+	// The document moved, so dd's repository may have
+	void follow_document();
+
+	std::unique_ptr<git::status_runner> _git;
+	// git runs through this, so a test can stand in for it
+	tools::runner::spawn_function spawn_git = platform::spawn_child_process;
+	core::file_path _git_path;
+	bool _git_searched = false;
+	int64_t _git_refreshed_ms = 0;
+	// Reads git status for a repository, or every one where empty: never more than one at a time each
+	void refresh_git(const core::file_path& repo = {});
+	void on_git_status(const core::file_path& repo, const std::optional<git::status>& status);
+
+	//
 	// dd integration
 	//
 
-	// Both runners spawn through this, so a test can stand in for every process
+	// Every runner spawns through this, so a test can stand in for every process
 	tools::runner::spawn_function spawn = platform::spawn_child_process;
 
 	std::unique_ptr<tools::runner> _tools;    // dd commands, one at a time
 	std::unique_ptr<tools::runner> _dd_probe; // reads dd.psd1, never queued behind a build
 	core::file_path _pwsh;
-	core::file_path _dd_root;       // the root, when it holds dd.ps1
+	core::file_path _dd_root;       // dd's repository, when it holds dd
+	core::file_path _dd_foreign;    // dd's repository, when its dd.ps1 is a project's own script rather than dd
 	uint64_t _dd_manifest_time = 0; // dd.psd1's timestamp when it was last read
 	bool _dd_reading = false;
 	dd::project _dd;
-	std::string _dd_config = "debug"; // debug, release or both
-	std::string _dd_label;            // empty: every test
+	std::string _dd_host{dd::host_platform()}; // what the manifest is read for, which a test may choose
+	std::string _dd_config = "debug";          // debug, release or both
+	std::string _dd_label;                     // empty: every test
 
 	// Every question dde asks before acting goes through here, so a test can answer it
 	std::function<int(std::string_view, uint32_t)> ask_user;
 	[[nodiscard]] int ask(std::string_view text, uint32_t style) const;
 
 	[[nodiscard]] bool dd_available() const { return !_dd_root.is_empty() && !_pwsh.is_empty(); }
+	[[nodiscard]] bool run_available() const
+	{
+		if (tools_busy()) return false;
+		return dd_available() && _dd.can_run();
+	}
 	[[nodiscard]] bool tools_busy() const;
 
-	// Reads the root's dd.psd1 when it is new or has changed. Never runs dd.ps1.
+	// Reads the target repository's dd.psd1 when it is new or has changed. Never runs dd.ps1.
 	void discover_dd(bool force = false);
 	void on_manifest_read(const tools::result& result);
 	void run_dd(std::vector<std::string> args, std::string confirm = {});
@@ -191,6 +328,8 @@ public:
 	void run_tool(tools::command cmd);
 	void on_tool_finished(const tools::result& result);
 	[[nodiscard]] std::vector<ui::command_ptr> build_dd_menu();
+	// Why dd is not on offer, for the menu's first line; empty when it is
+	[[nodiscard]] std::string dd_unavailable_reason() const;
 
 	// What the last run reported, and where its relative paths are rooted
 	std::vector<tools::diagnostic> _diagnostics;
@@ -219,8 +358,8 @@ public:
 	// it never moves the root away from the project
 	index_item_ptr item_in_browser(const core::file_path& path);
 
-	// 'run' or 'launch' the default target, or the only one there is
-	void run_target(std::string_view verb);
+	// Runs the default target, or the only one there is.
+	void run_target();
 	void stop_dd();
 
 	//
@@ -255,7 +394,19 @@ public:
 	void reindex_open_documents();
 
 	[[nodiscard]] bool can_navigate_cpp() const;
-	[[nodiscard]] std::string word_at_caret() const;
+	// The name at the caret and what is written before it: the qualifier of std::string - "std" - or of
+	// ui::style::colors - "ui::style" - and whether it is reached as a member, through . or ->
+	struct caret_name
+	{
+		std::string word;
+		std::string qualifier;
+		bool member = false;
+	};
+	[[nodiscard]] caret_name name_at_caret() const;
+	// What a name can mean as written: a qualified one only what its qualifier's scope declares, a member a class's
+	// member where the folder has one
+	[[nodiscard]] std::vector<cpp::symbol> filter_candidates(std::vector<cpp::symbol> found,
+	                                                         const caret_name& name) const;
 	[[nodiscard]] std::vector<cpp::symbol> rank_candidates(std::vector<cpp::symbol> found,
 	                                                       const core::file_path& preferred_file = {}) const;
 	[[nodiscard]] std::string describe_symbol(const cpp::symbol& s) const;
@@ -272,8 +423,61 @@ public:
 	[[nodiscard]] static std::vector<std::string> counterpart_names(std::string_view name);
 	[[nodiscard]] static bool is_indexable_source(std::string_view path);
 
+	//
+	// Quick open: what the address box's providers read on the UI thread, and what choosing a result does
+	//
+
+	// Bumped whenever the folder tree changes shape, so quick open takes its catalog again
+	uint64_t _tree_generation = 0;
+	uint64_t _catalog_generation = ~uint64_t{0};
+	quick_open::file_catalog_ptr _catalog;
+	// The C/C++ index's symbols as the index was last built, which '#' matches
+	quick_open::symbol_catalog_ptr _symbols;
+	static constexpr size_t max_recent_files = 50;
+	static constexpr size_t saved_recent_files = 20;
+	static constexpr size_t max_recent_files_shown = 10;
+	static constexpr size_t max_recent_commands = 20;
+	// Most recent first
+	std::vector<core::file_path> _recent_files;
+	std::vector<std::string> _recent_commands;
+
+	// '@''s answer for a document, kept until the document changes
+	struct symbols_cache
+	{
+		std::weak_ptr<document> doc;
+		uint32_t generation = 0;
+		std::vector<quick_open::symbol_entry> symbols;
+	};
+	symbols_cache _symbols_cache;
+
+	[[nodiscard]] quick_open::file_catalog_ptr file_catalog();
+	void remember_file(const core::file_path& path);
+	void remember_command(const std::string& title);
+	// What '@' lists for the document: its C/C++ declarations, or a Markdown document's headings
+	[[nodiscard]] std::vector<quick_open::symbol_entry> document_symbols();
+	// Opens a file where quick open points - a line and column, or where it was left - and records where the caret
+	// was, so Back returns there
+	void open_location(const core::file_path& path, int line = -1, int column = -1, int length = 0);
+	void go_to_line(int line, int column);
+	void open_root_folder(const core::file_path& folder);
+	// Makes a folder the workspace, as starting dde on it does: false, and a message, when it is no folder
+	bool open_folder(const core::file_path& folder);
+	// Open Folder...: the folder the picker chooses
+	void on_open_folder();
+	// The folder picker, starting at path, which a test stands in for; true with the folder chosen
+	std::function<bool(core::folder_path& path)> pick_folder = [](core::folder_path& path)
+	{
+		return platform::browse_for_folder(nullptr, path, "Open Folder");
+	};
+	void search_in_files(std::string_view text);
+	void list_folder(const index_item_ptr& folder) override;
+	[[nodiscard]] std::vector<ui::list_cell> row_cells(const index_item_ptr& item) const override;
+
 	std::vector<ui::command_ptr> build_menu();
-	void refresh_menu_state(const std::vector<ui::command_ptr>& items) const;
+	// The editor's text size as a percentage of its usual size, which the menu's zoom row shows
+	[[nodiscard]] int zoom_percent() const;
+	// A copy of the table's command for a menu or a button, which runs what the table's does and is brought up to date
+	// as the table's is, with what a menu changes of it
 	ui::command_ptr command_menu_item(command_id id, std::function<void()> action_override = nullptr,
 	                                  std::function<bool()> is_enabled_override = nullptr,
 	                                  std::function<bool()> is_checked_override = nullptr,
@@ -318,6 +522,10 @@ public:
 	void on_window_paint(render::draw_context& dc) override;
 	void visit_elements(const std::function<void(const ui::element_ptr&, core::pointi)>& visit) override;
 	void tick() override;
+	void system_event(platform::os_event_type event) override;
+	void activate(bool is_active) override;
+	bool is_caption_area(core::pointi loc) const override;
+	void command_hover(const ui::command_ptr& c, core::recti window_bounds) override;
 	void on_window_destroy() override;
 	void focus_changed(bool has_focus, const ui::control_ptr& child) override;
 	platform::drop_effect drag_over(const platform::clipboard_data& data, platform::key_state keys,
@@ -339,9 +547,12 @@ public:
 
 	// Entries arrive most-recent-first, the order they are written to config
 	void restore_recent_root_folders(std::span<const recent_root_entry> entries);
-	void update_recent_root_menu();
-	// Set when the recent folders changed before the window existed, which on_create then catches up on
-	[[nodiscard]] std::vector<ui::command_ptr> build_recent_root_folder_menu();
+	// Open Recent: the folders opened before and the files opened most recently
+	[[nodiscard]] std::vector<ui::command_ptr> build_recent_menu();
+	// The folders opened before, the one open now left out, most recent first: at most limit of them
+	[[nodiscard]] std::vector<ui::command_ptr> recent_folder_items(size_t limit);
+	// The status bar's folder button's menu: Open Folder, the folders opened before, and the folder open itself
+	[[nodiscard]] std::vector<ui::command_ptr> build_folder_menu();
 	[[nodiscard]] const std::vector<core::file_path>& recent_root_folders() const { return _recent_root_folders; }
 	[[nodiscard]] const std::vector<core::file_path>& recent_root_documents() const { return _recent_root_documents; }
 
@@ -455,7 +666,7 @@ public:
 
 	uint32_t on_edit_reformat()
 	{
-		doc()->reformat_json();
+		set_message(doc()->reformat_json() ? "Document reformatted." : "Only a JSON document can be reformatted.");
 		return 0;
 	}
 
@@ -469,9 +680,17 @@ public:
 
 	void update_title() const
 	{
-		const auto name = std::string(active_item()->path.name().sv());
-		const auto title = name.empty() ? g_app_name : std::format("{} - {}", name, g_app_name);
-		if (_frame) _frame->window_text(title);
+		// The document, then the folder it is worked on in, as VS Code's title names them; a file gone from the disk
+		// says so
+		auto name = std::string(active_item()->path.name().sv());
+		if (!name.empty() && active_item()->missing_on_disk) name += " (deleted)";
+		const auto folder = root_item() && !root_item()->path.is_empty() ? std::string(root_item()->path.name().sv())
+		                                                                 : std::string{};
+		std::string title;
+		for (const auto& part : {name, folder})
+			if (!part.empty()) title += part + " - ";
+		title += g_app_name;
+		if (_frame) _frame->title(title);
 	}
 
 	void set_active_item(const index_item_ptr& item);
@@ -518,12 +737,8 @@ public:
 		{
 			return save_all();
 		}
-		if (id == static_cast<int>(platform::message_box_result::cancel))
-		{
-			return false;
-		}
-		// No — discard changes
-		return true;
+		// No discards the changes; Cancel, or a question nothing could show, keeps them
+		return id == static_cast<int>(platform::message_box_result::no);
 	}
 
 	bool save_all()
@@ -538,6 +753,7 @@ public:
 
 		// Saving an edited dd.psd1 should change the menu without a refresh
 		discover_dd();
+		refresh_git();
 		return true;
 	}
 
@@ -578,13 +794,176 @@ public:
 	[[nodiscard]] bool can_delete_current_focus() const;
 	[[nodiscard]] bool copy_current_focus_to_clipboard() const;
 	[[nodiscard]] bool delete_current_focus();
-	[[nodiscard]] bool can_rename_selected_file() const;
+	// What a file command acts on: the browser's one selected row while it has the keyboard, else the document; none
+	// for a document never saved
+	[[nodiscard]] index_item_ptr target_item() const;
+	[[nodiscard]] core::file_path target_path() const;
+	void copy_target_path(bool relative);
+	// A file's path on the clipboard: in full, or from the folder open
+	void copy_item_path(const index_item_ptr& item, bool relative);
+	// The file or folder in the system's file browser
+	static void reveal_item(const index_item_ptr& item);
+	[[nodiscard]] bool can_rename_target() const;
+	// Starts the browser's rename of the target, in place, as F2 does there
+	void rename_target();
+	// A folder beside the target, or in it where it is one
+	void new_folder_here();
+	// Moves files and folders into a folder, as dragging them there in the browser does: documents open in them go
+	// with them, unsaved work and all
+	bool move_items(const std::vector<index_item_ptr>& items, const index_item_ptr& folder) override;
+
+	//
+	// A file's changes against HEAD, side by side in the document pane's place
+	//
+
+	diff_view_ptr _diff_view;
+	bool _changes_shown = false;
+	index_item_ptr _changes_item;
+	// Bumped by each request, so an answer a newer one overtook is dropped
+	uint64_t _changes_generation = 0;
+	platform::child_process_ptr _changes_process;
+	// A process that has exited, kept until the next does rather than destroyed in its own callback
+	platform::child_process_ptr _changes_retired;
+
+	[[nodiscard]] bool changes_shown() const { return _changes_shown; }
+	// The changes shown are against the file on disk rather than HEAD: Compare with Disk
+	bool _changes_against_disk = false;
+	// Whether git can say what changed in an item: a file, saved, in a repository with .git beside it
+	[[nodiscard]] bool shows_changes_of(const index_item_ptr& item) const;
+	// Whether the target is a file in a repository git reads
+	[[nodiscard]] bool can_show_changes() const;
+	// The changes follow the document while they show: another file's, or the editor where it has none
+	void follow_changes(const index_item_ptr& item);
+	// Shows the target's changes, or goes back to the editor where they show
+	void toggle_changes();
+	void show_changes(const index_item_ptr& item);
+	// The document's edits beside its file as it is on disk
+	void show_disk_changes(const index_item_ptr& item);
+	[[nodiscard]] bool can_compare_with_disk() const;
+	// Asks git for HEAD's text of the item, open and loaded - or reads its file, against the disk - and shows the two
+	// side by side
+	void read_changes(const index_item_ptr& item, uint64_t generation);
+	void read_disk_changes(const index_item_ptr& item, uint64_t generation);
+	// The view the changes show in, made when they first show
+	void make_diff_view();
+	// What the message bar says of the changes shown
+	void describe_changes(const diff_model& model);
+	void close_changes();
+	void step_change(bool forward);
+	// Reads the changes shown again, as the document they show was loaded
+	void refresh_changes();
+	// Something is waiting for git's text of HEAD, or for the rows worked out from it
+	bool _changes_pending = false;
+	// What the document pane holds: the editor, or the changes
+	[[nodiscard]] ui::element_ptr document_pane() const;
+	// Puts the panes in the splits as the mode, the Output pane and the changes have them
+	void place_panes();
 	// True when a text-editing command should apply to the document pane
 	[[nodiscard]] bool can_edit_document() const;
-	void begin_rename_selected_file();
+
+	//
+	// Find in the document: the address box's '/', and F3 and Shift+F3 after it
+	//
+
+	// What was last looked for, which F3 finds again
+	std::string _find_text;
+	// Whether there is a document in the editor to look in
+	[[nodiscard]] bool can_find_in_document() const;
+	// Ctrl+F: the address box after '/', with the selection or what was looked for last
+	void open_find();
+	// Selects the match the box chose, the index-th of count, and remembers what was looked for
+	void select_match(const std::string& text, const quick_open::text_match& m, int index, int count,
+	                  std::string_view more);
+	// The next match of what was looked for last, or going back the previous, from the selection and wrapping round
+	bool find_next(bool forward);
+
+	//
+	// Following the disk: what the folder watcher reports, gathered until a burst of changes settles; open documents
+	// whose files changed or went underneath them; and the tree, git and the C/C++ index brought up to date
+	//
+
+	static constexpr int64_t disk_settle_ms = 300;
+	static constexpr std::chrono::milliseconds disk_tick{100};
+
+	// How the folder open is watched: platform::monitor_folders once the window is made, so a test watches nothing
+	std::function<void(const std::vector<platform::watched_folder>&)> watch_folders;
+	core::file_path _watched_root;
+	// The folders the index holds that changed, and the repositories whose .git did, since the burst began
+	std::unordered_set<core::file_path, core::ihash> _changed_folders;
+	std::unordered_set<core::file_path, core::ihash> _changed_repos;
+	int64_t _disk_change_ms = 0;
+	// Changed folders are being listed again, to tell whether the tree changed shape
+	bool _disk_listing = false;
+	// The folders the index has listed, as of _known_folders_generation
+	std::unordered_set<core::file_path, core::ihash> _known_folders;
+	uint64_t _known_folders_generation = ~uint64_t{0};
+	// Each C/C++ source's time on disk when the index read it
+	using source_times = std::unordered_map<core::file_path, uint64_t, core::ihash>;
+	std::shared_ptr<const source_times> _source_times;
+
+	// A changed folder listed again off the UI thread: the names the tree had in it, and what came and went on disk
+	struct disk_listing
+	{
+		core::file_path path;
+		// Its path from the root, '/' between its parts, as the .gitignore rules read it; empty for the root
+		std::string relative;
+		// Listed as it was opened, in a workspace's folder that is not a repository: no .gitignore keeps anything out of
+		// it, and a folder new in it is listed in its turn
+		bool opened_lazily = false;
+		std::vector<std::string> shown;
+		bool listed = false;
+		// What is new, a new folder's tree listed with it; and the names gone
+		std::vector<index_item_ptr> added;
+		std::vector<std::string> removed;
+	};
+	// A C/C++ source's path, and its time on disk now
+	using source_change = std::pair<core::file_path, uint64_t>;
+	// What the listings found beside names: a C/C++ source come or gone, or changed since the index read it; and a
+	// .gitignore changed since the whole tree was read, at _indexed_at, which only reading it again applies
+	struct disk_findings
+	{
+		bool sources_moved = false;
+		bool rules_changed = false;
+		std::vector<source_change> changed_sources;
+	};
+	// When the whole tree was last read, in file-time ticks
+	uint64_t _indexed_at = 0;
+
+	void folder_changed(core::folder_path folder) override;
+	// Watches the folder open, as another is opened
+	void watch_root();
+	[[nodiscard]] bool knows_folder(const core::file_path& folder);
+	[[nodiscard]] bool disk_changes_pending() const { return !_changed_folders.empty() || !_changed_repos.empty(); }
+	// Acts on a settled burst: the open documents, git's status, and the folders listed again off the UI thread
+	void apply_disk_changes();
+	// Puts what came and went in the tree, reading the whole tree again where a change is past patching - a document
+	// open in what went, a repository come or gone, a .gitignore changed - and builds the C/C++ index again for a
+	// source changed outside dde
+	void apply_listings(const std::vector<disk_listing>& listings, const disk_findings& found);
+	// Compares each open document with its file: one unedited is read again where it was, one edited keeps its edits
+	// and says its file changed, and one whose file went is kept, marked, or let go where nothing of it would be lost
+	void check_open_documents();
+	// Reads a document's file again, keeping its caret and the view where they were; its edits go only when discard
+	void reload_document(const index_item_ptr& item, bool discard = false);
+	// What the message bar says of a document whose file changed, or went, underneath it
+	void describe_disk_conflict(const index_item& item);
+	// Reload from Disk: the file as it is on disk, after asking where that throws edits away
+	[[nodiscard]] bool can_reload_from_disk() const;
+	void reload_from_disk();
+
+	// Where the editor's view of a document is, put back after its text is read again: the document keeps its own caret
+	struct document_place
+	{
+		int scroll = 0;
+		bool active = false;
+	};
+	[[nodiscard]] document_place place_of(const index_item_ptr& item) const;
+	void restore_place(const index_item_ptr& item, const document_place& place);
 
 	void invalidate(const uint32_t i) override
 	{
+		// A change of the tree's shape is what makes quick open take its catalog again
+		if ((i & invalid::files_populate) != 0) ++_tree_generation;
 		_invalid |= i;
 		if (_frame) _frame->invalidate();
 	}
@@ -619,7 +998,13 @@ public:
 			_active_item->doc->path(path);
 			_active_item->path = path;
 			_active_item->name = std::string(path.name().sv());
+			// What is on disk is now the document's own
+			_active_item->missing_on_disk = false;
+			_active_item->disk_conflict = 0;
+			invalidate(invalid::files_populate);
 			discover_dd();
+			if (const auto repo = workspace::repository_of(_repos, path); repo >= 0)
+				refresh_git(_repos[static_cast<size_t>(repo)].path);
 			return true;
 		}
 		return false;
@@ -656,13 +1041,15 @@ public:
 	{
 		document_ptr doc;
 		view_content saved_view_content = view_content::none;
+		bool missing_on_disk = false;
+		uint64_t disk_conflict = 0;
 	};
 
 	using index_snapshot_map = std::unordered_map<core::file_path, index_snapshot, core::ihash>;
 
 	static void snapshot_index_items_recursive(index_snapshot_map& items_by_path, const index_item_ptr& item)
 	{
-		items_by_path[item->path] = {item->doc, item->saved_view_content};
+		items_by_path[item->path] = {item->doc, item->saved_view_content, item->missing_on_disk, item->disk_conflict};
 
 		for (const auto& i : item->children)
 		{
@@ -690,6 +1077,8 @@ public:
 		{
 			item->doc = found->second.doc;
 			item->saved_view_content = found->second.saved_view_content;
+			item->missing_on_disk = found->second.missing_on_disk;
+			item->disk_conflict = found->second.disk_conflict;
 		}
 
 		return item;
@@ -718,18 +1107,55 @@ public:
 		return text;
 	}
 
+	// The .gitignore rules that apply in one folder of the tree, relative its path from the root: each .gitignore from
+	// the root down to it, as load_index meets them on its way down
+	static gitignore_rules ignore_rules_for(const core::file_path& root_path, const std::string_view relative)
+	{
+		gitignore_rules rules;
+		auto folder = core::folder_path{root_path.str()};
+		std::string base;
+		const auto add = [&]
+		{
+			if (const auto text = read_text_file(folder.combine_file(".gitignore")); !text.empty())
+				rules.add_file(text, base);
+		};
+		add();
+		for (const auto part : std::views::split(relative, '/'))
+		{
+			const auto name = std::string_view(part.begin(), part.end());
+			if (name.empty()) continue;
+			folder = folder.combine(name);
+			base = base.empty() ? std::string(name) : std::format("{}/{}", base, name);
+			add();
+		}
+		return rules;
+	}
+
 	static index_item_ptr load_index(const core::file_path& root_path, const index_snapshot_map& existing)
 	{
 		index_item_ptr root = make_item(existing, root_path, true);
 
+		// A workspace's own folders that are not repositories - scratch space, build trees - have no .gitignore above
+		// them to keep their contents out, and can hold more than every repository together, so they are listed when
+		// they are opened rather than now
+		gitignore_rules ignores;
+		load_folders(root, {}, ignores, workspace::is_workspace(root_path), existing);
+		return root;
+	}
+
+	// Lists a folder of the tree, and each folder below it that .gitignore leaves in, relative its path from the root:
+	// ignores holds the rules from above it, and gains each .gitignore met on the way down. In a workspace the root's
+	// folders that are not repositories are left lazy, listed when they are opened
+	static void load_folders(const index_item_ptr& folder, std::string folder_relative, gitignore_rules& ignores,
+	                         const bool workspace, const index_snapshot_map& existing)
+	{
 		struct pending_folder
 		{
 			index_item_ptr item;
 			std::string relative; // '/' separated, relative to the root, empty at the root
 		};
 
-		gitignore_rules ignores;
-		std::vector<pending_folder> folders_to_load{{root, {}}};
+		std::vector<pending_folder> folders_to_load{{folder, std::move(folder_relative)}};
 
 		const auto join_relative = [](const std::string_view base, const std::string_view name)
 		{
@@ -762,7 +1188,9 @@ public:
 				auto item = make_item(existing, child_folder, true);
 				item->is_folder = true;
 				current.item->children.push_back(item);
-				folders_to_load.push_back({item, relative});
+
+				if (workspace && current.relative.empty() && !workspace::is_repository(child_folder)) item->lazy = true;
+				else folders_to_load.push_back({item, relative});
 			}
 
 			for (const auto& f : contents.files)
@@ -776,31 +1204,24 @@ public:
 				current.item->children.push_back(item);
 			}
 
-			std::ranges::sort(current.item->children, [](const index_item_ptr& l, const index_item_ptr& r)
-			{
-				if (l->is_folder != r->is_folder) return l->is_folder > r->is_folder;
-				return core::icmp(l->name, r->name) < 0;
-			});
+			sort_children(current.item);
 		}
+	}
 
-		return root;
+	static void sort_children(const index_item_ptr& folder)
+	{
+		std::ranges::sort(folder->children, [](const index_item_ptr& l, const index_item_ptr& r)
+		{
+			if (l->is_folder != r->is_folder) return l->is_folder > r->is_folder;
+			return core::icmp(l->name, r->name) < 0;
+		});
 	}
 
 	void refresh_index(const core::file_path& root_path, std::function<void()> on_complete = {},
 	                   bool preserve_in_memory_documents = true);
 
-	void set_root(const index_item_ptr& root)
-	{
-		if (!_root_folder || !root || _root_folder->path != root->path)
-		{
-			_back.clear();
-			_forward.clear();
-		}
-		++_cpp_index_generation;
-		_cpp_index.reset();
-		_goto_word.clear();
-		_root_folder = root;
-	}
+	// Takes a newly indexed tree, and the repositories its folder holds
+	void set_root(const index_item_ptr& root);
 
 	// ── Search ─────────────────────────────────────────────────────────────
 
@@ -825,6 +1246,8 @@ private:
 	// When the pending search runs, as core::now_ms; zero when none is waiting.
 	int64_t _search_due_ms = 0;
 	std::atomic<uint32_t> _search_generation = 0;
+	// The search whose results are shown; behind _search_generation while one runs.
+	uint32_t _search_shown = 0;
 
 	// Bumped by any edit or reindex; a search may only be narrowed while it is unchanged
 	uint32_t _content_generation = 0;
@@ -879,12 +1302,22 @@ private:
 		for (const auto& item : items)
 		{
 			if (item->doc && item->doc->is_modified() && !item->path.is_empty() && item->path.is_save_valid())
-				success = item->doc->save_to_file(item->path) && success;
+			{
+				const auto saved = item->doc->save_to_file(item->path);
+				if (saved)
+				{
+					item->missing_on_disk = false;
+					item->disk_conflict = 0;
+				}
+				success = saved && success;
+			}
 			if (item->is_folder && !item->children.empty()) success = save_all_items(item->children) && success;
 		}
 		return success;
 	}
 
+public:
+	// The document's lines as text, which a worker may read while the document changes
 	static std::vector<std::string> snapshot_document_lines(const document& d)
 	{
 		std::vector<std::string> lines;
@@ -900,6 +1333,7 @@ private:
 		return lines;
 	}
 
+private:
 	// Snapshots unsaved edits so the search worker never reads a live document.
 	// Unmodified documents match the file on disk, so the worker reads those instead.
 	static void collect_search_inputs(const std::vector<index_item_ptr>& items, std::vector<search_input>& inputs,

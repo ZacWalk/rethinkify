@@ -788,4 +788,87 @@ namespace cpp
 		const auto name = name_of(s);
 		return scope.empty() ? std::string(name) : std::format("{}::{}", scope, name);
 	}
+
+	bool index::is_class_scope(const std::string_view scope) const
+	{
+		if (scope.empty()) return false;
+		const auto separator = scope.rfind("::");
+		const auto last = separator == std::string_view::npos ? scope : scope.substr(separator + 2);
+		return std::ranges::any_of(find(last), [&](const symbol& s)
+		{
+			return (s.kind == symbol_kind::class_type || s.kind == symbol_kind::struct_type ||
+			        s.kind == symbol_kind::union_type) &&
+			       qualified_name(s) == scope;
+		});
+	}
+
+	namespace
+	{
+		bool is_name_byte(const char c)
+		{
+			const auto u = static_cast<unsigned char>(c);
+			return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '_' || u >= 0x80;
+		}
+	}
+
+	std::string qualifier_before(const std::string_view line, const size_t start, bool& member)
+	{
+		member = false;
+		std::vector<std::string_view> parts;
+		auto global = false;
+		auto at = std::min(start, line.size());
+		const auto skip_space = [&]
+		{
+			while (at > 0 && (line[at - 1] == ' ' || line[at - 1] == '\t')) --at;
+		};
+
+		for (;;)
+		{
+			skip_space();
+			if (at < 2 || line[at - 1] != ':' || line[at - 2] != ':')
+			{
+				// Only the name nearest the caret can be a member: a::b.c is c of whatever b is
+				if (parts.empty())
+					member = (at >= 1 && line[at - 1] == '.') || (at >= 2 && line[at - 1] == '>' && line[at - 2] == '-');
+				break;
+			}
+			at -= 2;
+			skip_space();
+			// A template's arguments name no scope of their own: list<int>::iterator is list's
+			if (at > 0 && line[at - 1] == '>')
+			{
+				for (auto depth = 0; at > 0;)
+				{
+					const auto c = line[--at];
+					if (c == '>') ++depth;
+					else if (c == '<' && --depth == 0) break;
+				}
+				skip_space();
+			}
+			const auto end = at;
+			while (at > 0 && is_name_byte(line[at - 1])) --at;
+			if (at == end)
+			{
+				global = true;
+				break;
+			}
+			parts.push_back(line.substr(at, end - at));
+		}
+
+		std::string result = global ? "::" : "";
+		for (auto part = parts.rbegin(); part != parts.rend(); ++part)
+		{
+			if (!result.empty() && result != "::") result += "::";
+			result += *part;
+		}
+		return result;
+	}
+
+	bool scope_matches(const std::string_view scope, const std::string_view qualifier)
+	{
+		if (qualifier.starts_with("::")) return scope == qualifier.substr(2);
+		if (scope == qualifier) return true;
+		return scope.size() > qualifier.size() + 2 && scope.ends_with(qualifier) &&
+		       scope.substr(scope.size() - qualifier.size() - 2, 2) == "::";
+	}
 }

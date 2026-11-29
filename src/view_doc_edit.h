@@ -7,5 +7,7 @@ using edit_doc_view = ui::edit_doc_view;
 // in this application is built from one object.
 inline std::shared_ptr<edit_doc_view> make_edit_doc_view(app_events& events)
 {
-	return std::make_shared<edit_doc_view>(events, events.styles(), &events);
+	auto view = std::make_shared<edit_doc_view>(events, events.styles(), &events);
+	view->show_minimap(true);
+	return view;
 }

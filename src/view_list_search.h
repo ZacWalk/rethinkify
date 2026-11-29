@@ -34,27 +34,60 @@ class search_list_view final : public list_view
 protected:
 	std::vector<ui::command_ptr> context_commands(const core::pointi point) override
 	{
+		// The row clicked is selected, as a click selects it, and the list takes the keyboard, so Copy copies it
+		(void)ui::list_view::context_commands(point);
+		take_focus(false);
 		const auto hit = selection_from_point({point.x, point.y + scroll_offset().y});
 		std::vector<ui::command_ptr> items;
-		if (!hit || !hit_src(hit)) return items;
-		if (hit->is_group)
+		if (hit && hit_src(hit))
 		{
-			items.push_back(
-				make_ui_command(hit->expanded ? "Collapse" : "Expand", [this, hit] { toggle_header_collapse(hit); }));
+			// Copy first, where every right-click menu has it
+			items.push_back(_events.command_menu_item(command_id::edit_copy, nullptr,
+			                                          [hit] { return hit && hit_src(hit); }, nullptr,
+			                                          hit->is_group ? "Copy &Path" : "Copy &Location"));
 			items.push_back(make_ui_separator());
-		}
-		else
-		{
-			items.push_back(make_ui_command("Open Result", [this, hit]
+			if (hit->is_group)
 			{
-				const auto row = row_of(hit);
-				_events.open_path_and_select(row.source, row.line_number, row.line_match_pos, row.text_match_length);
-			}));
+				items.push_back(make_ui_command(hit->expanded ? "&Collapse" : "&Expand",
+				                                [this, hit] { toggle_header_collapse(hit); }));
+			}
+			else
+			{
+				items.push_back(make_ui_command("&Open Result", [this, hit]
+				{
+					const auto row = row_of(hit);
+					_events.open_path_and_select(row.source, row.line_number, row.line_match_pos,
+					                             row.text_match_length);
+				}));
+			}
+			auto reveal = make_ui_command(std::string(reveal_menu_text), [source = hit_src(hit)]
+			{
+				platform::show_in_file_browser(source->path);
+			});
+			reveal->icon = icon_index::reveal;
+			items.push_back(std::move(reveal));
 			items.push_back(make_ui_separator());
 		}
-		items.push_back(_events.command_menu_item(command_id::edit_copy, nullptr, [hit] { return hit && hit_src(hit); },
-		                                          nullptr, "Copy &Path"));
+		items.push_back(
+			_events.command_menu_item(command_id::view_next_result, nullptr, nullptr, nullptr, "&Next Result"));
+		items.push_back(
+			_events.command_menu_item(command_id::view_prev_result, nullptr, nullptr, nullptr, "Pre&vious Result"));
+		items.push_back(make_ui_separator());
+		items.push_back(make_ui_command("Collapse &All", [this] { expand_all(false); }, !_items.empty()));
+		items.push_back(make_ui_command("E&xpand All", [this] { expand_all(true); }, !_items.empty()));
+		items.push_back(_events.command_menu_item(command_id::view_refresh_folder, nullptr, nullptr, nullptr,
+		                                          "&Refresh Search"));
+		items.push_back(_events.command_menu_item(command_id::edit_search_files, nullptr, nullptr, nullptr,
+		                                          "Close &Search"));
 		return items;
+	}
+
+	// Every file's results shown, or only the files
+	void expand_all(const bool expanded)
+	{
+		for (const auto& [key, item] : _key_to_item)
+			if (item->is_group) item->expanded = expanded;
+		populate();
 	}
 
 	void on_item_selected(const list_view_item_ptr& item, const bool activated) override
@@ -85,8 +118,8 @@ protected:
 	{
 		// clang-format off
 		if (keys.control && key == 'A') { _input.select_all(); invalidate(); return true; }
-		if (keys.control && key == 'C') { (void)ui::system_clipboard().set_text(_input.selected_text()); return true; }
-		if (keys.control && key == 'V') { (void)_input.paste_from_clipboard([] { return ui::system_clipboard().text(); }); trigger_search(); invalidate(); return true; }
+		if (keys.control && key == 'C') { (void)platform::set_clipboard(_input.selected_text()); return true; }
+		if (keys.control && key == 'V') { (void)_input.paste_from_clipboard([] { return platform::clipboard_text(); }); trigger_search(); invalidate(); return true; }
 		if (key == platform::keys::BACK) _input.backspace();
 		else if (key == platform::keys::DEL) _input.delete_forward();
 		else if (key == platform::keys::LEFT) _input.move_left(keys.shift);
@@ -184,6 +217,17 @@ protected:
 public:
 	explicit search_list_view(app_events& events) : list_view(events) { traits.typing = true; }
 	[[nodiscard]] const std::string& search_text() const { return _input.text(); }
+	// Searches for text as though it had been typed in the box
+	void search_for(const std::string_view text)
+	{
+		_input.text(std::string(text));
+		_input.select_all();
+		trigger_search();
+		_header_height = calc_header_height();
+		layout_list();
+		_events.invalidate(invalid::search_layout);
+		invalidate();
+	}
 	void trigger_search()
 	{
 		if (_input.text() != _last_searched)

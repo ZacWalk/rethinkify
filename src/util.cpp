@@ -51,7 +51,8 @@ size_t find_in_text(const std::string_view text, const std::string_view pattern,
 	}
 
 	const auto last = text.size() - pattern.size();
-	const auto first_lower = static_cast<char>(core::to_lower(first));
+	// Matching case, the first byte itself is what starts a match
+	const auto first_lower = static_cast<char>(match_case ? first : core::to_lower(first));
 	const auto first_upper = static_cast<char>(core::to_upper(first));
 
 	for (size_t pos = 0; pos <= last;)

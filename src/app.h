@@ -8,13 +8,11 @@
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/controls.h"
 #include "libdesktop/ui/elements.h"
-#include "libdesktop/ui/menu_bar.h"
 #include "libdesktop/ui/views.h"
 #include "libdesktop/platform/dialogs.h"
 #include "libdesktop/platform/file.h"
 #include "libdesktop/platform/input.h"
 #include "libdesktop/platform/process.h"
-#include "libdesktop/platform/services.h"
 #include "libdesktop/platform/shell.h"
 #include "libdesktop/platform/tasks.h"
 #include "libdesktop/platform/text.h"
@@ -66,6 +64,12 @@ struct index_item
 	std::string name;
 	bool is_folder = false;
 	bool is_deleted = false;
+	// A workspace's own folder that is not a repository: listed when it is opened, never indexed beforehand
+	bool lazy = false;
+	// Its file went from the disk while the document was open, which is kept until it is saved again
+	bool missing_on_disk = false;
+	// The file's time on disk when it changed underneath unsaved edits, once the message bar has said so; 0 when not
+	uint64_t disk_conflict = 0;
 	view_content saved_view_content = view_content::none;
 	document_ptr doc;
 	std::vector<index_item_ptr> children;
@@ -169,7 +173,10 @@ enum class view_focus
 {
 	text,
 	list,
-	output
+	output,
+	address,
+	// The side-by-side changes, in the document pane's place
+	diff
 };
 enum class spell_check_mode
 {
@@ -238,17 +245,13 @@ public:
 	virtual void copy_files_to_folder(const std::vector<core::file_path>&, const core::file_path&) = 0;
 	virtual void delete_item(const index_item_ptr&) = 0;
 	virtual void rename_item(const index_item_ptr&, const std::string&) = 0;
+	// Moves files and folders into a folder, as a drag in the browser does; false where nothing moved
+	virtual bool move_items(const std::vector<index_item_ptr>&, const index_item_ptr&) = 0;
 	virtual create_path_result create_new_file(const core::file_path&, std::string) = 0;
 	virtual create_path_result create_new_folder(const core::file_path&) = 0;
+	// A lazy folder about to be opened in the browser lists what it holds
+	virtual void list_folder(const index_item_ptr&) = 0;
+	// What the browser shows at a row's end, in columns: git's lines added and removed and how the file changed, a
+	// folder's totals, and a repository's branch
+	[[nodiscard]] virtual std::vector<ui::list_cell> row_cells(const index_item_ptr&) const = 0;
 };
-
-// async_scheduler — Abstraction for background/UI task scheduling.
-// Allows app_state to be tested with synchronous execution.
-class async_scheduler
-{
-public:
-	virtual ~async_scheduler() = default;
-	virtual void run_async(std::function<void()> task) = 0;
-	virtual void run_ui(std::function<void()> task) = 0;
-};
-using async_scheduler_ptr = std::shared_ptr<async_scheduler>;

@@ -85,6 +85,9 @@ static uint32_t utf8_complete_prefix(const uint8_t* data, const uint32_t len)
 loaded_file_data load_lines(const core::file_path& path)
 {
 	loaded_file_data data;
+	// The time is taken before the text is read: a write landing while it is read leaves the file newer than the time
+	// kept, so the next look at the file reads it again
+	const auto modified = platform::file_attributes(path).modified;
 	const auto hFile = platform::open_file(path, platform::file_open_mode::read);
 
 	if (hFile != nullptr)
@@ -143,7 +146,7 @@ loaded_file_data load_lines(const core::file_path& path)
 		}
 
 		data.buffer = buffer;
-		data.disk_modified_time = platform::file_attributes(path).modified;
+		data.disk_modified_time = modified;
 	}
 
 	return data;
@@ -223,6 +226,11 @@ file_encoding detect_encoding(const uint8_t* header, const size_t filesize, int&
 	return file_encoding::utf8;
 }
 
+line_endings default_line_endings()
+{
+	return windows_host ? line_endings::crlf_style_dos : line_endings::crlf_style_unix;
+}
+
 line_endings detect_line_endings(const uint8_t* buffer, const int len)
 {
 	for (int i = 0; i < len; i++)
@@ -240,7 +248,7 @@ line_endings detect_line_endings(const uint8_t* buffer, const int len)
 		}
 	}
 
-	return line_endings::crlf_style_dos; // guess
+	return default_line_endings(); // no line break to go by
 }
 
 file_lines_info iterate_file_lines(const platform::file_ptr& handle,
@@ -394,14 +402,13 @@ bool document::save_to_file(const core::file_path& path, const line_endings nCrl
 	if (_read_only || _is_truncated) return false;
 
 	const auto tempPath = temp_file_path();
-	const auto wpath = platform::utf8_to_utf16(tempPath.str());
-	std::ofstream stream(wpath, std::ios::binary);
+	std::ofstream stream(platform::to_stream_path(tempPath), std::ios::binary);
 
 	if (stream)
 	{
 		auto effective_style = nCrlfStyle;
 		if (effective_style == line_endings::crlf_style_automatic)
-			effective_style = _line_ending == line_endings::crlf_style_automatic ? line_endings::crlf_style_dos
+			effective_style = _line_ending == line_endings::crlf_style_automatic ? default_line_endings()
 			                                                                     : _line_ending;
 
 		const char* eol;
@@ -419,6 +426,8 @@ bool document::save_to_file(const core::file_path& path, const line_endings nCrl
 		// A file that arrived as UTF-16 is written back as UTF-16 rather than silently re-encoded
 		const bool utf16 = _encoding == file_encoding::utf16 || _encoding == file_encoding::utf16be;
 		const bool big_endian = _encoding == file_encoding::utf16be;
+		// wchar_t is four bytes off Windows, so each UTF-16 unit is written as its own two bytes
+		std::string units;
 
 		const auto write_text = [&](const std::string_view s)
 		{
@@ -428,11 +437,15 @@ bool document::save_to_file(const core::file_path& path, const line_endings nCrl
 				return;
 			}
 
-			auto wide = platform::utf8_to_utf16(s);
-			if (big_endian)
-				for (auto& ch : wide) ch = static_cast<wchar_t>(ch >> 8 | ch << 8);
-			stream.write(reinterpret_cast<const char*>(wide.data()),
-			             static_cast<std::streamsize>(wide.size() * sizeof(wchar_t)));
+			units.clear();
+			for (const auto ch : platform::utf8_to_utf16(s))
+			{
+				// NOLINTNEXTLINE(bugprone-signed-char-misuse): a wchar_t holds one UTF-16 unit, 0 to 0xFFFF, anywhere
+				const auto unit = static_cast<uint16_t>(ch);
+				units += static_cast<char>(big_endian ? unit >> 8 : unit & 0xFF);
+				units += static_cast<char>(big_endian ? unit & 0xFF : unit >> 8);
+			}
+			stream.write(units.data(), static_cast<std::streamsize>(units.size()));
 		};
 
 		if (_has_bom)
@@ -485,120 +498,303 @@ bool document::save_to_file(const core::file_path& path, const line_endings nCrl
 	return success;
 }
 
-bool document::is_json() const
+namespace
 {
-	std::string line_text;
-
-	for (const auto& line : _lines)
+	// A token of JSON, or of JSON with comments and trailing commas as VS Code's settings files hold it
+	struct json_token
 	{
-		line.render(line_text);
-
-		for (const auto c : line_text)
+		enum class kind
 		{
-			if (c == u8'{') return true;
-			if (c != u8' ' && c != u8'\n' && c != u8'\t' && c != u8'\r') return false;
+			open,
+			close,
+			colon,
+			comma,
+			string,
+			literal,
+			line_comment,
+			block_comment
+		};
+
+		kind type = kind::literal;
+		std::string_view text;
+		bool own_line = false; // a line break comes before it
+	};
+
+	bool is_json_space(const char c)
+	{
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+	}
+
+	std::optional<json_token::kind> structural_kind(const char c)
+	{
+		switch (c)
+		{
+		case '{':
+		case '[': return json_token::kind::open;
+		case '}':
+		case ']': return json_token::kind::close;
+		case ':': return json_token::kind::colon;
+		case ',': return json_token::kind::comma;
+		default: return std::nullopt;
 		}
 	}
-	return false;
-}
 
-void document::reformat_json()
-{
-	if (!is_json()) return;
-
-	std::string result;
-	std::string line_text;
-
-	int tabs = 0, tokens = -1;
-	bool in_string = false;
-	bool escaped = false;
-
-	for (const auto& line : _lines)
+	bool is_json_delimiter(const char c)
 	{
-		line.render(line_text);
+		return is_json_space(c) || structural_kind(c).has_value() || c == '"' || c == '/';
+	}
 
-		for (const auto ch : line_text)
+	// true, false, null or a number as JSON writes one
+	bool is_json_literal(const std::string_view s)
+	{
+		if (s == "true" || s == "false" || s == "null") return true;
+		size_t i = 0;
+		const auto digits = [&]
 		{
-			if (in_string)
+			const auto from = i;
+			while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+			return i > from;
+		};
+		if (i < s.size() && s[i] == '-') ++i;
+		if (i < s.size() && s[i] == '0') ++i;
+		else if (!digits()) return false;
+		if (i < s.size() && s[i] == '.')
+		{
+			++i;
+			if (!digits()) return false;
+		}
+		if (i < s.size() && (s[i] == 'e' || s[i] == 'E'))
+		{
+			++i;
+			if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+			if (!digits()) return false;
+		}
+		return i == s.size();
+	}
+
+	// Empty where a string or a block comment never ends
+	std::vector<json_token> tokenize_json(const std::string_view text)
+	{
+		using kind = json_token::kind;
+		std::vector<json_token> tokens;
+		auto own_line = false;
+		size_t i = 0;
+		while (i < text.size())
+		{
+			const auto c = text[i];
+			if (is_json_space(c))
 			{
-				result += ch;
-
-				if (escaped) escaped = false;
-				else if (ch == u8'\\') escaped = true;
-				else if (ch == u8'"') in_string = false;
-
+				own_line |= c == '\n';
+				++i;
 				continue;
 			}
 
-			if (ch == u8'"')
+			const auto start = i;
+			auto type = kind::literal;
+			if (c == '"')
 			{
-				in_string = true;
-				result += ch;
+				type = kind::string;
+				for (++i; i < text.size() && text[i] != '"'; ++i)
+				{
+					if (text[i] == '\n') return {};
+					if (text[i] == '\\' && ++i < text.size() && text[i] == '\n') return {};
+				}
+				if (i >= text.size()) return {};
+				++i;
 			}
-			else if (ch == u8'{')
+			else if (text.substr(i).starts_with("//"))
 			{
-				tokens++;
-				tabs = tokens;
-				if (tokens > 0) result += u8'\n';
-				while (tabs)
-				{
-					result += u8'\t';
-					tabs--;
-				}
-				result += ch;
-				result += u8'\n';
-				tabs = tokens + 1;
-				while (tabs)
-				{
-					result += u8'\t';
-					tabs--;
-				}
+				type = kind::line_comment;
+				i = std::min(text.find('\n', i), text.size());
 			}
-			else if (ch == u8':')
+			else if (text.substr(i).starts_with("/*"))
 			{
-				result += " : ";
+				type = kind::block_comment;
+				const auto end = text.find("*/", i + 2);
+				if (end == std::string_view::npos) return {};
+				i = end + 2;
 			}
-			else if (ch == u8',')
+			else if (const auto structural = structural_kind(c))
 			{
-				result += ",\n";
-				tabs = tokens + 1;
-				while (tabs)
-				{
-					result += u8'\t';
-					tabs--;
-				}
-			}
-			else if (ch == u8'}')
-			{
-				tabs = tokens;
-				result += u8'\n';
-				while (tabs)
-				{
-					result += u8'\t';
-					tabs--;
-				}
-				result += ch;
-				result += u8'\n';
-				tokens--;
-				tabs = tokens + 1;
-				while (tabs)
-				{
-					result += u8'\t';
-					tabs--;
-				}
+				type = *structural;
+				++i;
 			}
 			else
 			{
-				if (ch == u8'\n' || ch == u8'\t') continue;
-				result += ch;
+				++i;
+				while (i < text.size() && !is_json_delimiter(text[i])) ++i;
 			}
+
+			auto token = text.substr(start, i - start);
+			while (type == kind::line_comment && is_json_space(token.back())) token.remove_suffix(1);
+			tokens.push_back({type, token, own_line});
+			own_line = false;
 		}
+		return tokens;
 	}
 
-	undo_group ug(*this);
-	select(replace_text(ug, all(), result));
+	// Whether the tokens hold one JSON value, comments aside
+	class json_checker
+	{
+	public:
+		explicit json_checker(const std::vector<json_token>& tokens) : _tokens(tokens)
+		{
+		}
+
+		bool check()
+		{
+			return value(0) && !next();
+		}
+
+	private:
+		static constexpr int max_depth = 512;
+		const std::vector<json_token>& _tokens;
+		size_t _at = 0;
+
+		const json_token* next()
+		{
+			while (_at < _tokens.size() && (_tokens[_at].type == json_token::kind::line_comment ||
+			                                _tokens[_at].type == json_token::kind::block_comment))
+				++_at;
+			return _at < _tokens.size() ? &_tokens[_at] : nullptr;
+		}
+
+		bool value(const int depth)
+		{
+			const auto* t = next();
+			if (!t || depth > max_depth) return false;
+			++_at;
+			switch (t->type)
+			{
+			case json_token::kind::string: return true;
+			case json_token::kind::literal: return is_json_literal(t->text);
+			case json_token::kind::open: return items(t->text == "{" ? '}' : ']', depth + 1);
+			default: return false;
+			}
+		}
+
+		// An object's members or an array's elements, through the bracket that closes them; a trailing comma is let be
+		bool items(const char close, const int depth)
+		{
+			for (;;)
+			{
+				const auto* t = next();
+				if (!t) return false;
+				if (t->type == json_token::kind::close)
+				{
+					++_at;
+					return t->text[0] == close;
+				}
+				if (close == '}')
+				{
+					if (t->type != json_token::kind::string) return false;
+					++_at;
+					t = next();
+					if (!t || t->type != json_token::kind::colon) return false;
+					++_at;
+				}
+				if (!value(depth)) return false;
+				t = next();
+				if (!t || (t->type != json_token::kind::comma && t->type != json_token::kind::close)) return false;
+				if (t->type == json_token::kind::comma) ++_at;
+			}
+		}
+	};
+
+	// Each member and element on a line of its own, a tab deeper than the brackets around it, as JSON.stringify and
+	// VS Code lay JSON out; an empty object or array stays {} or []. A comment stays at the end of its line or on a
+	// line of its own.
+	std::string print_json(const std::vector<json_token>& tokens)
+	{
+		using kind = json_token::kind;
+		std::string out;
+		auto depth = 0;
+		auto break_pending = false;
+		auto space_pending = false;
+
+		const auto put = [&](const std::string_view text)
+		{
+			if (!out.empty() && break_pending)
+			{
+				out += '\n';
+				out.append(static_cast<size_t>(depth), '\t');
+			}
+			else if (!out.empty() && space_pending) out += ' ';
+			break_pending = space_pending = false;
+			out += text;
+		};
+
+		for (size_t i = 0; i < tokens.size(); ++i)
+		{
+			const auto& t = tokens[i];
+			switch (t.type)
+			{
+			case kind::open:
+				put(t.text);
+				if (i + 1 < tokens.size() && tokens[i + 1].type == kind::close) out += tokens[++i].text;
+				else
+				{
+					++depth;
+					break_pending = true;
+				}
+				break;
+			case kind::close:
+				--depth;
+				break_pending = true;
+				put(t.text);
+				break;
+			case kind::comma:
+				put(t.text);
+				break_pending = true;
+				break;
+			case kind::colon:
+				put(t.text);
+				space_pending = true;
+				break;
+			case kind::line_comment:
+			case kind::block_comment:
+				if (!t.own_line && !out.empty())
+				{
+					out += ' ';
+					out += t.text;
+				}
+				else
+				{
+					break_pending = true;
+					put(t.text);
+				}
+				if (t.type == kind::line_comment) break_pending = true;
+				else space_pending = true;
+				break;
+			default: put(t.text); break;
+			}
+		}
+		out += '\n';
+		return out;
+	}
 }
 
+bool document::is_json() const
+{
+	const auto text = str();
+	const auto tokens = tokenize_json(text);
+	return !tokens.empty() && json_checker(tokens).check();
+}
+
+bool document::reformat_json()
+{
+	const auto text = str();
+	const auto tokens = tokenize_json(text);
+	if (tokens.empty() || !json_checker(tokens).check()) return false;
+
+	const auto result = print_json(tokens);
+	if (result != text)
+	{
+		undo_group ug(*this);
+		select(replace_text(ug, all(), result));
+	}
+	return true;
+}
 void document::sort_remove_duplicates()
 {
 	std::vector<std::string> lines;
@@ -644,8 +840,8 @@ void document::drop_lines(const int first, const int count)
 
 	shift(_anchor_loc);
 	shift(_cursor_loc);
-	shift(_selection._start);
-	shift(_selection._end);
+	shift(_selection.start);
+	shift(_selection.end);
 	_max_line_len = -1;
 	clamp_locations();
 }
@@ -654,6 +850,11 @@ void document::apply_loaded_data(const core::file_path& path, loaded_file_data d
 {
 	if (data.disk_modified_time != 0)
 	{
+		// The caret and selection stay where they were, on lines the text still has: reading a file again that changed
+		// on disk keeps the place in it, as an editor does
+		const auto anchor = _anchor_loc;
+		const auto cursor = _cursor_loc;
+
 		std::swap(_lines, data.lines);
 		_bytes = std::move(data.buffer);
 
@@ -666,12 +867,26 @@ void document::apply_loaded_data(const core::file_path& path, loaded_file_data d
 		_has_bom = data.has_bom;
 		_line_ending = data.endings;
 		_modified = false;
+		// The steps undo and redo replay were taken in the text replaced
+		_undo.clear();
 		_undo_pos = 0;
 		_saved_undo_pos = 0;
 		_path = path;
 		_disk_modified_time = data.disk_modified_time;
 
 		reset();
+		const auto clamp = [this](text_location at)
+		{
+			at.y = std::clamp(at.y, 0, static_cast<int>(_lines.size()) - 1);
+			const auto text = _lines[at.y].view();
+			at.x = std::clamp(at.x, 0, static_cast<int>(text.size()));
+			if (at.x < static_cast<int>(text.size()) && core::is_utf8_continuation(text[at.x]))
+				at.x = core::utf8_prev(text, at.x);
+			return at;
+		};
+		_anchor_loc = clamp(anchor);
+		_cursor_loc = clamp(cursor);
+		_selection = text_selection(_anchor_loc, _cursor_loc);
 		_events.invalidate(invalid::doc | invalid::app_title);
 	}
 }
@@ -682,6 +897,7 @@ bool is_binary_extension(const core::file_path& path)
 	// clang-format off
 	static const std::unordered_set<std::string_view, core::ihash, core::ieq> binary_extensions = {
 		".exe", ".dll", ".obj", ".lib", ".pdb", ".ilk", ".pch",
+		".o", ".a", ".so",
 		".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico",
 		".zip", ".7z", ".rar", ".tar", ".gz",
 		".pdf", ".doc", ".docx", ".xls", ".xlsx",

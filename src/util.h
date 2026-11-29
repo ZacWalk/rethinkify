@@ -2,6 +2,14 @@
 
 #pragma once
 
+// The system dde runs on, for the conventions dde follows: its line endings, where Delete sends a file and dd's
+// name for the host. How a path is spelled is core's question, core::windows_path_semantics.
+#ifdef _WIN32
+constexpr bool windows_host = true;
+#else
+constexpr bool windows_host = false;
+#endif
+
 [[nodiscard]] size_t find_in_text(std::string_view text, std::string_view pattern, bool match_case = false);
 
 template <typename T, typename Fn>

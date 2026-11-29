@@ -4,7 +4,7 @@ import math
 import unittest
 
 from generate_icon import ROOT, draw
-from iconlib import ICON_SIZES, Canvas, ico
+from iconlib import ICON_SIZES, Canvas, bmp, ico
 
 
 class IconTests(unittest.TestCase):
@@ -66,6 +66,10 @@ class IconTests(unittest.TestCase):
     def test_resource_contains_all_generated_sizes(self) -> None:
         self.assertTrue((ROOT / "src" / "res" / "app.ico").read_bytes() == ico(self.images),
                         "Regenerate src/res/app.ico with tools\\generate_icon.py")
+
+    def test_linux_window_icon_is_the_128_pixel_badge(self) -> None:
+        self.assertTrue((ROOT / "src" / "res" / "app-icon.bmp").read_bytes() == bmp(128, self.images[128]),
+                        "Regenerate src/res/app-icon.bmp with tools\\generate_icon.py")
 
 
 if __name__ == "__main__":

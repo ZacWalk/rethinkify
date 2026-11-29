@@ -70,6 +70,14 @@ namespace cpp
 	// Everything one file declares, in source order
 	[[nodiscard]] std::vector<symbol> parse_declarations(std::string_view source, uint32_t file, name_table& names);
 
+	// What is written before the name starting at start on its line: the qualifier of std::string - "std" - or of
+	// a::b::c - "a::b" - with templates' arguments skipped, and whether the name is a member, after . or ->
+	[[nodiscard]] std::string qualifier_before(std::string_view line, size_t start, bool& member);
+
+	// Whether a symbol declared in scope is what qualifier names: the scope is the qualifier, or ends with it, as
+	// app::detail ends with detail. A leading :: names the global scope's
+	[[nodiscard]] bool scope_matches(std::string_view scope, std::string_view qualifier);
+
 	class index
 	{
 	public:
@@ -87,9 +95,17 @@ namespace cpp
 		[[nodiscard]] size_t symbol_count() const { return _count; }
 		[[nodiscard]] size_t file_count() const { return _by_file.size(); }
 
+		// Every file's symbols, in no particular order of files and in source order within each
+		template <typename Fn> void for_each_file(Fn&& fn) const
+		{
+			for (const auto& [file, symbols] : _by_file) fn(file, symbols);
+		}
+
 		[[nodiscard]] std::string_view name_of(const symbol& s) const { return _names.text(s.name); }
 		[[nodiscard]] std::string_view scope_of(const symbol& s) const { return _names.text(s.scope); }
 		[[nodiscard]] std::string qualified_name(const symbol& s) const;
+		// Whether a scope is a class, struct or union the index has, rather than a namespace or nothing it knows
+		[[nodiscard]] bool is_class_scope(std::string_view scope) const;
 
 	private:
 		name_table _names;

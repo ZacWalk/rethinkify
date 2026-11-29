@@ -23,6 +23,8 @@
 /build/
 /intermediate/
 /exe/*.ilk
+/exe/dde-64
+/exe/dde-64d
 exe/*.log
 exe/*.ini
 /tmp/

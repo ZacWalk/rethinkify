@@ -8,8 +8,6 @@ namespace dd
 {
 	namespace
 	{
-		constexpr std::string_view host_platform = "x64-windows";
-
 		// ConvertTo-Json writes a one-element list as the element itself
 		template <typename Fn> void for_each_item(const json::value& v, Fn&& fn)
 		{
@@ -23,13 +21,10 @@ namespace dd
 			}
 		}
 
-		// No platforms means every host, so only an explicit list can exclude this one
-		bool names_host(const json::value& platforms)
+		bool names_host(const json::value& platforms, const std::string_view host)
 		{
-			if (platforms.is_null()) return true;
-
 			auto found = false;
-			for_each_item(platforms, [&](const json::value& p) { found = found || p.text() == host_platform; });
+			for_each_item(platforms, [&](const json::value& p) { found = found || p.text() == host; });
 			return found;
 		}
 
@@ -46,6 +41,12 @@ namespace dd
 				return letter(c) || (c >= '0' && c <= '9') || c == '-' || (allow_upper && c == '_');
 			});
 		}
+	}
+
+	std::string_view host_platform()
+	{
+		// dd builds on x64 alone, so only the system tells two hosts apart
+		return windows_host ? "x64-windows" : "x64-linux";
 	}
 
 	std::vector<std::string> command::needs() const
@@ -89,7 +90,7 @@ namespace dd
 		return runnable.size() == 1 ? runnable.front() : std::string{};
 	}
 
-	project parse_manifest(const std::string_view json_text)
+	project parse_manifest(const std::string_view json_text, const std::string_view host)
 	{
 		project result;
 		const auto parsed = json::parse(json_text);
@@ -110,7 +111,10 @@ namespace dd
 
 			item.kind = t["kind"].text();
 			item.test_label = t["test-label"].text();
-			item.on_windows = names_host(t["platforms"]);
+			// A target that names no platforms is built where dd builds its kind: a GUI on Windows alone
+			const auto& platforms = t["platforms"];
+			item.on_host = platforms.is_null() ? item.kind != "gui" || host == "x64-windows"
+			                                   : names_host(platforms, host);
 			result.targets.push_back(std::move(item));
 		});
 
@@ -123,7 +127,7 @@ namespace dd
 			item.description = c["description"].text();
 			item.writes = c["effects"].text() != "read";
 			item.supports_dry_run = c["supports-dry-run"].boolean();
-			item.on_windows = names_host(c["platforms"]);
+			item.on_host = c["platforms"].is_null() || names_host(c["platforms"], host);
 
 			for (const auto& [key, p] : c["parameters"].members())
 			{

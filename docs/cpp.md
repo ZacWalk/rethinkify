@@ -11,11 +11,12 @@ the project's own compiler, through dd ([design.md](design.md#dd-integration)).
 Names resolve lexically. The index is not a compiler front end, and every
 limitation follows from that:
 
-- a name resolves to every declaration of that name in the folder, whatever its
-  scope, so an overload set is a set of candidates, not one symbol;
+- a name resolves to every declaration of that name in the folder, unless it is
+  written qualified — `ui::style`, `std::string` — or reached as a member, so
+  an overload set is a set of candidates, not one symbol;
 - names reached through a template parameter (`T::`) or a dependent base,
   argument-dependent lookup, `using` declarations and namespace aliases are not
-  resolved;
+  resolved, and the standard library, outside the folder, is not indexed;
 - a declaration produced by a macro expansion has no symbol;
 - a file the folder index leaves out — gitignored build output, a fetched
   dependency — is not indexed, and nor is a file over 4 MB.
@@ -89,13 +90,24 @@ and undo back to the saved text, rather than the file on disk.
 
 ## Navigation
 
-`F12` takes the name at the caret and ranks its candidates: definitions before
-declarations, then the file the lookup started from, then code outside an
-`#else` or `#elif`, with variables last; ties go by path and position. It jumps
-to the best. Pressing `F12` again at the destination offers the next candidate,
-and the message bar says which one of how many — a picker without a popup. The
-starting file keeps its preference until the caret moves, so jumping into
-another file cannot reorder the rest.
+`F12` takes the name at the caret and what is written before it
+(`app_state::name_at_caret`, `cpp::qualifier_before`): a qualifier, `ui::style::`
+of `ui::style::colors` and template arguments within it skipped, or a member's
+`.` or `->`. A qualified name is looked for only in its qualifier's scope —
+the scope itself, one that ends in it, or for a name written `::name` the global
+one (`cpp::scope_matches`) — so `std::string` never lands on a `string` of the
+folder's own. A name in `std::` the folder does not declare is the standard
+library's, which is not indexed, and the message bar says so rather than jumping
+to a namesake. A member is looked for among classes' members first.
+
+What is left is ranked: definitions before declarations, then the file the
+lookup started from, then code outside an `#else` or `#elif`, with variables
+last; ties go by path and position. It jumps to the best. Pressing `F12` again
+at the destination offers the next candidate, and the message bar says which one
+of how many and names the key — `1 of 3: … — press F12 for the next` — a picker
+without a popup, which also tells someone who ran Go to Definition from a menu
+what to press. The starting file keeps its preference until the caret moves, so
+jumping into another file cannot reorder the rest.
 
 `Ctrl+F12` switches between a header and its source, preferring the
 counterpart in the same folder. `Alt+Left` and `Alt+Right` walk back and forward
@@ -104,7 +116,7 @@ positions a file no longer has; both stacks reset when the root folder changes.
 A jump into a document that is still loading is applied once it has loaded.
 
 Right-clicking C/C++ text offers **Go to Definition** and **Switch
-Header/Source** above the editing commands. Definition uses the clicked name,
+Header/Source** after the editing commands. Definition uses the clicked name,
 even inside a selection, which Copy still keeps; a menu opened from the keyboard
 uses the caret. These commands work only in the focused C/C++ text view,
 read-only source included — not in the previews, the file list or the Output
