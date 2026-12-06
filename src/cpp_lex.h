@@ -81,6 +81,13 @@ namespace cpp
 		[[nodiscard]] bool is_punct(const std::string_view p) const { return type == token_type::punct && text == p; }
 	};
 
+	struct block_metrics
+	{
+		uint32_t end_line = 0;
+		uint16_t complexity = 0;
+		uint8_t max_nesting = 0;
+	};
+
 	// Scans a whole buffer. Tokens are slices of it, so a token never spans a line
 	// splice; an identifier broken by one is not recognised.
 	class lexer
@@ -90,6 +97,12 @@ namespace cpp
 
 		// Returns token_type::end at the end of the buffer, repeatedly
 		token next();
+
+		// Fast raw-byte scanner for braced function/initializer bodies (~85% of C++ source bytes):
+		// skips comments, strings, raw strings, directives and balanced '{...}' at raw byte speed
+		// while keeping line tracking exact, measuring Cognitive Complexity & max nesting depth, and
+		// emitting every non-keyword identifier token into `on_ident` in the same single pass.
+		block_metrics skip_brace_block(core::function_ref<void(std::string_view)> on_ident = {});
 
 		[[nodiscard]] std::string_view source() const { return _src; }
 

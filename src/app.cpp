@@ -9,26 +9,28 @@
 
 #include "view_list_files.h"
 #include "view_list_search.h"
-#include "view_text.h"
+#include "view_list_changes.h"
+#include "view_doc.h"
 #include "view_doc_edit.h"
 #include "view_doc_markdown.h"
 #include "view_doc_hex.h"
 #include "view_doc_csv.h"
-#include "view_output.h"
 
 #include "app_state.h"
 #include "test.h"
 
-std::string g_app_name = "dde";
+std::string g_app_name = "Rethinkify";
 
 extern std::string run_all_tests();
 extern tests::run_result run_all_tests_result();
 
 static std::string make_about_text(const app_commands& cmds)
 {
-	std::string text = "# dde\n"
+	std::string text = "# Rethinkify\n"
 					   "\n"
-					   "*dde, the editor for dd, written in C++ by Zac Walker*\n"
+					   "Version " RETHINKIFY_VERSION "\n\n"
+					   "*Rethinkify — a fast native polyglot code navigator, Change Observatory, diff reviewer and "
+					   "editor by Zac Walker ([rethinkify.com](https://rethinkify.com))*\n"
 					   "\n"
 					   "## Keyboard Shortcuts\n"
 					   "\n";
@@ -39,10 +41,10 @@ static std::string make_about_text(const app_commands& cmds)
 		if (c.accelerators.empty()) continue;
 
 		// The first binding - a chord's two keys - and then any other
-		auto key_text = c.chord.key != 0 ? ui::format_chord(c.chord, c.accelerators.front())
-		                                 : dde::format_accelerator(c.accelerators.front());
+		auto key_text = c.chord.key != platform::key::none ? ui::format_chord(c.chord, c.accelerators.front())
+		                                                   : rethinkify::format_accelerator(c.accelerators.front());
 		for (size_t i = 1; i < c.accelerators.size(); ++i)
-			key_text += " or " + dde::format_accelerator(c.accelerators[i]);
+			key_text += " or " + rethinkify::format_accelerator(c.accelerators[i]);
 		text += std::format("- **{}** {}\n", key_text, def.description);
 	}
 
@@ -205,7 +207,9 @@ namespace
 		case view_content::edit_text: break;
 		}
 
-		return make_edit_doc_view(app);
+		auto view = make_edit_doc_view(app, app.make_view_hooks());
+		view->navigating(app.navigating());
+		return view;
 	}
 
 	std::string view_message_text(const view_mode mode, const document_ptr& doc)
@@ -247,32 +251,6 @@ namespace
 	}
 
 	constexpr int recent_root_folder_menu_id_base = 20000;
-
-	// Rebuilt with the dd menu whenever dd.psd1 is read
-	constexpr int dd_menu_id_base = 21000;
-
-	// '1 error', '2 errors'
-	std::string counted(const std::ptrdiff_t n, const std::string_view noun)
-	{
-		return std::format("{} {}{}", n, noun, n == 1 ? "" : "s");
-	}
-
-	// What a probe printed to stdout; anything it said on stderr is not the reply
-	std::string stdout_of(const tools::result& r)
-	{
-		std::string text;
-
-		for (const auto& line : r.output)
-		{
-			if (!line.from_stderr)
-			{
-				text += line.text;
-				text += '\n';
-			}
-		}
-
-		return text;
-	}
 
 	// A single line can be megabytes (minified JSON, log dumps), so a result keeps only a
 	// window around its match. Bounds both the memory held by 5,000 results and the work
@@ -396,47 +374,113 @@ namespace
 	}
 }
 
-// output_doc_events — Routes the Output document's events to the Output pane.
-// Sharing app_state would send them to the document pane and corrupt its wrap cache.
-class output_doc_events final : public document_events
-{
-public:
-	app_state& _app;
-
-	explicit output_doc_events(app_state& app) : _app(app) {}
-
-	// Whatever the view asks to repaint is in its own window
-	void invalidate(uint32_t) override { _app.invalidate(invalid::output_layout); }
-
-	void invalidate_lines(const int /*start*/, const int /*end*/) override { _app.invalidate(invalid::output_layout); }
-
-	void lines_changed(const int /*start*/, const int /*end*/) override { _app.invalidate(invalid::output_layout); }
-
-	void line_count_changed(const int /*at*/, const int /*delta*/) override { _app.invalidate(invalid::output_layout); }
-
-	void ensure_visible(const text_location& pt) override
-	{
-		if (_app._output_view) _app._output_view->ensure_visible(pt);
-	}
-};
-
 app_state::app_state(platform::executor executor) :
-	_doc_view(make_edit_doc_view(*this)), _files_view(std::make_shared<file_list_view>(*this)),
-	_search_view(std::make_shared<search_list_view>(*this)), _executor(std::move(executor))
+	_doc_view(make_edit_doc_view(*this)), _files_view(std::make_unique<file_list_view>(*this)),
+	_search_view(std::make_unique<search_list_view>(*this)), _changes_view(std::make_unique<changes_list_view>(*this)),
+	_executor(std::move(executor))
 {
 	_active_item = std::make_shared<index_item>();
 	_active_item->doc = std::make_shared<document>(*this);
 	_root_folder = std::make_shared<index_item>();
+	if (auto* code_view = dynamic_cast<code_edit_view*>(_doc_view.get())) code_view->set_hooks(make_view_hooks());
 	_doc_view->set_buffer(active_item()->doc, highlight_for(active_item()->doc));
 
-	_output_doc_events = std::make_shared<output_doc_events>(*this);
-	_output_doc = std::make_shared<document>(*_output_doc_events);
-	_output_view = std::make_shared<output_view>(*this, *_output_doc_events);
-	_output_view->set_buffer(_output_doc, highlight_output_line);
-	_output_view->on_open_line = [this](const int line)
+	// The sidebar's overview: a file on the health map opens, its changes where it changed; the map, the review or a
+	// day of activity open where they lead; and a project's buttons open its console
+	_files_view->on_open_file_request = [this](const core::file_path& path, const bool changed)
 	{
-		return open_output_line(line);
+		const auto item = item_in_browser(path);
+		if (!item) return;
+		if (changed && shows_changes_of(item))
+		{
+			record_location();
+			show_changes(item);
+		}
+		else open_location(path);
 	};
+	_files_view->on_open_map = [this](const explore::color_mode color)
+	{
+		make_explore_view();
+		_explore_view->set_lens(explore::lens::map);
+		_explore_view->set_color_mode(color);
+		show_explore(true);
+	};
+	_files_view->on_filter_day_request = [this](const uint32_t day)
+	{
+		filter_sidebar_by_day(day);
+	};
+	_files_view->on_open_review = [this]
+	{
+		set_changes_panel(true);
+	};
+	_files_view->on_project =
+		[this](const size_t index, const sidebar_overview::project_button button, const core::recti window_bounds)
+	{
+		if (button == sidebar_overview::project_button::run) run_project(index, project_action::run);
+		else if (button == sidebar_overview::project_button::console) run_project(index, project_action::console);
+		else if (_frame) track_menu(window(), window_bounds, project_menu(index));
+	};
+	_files_view->on_toggle_projects = [this]
+	{
+		_projects_expanded = !_projects_expanded;
+		invalidate(invalid::sidebar_overview);
+	};
+
+	_changes_view->on_open_diff = [this](const core::file_path& path)
+	{
+		const auto item = item_in_browser(path);
+		if (!item) return;
+		if (!_changes_shown || _changes_item != item) record_location();
+		show_changes(item);
+	};
+	_changes_view->on_open_editor = [this](const core::file_path& path)
+	{
+		close_changes();
+		open_location(path);
+	};
+	_changes_view->on_open_finding = [this](const core::file_path& path, const int line_0based)
+	{
+		open_finding(path, line_0based);
+	};
+	_changes_view->on_open_line = [this](const core::file_path& path, const int line_0based)
+	{
+		close_changes();
+		open_location(path, line_0based, 0);
+	};
+	_changes_view->on_toggle_reviewed = [this](const core::file_path& path)
+	{
+		const auto was = is_file_reviewed(path);
+		toggle_file_reviewed(path);
+		// Marking a file moves on to the next to review, as Space does in its changes
+		if (!was) review_next_after(path);
+	};
+	_changes_view->on_remove_note = [this](const size_t index)
+	{
+		remove_note(index);
+	};
+	_changes_view->on_checkpoint = [this]
+	{
+		set_checkpoint();
+	};
+	_changes_view->on_copy_prompt = [this]
+	{
+		copy_prompt();
+	};
+	_changes_view->on_open_changes_map = [this]
+	{
+		make_explore_view();
+		_explore_view->set_lens(explore::lens::changes);
+		show_explore(true);
+	};
+	_changes_view->on_close_panel = [this]
+	{
+		set_changes_panel(false);
+	};
+	_changes_view->on_refresh_list = [this]
+	{
+		populate_changes_panel();
+	};
+
 	get_commands().set_commands(make_commands());
 
 	// A chord's first key waits for the second, which the message bar says, as VS Code's does
@@ -452,12 +496,13 @@ app_state::app_state(platform::executor executor) :
 	};
 
 	// The address box: breadcrumbs of where the document is, and quick open while it is typed in. Its matching runs
-	// where the rest of dde's background work does, so a test drives it with the same executor. The keys it has no
+	// where the rest of Rethinkify's background work does, so a test drives it with the same executor. The keys it has no
 	// use for reach key_down, and so the command table, as any other control's do
-	_breadcrumbs = std::make_shared<ui::breadcrumbs>(ui::breadcrumbs::events{[this](const size_t index, core::recti)
+	_breadcrumbs = std::make_unique<ui::breadcrumbs>(ui::breadcrumbs::events{[this](const size_t index, core::recti)
 	{ breadcrumb_pressed(index); }, [this] { open_address(nullptr, {}); }});
 	_breadcrumbs->cue("Search files by name");
-	_breadcrumbs->hint(dde::format_accelerator(dde::accelerator('P', dde::key_mod::ctrl)));
+	_breadcrumbs->hint(
+		rethinkify::format_accelerator(rethinkify::accelerator(platform::key::p, rethinkify::key_mod::ctrl)));
 
 	ui::completion_box::options address;
 	address.cue = "Search files by name; > for commands, : for a line, @ for a symbol, ? for help";
@@ -466,6 +511,8 @@ app_state::app_state(platform::executor executor) :
 	_quick_open = quick_open::make_router(*this);
 	_address->default_provider(_quick_open);
 }
+
+app_state::~app_state() = default;
 
 void app_state::ensure_visible(const text_location& pt)
 {
@@ -480,6 +527,7 @@ void app_state::open_path_and_select(const index_item_ptr& item, const int line,
 void app_state::open_path_and_select(const index_item_ptr& item, const int line, const int col, const int length,
                                      std::string message)
 {
+	if (_explore_shown) show_explore(false);
 	// A place in the text is shown in the editor, not in the changes
 	if (line >= 0) close_changes();
 	load_doc(item, [this, item, line, col, length, message = std::move(message)]
@@ -519,12 +567,14 @@ void app_state::invalidate_lines(const int start, const int end)
 
 void app_state::lines_changed(const int start, const int end)
 {
+	if (_active_item && !_active_item->path.is_empty()) _reloaded_lines.erase(_active_item->path.str());
 	note_content_changed();
 	_doc_view->lines_changed(start, end);
 }
 
 void app_state::line_count_changed(const int at, const int delta)
 {
+	if (_active_item && !_active_item->path.is_empty()) _reloaded_lines.erase(_active_item->path.str());
 	note_content_changed();
 	_doc_view->line_count_changed(at, delta);
 	invalidate(invalid::doc);
@@ -600,35 +650,33 @@ void app_state::load_doc(const index_item_ptr& item, std::function<void()> on_lo
 	const auto was_modified = d->is_modified();
 	const auto path = item->path;
 
-	_executor.background([t = shared_from_this(), item, path, generation, was_modified, place,
-	                      on_loaded = std::move(on_loaded)]() mutable
+	auto read = [path]
 	{
-		auto lines = load_lines(path);
+		return load_lines(path);
+	};
+	in_background(std::move(read), [this, item, path, generation, was_modified, place,
+	                                on_loaded = std::move(on_loaded)](loaded_file_data lines)
+	{
+		// Discard the read if a newer load started or the user edited while it was in flight
+		if (item->load_generation != generation) return;
+		if (!item->doc || (!was_modified && item->doc->is_modified())) return;
 
-		t->_executor.foreground([t, item, path, generation, was_modified, place, lines = std::move(lines),
-		                         on_loaded = std::move(on_loaded)]() mutable
+		item->doc->apply_loaded_data(path, std::move(lines));
+		item->disk_conflict = 0;
+		note_content_changed(); // a reload can introduce matches a narrowed search would miss
+		apply_spell_check_mode(item->doc);
+
+		// Only switch view if this item is still the active one,
+		// otherwise we'd override the user's current selection
+		if (active_item() == item)
 		{
-			// Discard the read if a newer load started or the user edited while it was in flight
-			if (item->load_generation != generation) return;
-			if (!item->doc || (!was_modified && item->doc->is_modified())) return;
+			set_active_item(item);
+			restore_place(item, place);
+		}
 
-			item->doc->apply_loaded_data(path, std::move(lines));
-			item->disk_conflict = 0;
-			t->note_content_changed(); // a reload can introduce matches a narrowed search would miss
-			t->apply_spell_check_mode(item->doc);
-
-			// Only switch view if this item is still the active one,
-			// otherwise we'd override the user's current selection
-			if (t->active_item() == item)
-			{
-				t->set_active_item(item);
-				t->restore_place(item, place);
-			}
-
-			if (on_loaded) on_loaded();
-			// The changes shown of it are what was loaded against HEAD
-			if (t->_changes_shown && t->_changes_item == item) t->refresh_changes();
-		});
+		if (on_loaded) on_loaded();
+		// The changes shown of it are what was loaded against HEAD
+		if (_changes_shown && _changes_item == item) refresh_changes();
 	});
 }
 
@@ -640,6 +688,7 @@ void app_state::load_doc(const core::file_path& path)
 void app_state::set_active_item(const index_item_ptr& item)
 {
 	_active_item = item;
+	_explore_focus_file = {};
 	if (item) item->last_used = ++_use_counter;
 	evict_unused_documents();
 	apply_spell_check_mode(item ? item->doc : nullptr);
@@ -654,8 +703,14 @@ void app_state::set_active_item(const index_item_ptr& item)
 
 	update_info_message();
 	update_breadcrumbs();
-	follow_document();
+	// The status bar and the Projects list follow the repository the document is in
+	if (const auto* r = target_repository(); r && r->git && !r->status_known) refresh_git(r->path);
+	update_bars();
+	if (_files_view) _files_view->invalidate();
 	follow_changes(item);
+	refresh_minimap_markers();
+	annotate_document();
+	if (auto* code_view = dynamic_cast<code_edit_view*>(_doc_view.get())) code_view->invalidate_sticky_scope();
 	invalidate(invalid::app_title);
 }
 
@@ -707,6 +762,7 @@ void app_state::update_info_message()
 		                                keys(command_id::file_open_folder));
 	}
 
+	update_status();
 	invalidate(invalid::doc);
 }
 
@@ -733,23 +789,27 @@ void app_state::set_spell_check_mode(const spell_check_mode mode, const bool per
 
 void app_state::set_focus(const view_focus requested)
 {
-	auto v = requested == view_focus::output && !_output_visible ? view_focus::text : requested;
+	auto v = requested;
 	// The document pane holds the changes while they show
 	if (v == view_focus::text && _changes_shown && _diff_view) v = view_focus::diff;
 	else if (v == view_focus::diff && !(_changes_shown && _diff_view)) v = view_focus::text;
+	if (_explore_shown && _explore_view && v != view_focus::address) v = view_focus::explore;
+	else if (v == view_focus::explore && !(_explore_shown && _explore_view)) v = view_focus::text;
 	_focus = _last_focus = v;
 	if (_setting_focus) return;
 	_setting_focus = true;
-	if (v == view_focus::text && _doc_view) _doc_view->focus();
+	if (v == view_focus::explore && _explore_view) _explore_view->focus();
+	else if (v == view_focus::text && _doc_view) _doc_view->focus();
 	else if (v == view_focus::diff) _diff_view->focus();
 	else if (v == view_focus::list)
 	{
 		if (is_search(get_mode()) && _search_view) _search_view->focus();
+		else if (_changes_panel && _changes_view) _changes_view->focus();
 		else if (_files_view) _files_view->focus();
 	}
-	else if (v == view_focus::output && _output_visible && _output_view) _output_view->focus();
 	else if (v == view_focus::address && _address && _address->active()) _address->edit()->focus();
 	_setting_focus = false;
+	sync_sidebar_nav();
 	if (_frame) _frame->invalidate();
 }
 
@@ -762,38 +822,31 @@ void app_state::restore_focus() const
 	const_cast<app_state*>(this)->set_focus(_last_focus);
 }
 
-void app_state::focus_changed(const bool has_focus, const ui::control_ptr& child)
+void app_state::focus_changed(const bool has_focus, ui::control* const child)
 {
 	if (!has_focus)
 	{
 		note_focus();
 		return;
 	}
-	const auto address = _address ? std::static_pointer_cast<ui::control>(_address->edit()) : ui::control_ptr{};
-	if (child == std::static_pointer_cast<ui::control>(_doc_view)) _focus = view_focus::text;
-	else if (_diff_view && child == std::static_pointer_cast<ui::control>(_diff_view)) _focus = view_focus::diff;
-	else if (child == std::static_pointer_cast<ui::control>(_output_view)) _focus = view_focus::output;
-	else if (child == std::static_pointer_cast<ui::control>(_files_view) ||
-	         child == std::static_pointer_cast<ui::control>(_search_view))
+	ui::control* const address = _address ? _address->edit() : nullptr;
+	if (_explore_view && child == _explore_view.get()) _focus = view_focus::explore;
+	else if (child == _doc_view.get()) _focus = view_focus::text;
+	else if (_diff_view && child == _diff_view.get()) _focus = view_focus::diff;
+	else if (child == _files_view.get() || child == _search_view.get() ||
+	         (_changes_view && child == _changes_view.get()))
 		_focus = view_focus::list;
 	else if (child && child == address) _focus = view_focus::address;
 	else restore_focus();
 	// The keyboard leaving the address box ends what was being typed there
 	if (_focus != view_focus::address && _address && _address->active()) _address->focus_changed(false);
 	_last_focus = _focus;
+	sync_sidebar_nav();
 }
 
-bool app_state::output_has_focus() const
+ui::doc_view* app_state::focused_text_view() const
 {
-	return _focus == view_focus::output && _output_visible;
-}
-
-text_view_ptr app_state::focused_text_view() const
-{
-	if (_focus == view_focus::text) return std::static_pointer_cast<text_view>(_doc_view);
-	// Read-only, but reading an error includes copying it
-	if (_focus == view_focus::output && _output_visible) return std::static_pointer_cast<text_view>(_output_view);
-	return {};
+	return _focus == view_focus::text ? _doc_view.get() : nullptr;
 }
 
 bool app_state::list_has_focus() const
@@ -802,7 +855,7 @@ bool app_state::list_has_focus() const
 }
 bool app_state::file_list_has_focus() const
 {
-	return list_has_focus() && !is_search(get_mode());
+	return list_has_focus() && !is_search(get_mode()) && !_changes_panel;
 }
 bool app_state::search_list_has_focus() const
 {
@@ -816,7 +869,7 @@ bool app_state::inline_edit_has_focus() const
 
 bool app_state::can_edit_document() const
 {
-	return !inline_edit_has_focus() && !_changes_shown && is_edit_text(get_mode()) && _active_item &&
+	return !_navigating && !inline_edit_has_focus() && !_changes_shown && is_edit_text(get_mode()) && _active_item &&
 	       _active_item->doc && !_active_item->doc->is_read_only();
 }
 
@@ -834,8 +887,19 @@ bool app_state::can_copy_current_focus() const
 	if (const auto view = focused_text_view()) return view->can_copy_text();
 	if (list_has_focus())
 	{
-		const auto item = is_search(get_mode()) ? selected_search_list_item() : selected_file_list_item();
-		return item && (is_search(get_mode()) ? hit_src(item) != nullptr : src_of(item) != nullptr);
+		if (is_search(get_mode()))
+		{
+			const auto item = selected_search_list_item();
+			return item && hit_src(item) != nullptr;
+		}
+		if (_changes_panel && _changes_view)
+		{
+			const auto item = _changes_view->selected_item();
+			const auto row = item ? item->as<change_row>() : nullptr;
+			return row && !row->path.is_empty();
+		}
+		const auto item = selected_file_list_item();
+		return item && src_of(item) != nullptr;
 	}
 	return false;
 }
@@ -959,12 +1023,8 @@ void app_state::update_styles()
 {
 	_styles.list_font.family = "Calibri";
 	_styles.list_font.size = static_cast<int>(_styles.list_font_height);
-	_styles.edit_font.family = "Calibri";
-	_styles.edit_font.size = static_cast<int>((_styles.list_font_height * 3) / 2);
 	_styles.text_font.family = "Consolas";
 	_styles.text_font.size = static_cast<int>(_styles.text_font_height);
-	_styles.output_font.family = "Consolas";
-	_styles.output_font.size = static_cast<int>(_styles.output_font_height);
 	_styles.padding_x = static_cast<int>(5 * _styles.dpi_scale);
 	_styles.padding_y = static_cast<int>(5 * _styles.dpi_scale);
 	_styles.indent = static_cast<int>(16 * _styles.dpi_scale);
@@ -972,7 +1032,7 @@ void app_state::update_styles()
 	_styles.edit_box_inner_pad = static_cast<int>(4 * _styles.dpi_scale);
 	_styles.list_top_pad = static_cast<int>(4 * _styles.dpi_scale);
 	_styles.list_scroll_pad = static_cast<int>(64 * _styles.dpi_scale);
-	invalidate(invalid::doc | invalid::files_layout | invalid::output_layout);
+	invalidate(invalid::doc | invalid::files_layout);
 }
 
 void app_state::on_zoom(const int delta, const zoom_target target)
@@ -985,14 +1045,13 @@ void app_state::on_zoom(const int delta, const zoom_target target)
 	{
 	case zoom_target::text: zoom(_styles.text_font_height); break;
 	case zoom_target::list: zoom(_styles.list_font_height); break;
-	case zoom_target::output: zoom(_styles.output_font_height); break;
 	}
 	update_styles();
-	if (_doc_view) _doc_view->scale_changed();
-	if (_diff_view) _diff_view->scale_changed();
-	if (_files_view) _files_view->scale_changed();
-	if (_search_view) _search_view->scale_changed();
-	if (_output_view) _output_view->scale_changed();
+	if (_doc_view) _doc_view->send_event(ui::scale_changed_event{});
+	if (_diff_view) _diff_view->send_event(ui::scale_changed_event{});
+	if (_files_view) _files_view->send_event(ui::scale_changed_event{});
+	if (_search_view) _search_view->send_event(ui::scale_changed_event{});
+	if (_changes_view) _changes_view->send_event(ui::scale_changed_event{});
 	if (_frame) _frame->layout();
 }
 
@@ -1012,6 +1071,7 @@ void app_state::set_word_wrap(const bool enabled)
 void app_state::set_message(std::string text)
 {
 	_message_bar_text = std::move(text);
+	update_status();
 	invalidate(invalid::doc);
 }
 
@@ -1019,6 +1079,7 @@ list_view* app_state::focused_list_view() const
 {
 	if (!list_has_focus()) return nullptr;
 	if (is_search(get_mode())) return _search_view.get();
+	if (_changes_panel && _changes_view) return _changes_view.get();
 	return _files_view.get();
 }
 
@@ -1040,71 +1101,66 @@ void app_state::refresh_index(const core::file_path& root_path, std::function<vo
 	// Taken before any .gitignore is read, so one changed while the tree is read is seen as changed after it
 	_indexed_at = core::utc_now().to_int64();
 	++_indexing;
-	_executor.background([t = shared_from_this(), root_path, existing = std::move(existing), preserve,
-	                      on_complete = std::move(on_complete)]() mutable
+	in_background([root_path, existing = std::move(existing)] { return load_index(root_path, existing); },
+	              [this, preserve, on_complete = std::move(on_complete)](const index_item_ptr& new_root)
 	{
-		auto new_root = load_index(root_path, existing);
-
-		t->_executor.foreground(
-			[t, new_root = std::move(new_root), preserve, on_complete = std::move(on_complete)]() mutable
+		--_indexing;
+		// Re-attach in-memory documents that are not on disk. Done on the UI thread
+		// because it walks and mutates live index items.
+		if (preserve && _root_folder)
 		{
-			--t->_indexing;
-			// Re-attach in-memory documents that are not on disk. Done on the UI thread
-			// because it walks and mutates live index items.
-			if (preserve && t->_root_folder)
+			std::unordered_map<core::file_path, index_item_ptr, core::ihash> old_items;
+			map_index_items_recursive(old_items, _root_folder);
+
+			std::unordered_map<core::file_path, index_item_ptr, core::ihash> new_paths;
+			map_index_items_recursive(new_paths, new_root);
+
+			for (const auto& [path, item] : old_items)
 			{
-				std::unordered_map<core::file_path, index_item_ptr, core::ihash> old_items;
-				map_index_items_recursive(old_items, t->_root_folder);
+				if (!item->doc || item->is_folder || item->is_deleted || new_paths.contains(path)) continue;
 
-				std::unordered_map<core::file_path, index_item_ptr, core::ihash> new_paths;
-				map_index_items_recursive(new_paths, new_root);
-
-				for (const auto& [path, item] : old_items)
-				{
-					if (!item->doc || item->is_folder || item->is_deleted || new_paths.contains(path)) continue;
-
-					const auto folder = path.folder();
-					const auto parent_path = folder.is_root() ? core::file_path{folder}
-					                                          : core::file_path{folder.parent(), folder.name()};
-					auto parent = find_item_recursively(new_root, parent_path);
-					if (!parent) parent = new_root;
-					add_child_sorted(parent, item);
-				}
-
-				// A workspace's folder listed as it was opened is listed again, and so is each opened inside it: the
-				// folder browser still shows them open
-				const auto relist = [&](const auto& self, const index_item_ptr& folder) -> void
-				{
-					for (const auto& child : folder->children)
-					{
-						if (!child->is_folder) continue;
-						if (child->lazy)
-						{
-							const auto old = old_items.find(child->path);
-							if (old == old_items.end() || old->second->lazy) continue;
-							t->list_folder(child);
-						}
-						self(self, child);
-					}
-				};
-				relist(relist, new_root);
+				const auto folder = path.folder();
+				const auto parent_path = folder.is_root() ? core::file_path{folder}
+				                                          : core::file_path{folder.parent(), folder.name()};
+				auto parent = find_item_recursively(new_root, parent_path);
+				if (!parent) parent = new_root;
+				add_child_sorted(parent, item);
 			}
 
-			keep_item_in_tree(new_root, t->_active_item);
-			t->set_root(new_root);
-			t->note_content_changed();
-			t->remember_root_folder(t->root_item()->path);
-			t->discover_dd();
-			t->refresh_git();
-			t->rebuild_cpp_index();
-			t->update_breadcrumbs();
-			t->invalidate(invalid::files_layout | invalid::files_populate);
+			// A workspace's folder listed as it was opened is listed again, and so is each opened inside it: the
+			// folder browser still shows them open
+			const auto relist = [&](const auto& self, const index_item_ptr& folder) -> void
+			{
+				for (const auto& child : folder->children)
+				{
+					if (!child->is_folder) continue;
+					if (child->lazy)
+					{
+						const auto old = old_items.find(child->path);
+						if (old == old_items.end() || old->second->lazy) continue;
+						list_folder(child);
+					}
+					self(self, child);
+				}
+			};
+			relist(relist, new_root);
+		}
 
-			// The new tree carries no results, so the search being shown would empty
-			if (!t->_pending_search_text.empty()) t->run_pending_search();
+		keep_item_in_tree(new_root, _active_item);
+		set_root(new_root);
+		note_content_changed();
+		remember_root_folder(root_item()->path);
+		refresh_git();
+		rebuild_cpp_index();
+		detect_projects();
+		update_breadcrumbs();
+		invalidate(invalid::files_layout | invalid::files_populate | invalid::changes_populate |
+		           invalid::sidebar_overview | invalid::explore_model);
 
-			if (on_complete) on_complete();
-		});
+		// The new tree carries no results, so the search being shown would empty
+		if (!_pending_search_text.empty()) run_pending_search();
+
+		if (on_complete) on_complete();
 	});
 }
 
@@ -1127,37 +1183,54 @@ void app_state::execute_search(const std::string& text, std::function<void()> on
 		collect_search_inputs(_root_folder->children, inputs);
 	}
 
-	const auto generation = _search_generation.fetch_add(1) + 1;
+	const auto generation = _search_generation->fetch_add(1) + 1;
 	const auto content_generation = _content_generation;
+	auto reverse = narrow ? idx::reverse_index_ptr{} : _reverse_index;
+	// A file changed since the index was built may now match where its trigrams say it cannot
+	std::vector<core::file_path> live_edit_paths;
+	if (reverse && text.size() >= 3) live_edit_paths = all_changed_files();
 
-	_executor.background([t = shared_from_this(), inputs = std::move(inputs), text, generation, content_generation,
-	                      on_complete = std::move(on_complete)]() mutable
+	// The worker reads the latest search through the block it shares, so a newer one stops it;
+	// trigram pruning runs off the UI thread so huge multi-repo workspaces stay instant on keystrokes.
+	auto search = [inputs = std::move(inputs), text, generation, latest = _search_generation,
+	               reverse = std::move(reverse), live_edit_paths = std::move(live_edit_paths)]() mutable
 	{
-		const auto is_cancelled = [t, generation]
+		if (reverse && text.size() >= 3)
 		{
-			return t->_search_generation.load() != generation;
-		};
+			if (const auto candidates = reverse->candidate_files_for_substring(text))
+			{
+				std::unordered_set<std::string, core::ihash, core::ieq> allowed;
+				allowed.reserve(candidates->size() + live_edit_paths.size());
+				for (const uint32_t fid : *candidates)
+					if (fid < reverse->files.size()) allowed.insert(reverse->files[fid].str());
+				for (const auto& p : live_edit_paths) allowed.insert(p.str());
 
-		auto results = perform_search(inputs, text, is_cancelled);
+				std::erase_if(inputs, [&](const search_input& in)
+				{
+					if (!in.lines.empty()) return false;
+					if (code::language_of(in.path.str()) == code::source_lang::none) return false;
+					if (!reverse->contains_file(in.path)) return false;
+					return !allowed.contains(in.path.str());
+				});
+			}
+		}
+		return perform_search(inputs, text, [&latest, generation] { return latest->load() != generation; });
+	};
+	in_background(std::move(search), [this, generation, content_generation, text,
+	                                  on_complete = std::move(on_complete)](const search_results_map& results)
+	{
+		if (_search_generation->load() != generation) return; // a newer search has superseded this one
 
-		if (is_cancelled()) return;
+		apply_search_results(_root_folder->children, results);
 
-		t->_executor.foreground([t, results = std::move(results), generation, content_generation, text,
-		                         on_complete = std::move(on_complete)]()
-		{
-			if (t->_search_generation.load() != generation) return; // a newer search has superseded this one
+		_search_shown = generation;
+		_searched_text = text;
+		_searched_generation = content_generation;
+		_searched_matches.clear();
+		_searched_matches.reserve(results.size());
+		for (const auto& entry : results) _searched_matches.push_back(entry.first);
 
-			apply_search_results(t->_root_folder->children, results);
-
-			t->_search_shown = generation;
-			t->_searched_text = text;
-			t->_searched_generation = content_generation;
-			t->_searched_matches.clear();
-			t->_searched_matches.reserve(results.size());
-			for (const auto& entry : results) t->_searched_matches.push_back(entry.first);
-
-			if (on_complete) on_complete();
-		});
+		if (on_complete) on_complete();
 	});
 }
 
@@ -1193,7 +1266,7 @@ void app_state::set_mode(const view_mode m)
 	{
 		new_view->set_buffer(active_item()->doc, highlight_for(active_item()->doc));
 		if (view_content_of(m) == view_content::edit_text) new_view->set_word_wrap(_word_wrap);
-		_doc_view = new_view;
+		_doc_view = std::move(new_view);
 		_doc_view->scroll_to_top();
 	}
 	else if (_doc_view)
@@ -1214,10 +1287,10 @@ void app_state::set_mode(const view_mode m)
 
 void app_state::toggle_search_mode()
 {
-	const auto next_mode = with_search(get_mode(), !is_search(get_mode()));
-	const auto focus_list = !is_search(get_mode());
-	set_mode(next_mode);
-	if (focus_list) set_focus(view_focus::list);
+	const auto entering = !is_search(get_mode());
+	if (entering) _changes_panel = false;
+	set_mode(with_search(get_mode(), entering));
+	if (entering) set_focus(view_focus::list);
 }
 
 app_state::search_results_map app_state::perform_search(const std::vector<search_input>& inputs,
@@ -1225,23 +1298,79 @@ app_state::search_results_map app_state::perform_search(const std::vector<search
                                                         const std::function<bool()>& is_cancelled)
 {
 	search_results_map results;
-	int total = 0;
+	if (inputs.empty() || text.empty()) return results;
 
-	for (const auto& input : inputs)
+	const auto hw = std::thread::hardware_concurrency();
+	const size_t workers = inputs.size() < 64 ? 1u : std::clamp<size_t>(hw ? hw : 4u, 2u, 8u);
+
+	if (workers == 1)
 	{
-		if (total >= max_search_results) break;
-		if (is_cancelled && is_cancelled()) break;
+		int total = 0;
+		for (const auto& input : inputs)
+		{
+			if (total >= max_search_results) break;
+			if (is_cancelled && is_cancelled()) break;
 
-		auto file_results = search_file_results(input, text);
-
-		if (total + static_cast<int>(file_results.size()) > max_search_results)
-			file_results.resize(max_search_results - total);
-
-		total += static_cast<int>(file_results.size());
-
-		if (!file_results.empty()) results[input.path] = std::move(file_results);
+			auto file_results = search_file_results(input, text);
+			if (total + static_cast<int>(file_results.size()) > max_search_results)
+				file_results.resize(max_search_results - total);
+			total += static_cast<int>(file_results.size());
+			if (!file_results.empty()) results[input.path] = std::move(file_results);
+		}
+		return results;
 	}
 
+	struct file_hit
+	{
+		size_t index = 0;
+		std::vector<search_result> hits;
+	};
+	std::vector<std::vector<file_hit>> per_worker(workers);
+	std::atomic<size_t> cursor{0};
+	std::atomic<int> approx_total{0};
+	std::vector<std::thread> threads;
+	threads.reserve(workers);
+
+	for (size_t w = 0; w < workers; ++w)
+	{
+		threads.emplace_back([&, w]
+		{
+			for (;;)
+			{
+				if (approx_total.load(std::memory_order_relaxed) >= max_search_results) break;
+				if (is_cancelled && is_cancelled()) break;
+				const size_t start = cursor.fetch_add(8, std::memory_order_relaxed);
+				if (start >= inputs.size()) break;
+				const size_t end = std::min(start + 8, inputs.size());
+				for (size_t i = start; i < end; ++i)
+				{
+					if (approx_total.load(std::memory_order_relaxed) >= max_search_results) break;
+					if (is_cancelled && is_cancelled()) break;
+					auto hits = search_file_results(inputs[i], text);
+					if (!hits.empty())
+					{
+						approx_total.fetch_add(static_cast<int>(hits.size()), std::memory_order_relaxed);
+						per_worker[w].push_back({i, std::move(hits)});
+					}
+				}
+			}
+		});
+	}
+	for (auto& t : threads) t.join();
+
+	std::vector<file_hit> all;
+	for (auto& b : per_worker)
+		for (auto& fh : b) all.push_back(std::move(fh));
+	std::ranges::sort(all, [](const file_hit& a, const file_hit& b) { return a.index < b.index; });
+
+	int total = 0;
+	for (auto& fh : all)
+	{
+		if (total >= max_search_results) break;
+		if (total + static_cast<int>(fh.hits.size()) > max_search_results) fh.hits.resize(max_search_results - total);
+		total += static_cast<int>(fh.hits.size());
+		results[inputs[fh.index].path] = std::move(fh.hits);
+	}
 	return results;
 }
 
@@ -1275,7 +1404,8 @@ namespace
 	{
 		if (!item || !target) return false;
 		if (item == target) return true;
-		return std::ranges::any_of(item->children, [&](const index_item_ptr& child) { return holds_item(child, target); });
+		return std::ranges::any_of(item->children,
+		                           [&](const index_item_ptr& child) { return holds_item(child, target); });
 	}
 
 	void count_unsaved(const index_item_ptr& item, int& count)
@@ -1402,8 +1532,8 @@ void app_state::rename_item(const index_item_ptr& item, const std::string& new_n
 	if (!same_name && ((conflicting_item && conflicting_item != item) || platform::exists(new_path) ||
 	                   platform::is_directory(new_path)))
 	{
-		platform::message_box(nullptr, std::format("A file or folder named '{}' already exists.", new_name),
-		                      g_app_name, {platform::message_box_buttons::ok, platform::message_box_icon::warning});
+		platform::message_box(nullptr, std::format("A file or folder named '{}' already exists.", new_name), g_app_name,
+		                      {platform::message_box_buttons::ok, platform::message_box_icon::warning});
 		return;
 	}
 	// A document never saved has no file to move: it takes the new name, and is saved under it
@@ -1414,9 +1544,9 @@ void app_state::rename_item(const index_item_ptr& item, const std::string& new_n
 		return;
 	}
 	const auto moved = !on_disk ? platform::file_op_result{}
-	                   : item->is_folder ? platform::move_file(core::folder_path{old_path.str()},
-	                                                           core::folder_path{new_path.str()})
-	                                     : platform::move_file(old_path, new_path, false);
+	                   : item->is_folder
+	                       ? platform::move_file(core::folder_path{old_path.str()}, core::folder_path{new_path.str()})
+	                       : platform::move_file(old_path, new_path, false);
 	if (on_disk && !moved.success())
 	{
 		platform::message_box(nullptr, std::format("Failed to rename '{}'.", item->name), g_app_name,
@@ -1498,9 +1628,9 @@ void app_state::on_window_paint(render::draw_context& dc)
 	if (_root_element) _root_element->render(dc, {});
 }
 
-void app_state::visit_elements(const std::function<void(const ui::element_ptr&, core::pointi)>& visit)
+void app_state::visit_elements(core::function_ref<void(ui::element&, core::pointi)> visit)
 {
-	if (_root_element) visit(_root_element, {});
+	if (_root_element) visit(*_root_element, {});
 }
 
 void app_state::on_window_destroy()
@@ -1528,55 +1658,17 @@ platform::drop_effect app_state::drag_drop(platform::clipboard_data& data, platf
 	return platform::drop_effect::copy;
 }
 
-// The Output splitter divides only what is left of the document pane, so the two cannot cross.
-// With no room left it collapses against the right edge rather than leaving the window.
-core::recti app_state::output_splitter_bounds(const core::recti& bounds) const
-{
-	auto rest = bounds;
-	const auto panel_split = bounds.left + static_cast<int>(bounds.width() * _panel_splitter._ratio);
-	const auto earliest = std::min(panel_split + 5 + min_pane_width(), bounds.right);
-	rest.left = earliest;
-	rest.right = std::max(rest.left, bounds.right);
-	return rest;
-}
-
 app_state::pane_bounds app_state::layout_bounds(const core::recti& bounds) const
 {
 	pane_bounds result;
-	const auto bar = 5;
+	// The divider is the sidebar's scrollbar column, half each side of the split, and the sidebar holds all of it
+	const auto column = core::round(render::measure_context::base_scroll_width * _styles.dpi_scale);
 	const auto panel_split = bounds.left + static_cast<int>(bounds.width() * _panel_splitter._ratio);
-	auto text_bounds = bounds;
-	text_bounds.left = std::min(panel_split + bar, bounds.right);
-	if (_output_visible)
-	{
-		const auto output_area = output_splitter_bounds(bounds);
-		const auto output_split = output_area.left + static_cast<int>(output_area.width() * _output_splitter._ratio);
-		text_bounds.right = std::max(text_bounds.left, output_split - bar);
-		result.output = {std::min(output_split + bar, bounds.right), bounds.top, bounds.right, bounds.bottom};
-	}
-	result.document = text_bounds;
-	result.panel = {bounds.left, bounds.top, std::max(bounds.left, panel_split - bar), bounds.bottom};
+	const auto column_right = std::clamp(panel_split + column - column / 2, bounds.left,
+	                                     std::max(bounds.left, bounds.right));
+	result.panel = {bounds.left, bounds.top, column_right, bounds.bottom};
+	result.document = {column_right, bounds.top, bounds.right, bounds.bottom};
 	return result;
-}
-
-void app_state::show_output_panel(const bool visible)
-{
-	const auto had_output_focus = output_has_focus();
-	_output_visible = visible;
-	place_panes();
-	if (_frame)
-	{
-		_frame->layout();
-		if (had_output_focus) set_focus(visible ? view_focus::output : view_focus::text);
-	}
-	invalidate(invalid::windows | invalid::output_layout);
-}
-
-void app_state::toggle_output_panel()
-{
-	const auto had_output_focus = output_has_focus();
-	show_output_panel(!_output_visible);
-	if (had_output_focus && !_output_visible) set_focus(view_focus::text);
 }
 
 void app_state::save_config() const
@@ -1591,13 +1683,29 @@ void app_state::save_config() const
 	// Save font sizes
 	_settings->write("Font", "TextSize", _styles.text_font_height);
 	_settings->write("Font", "ListSize", _styles.list_font_height);
-	// Save splitter positions as ratios
-	_settings->write("Splitter", "PanelRatio", _panel_element ? _panel_element->ratio() : _panel_splitter._ratio);
-	_settings->write("Output", "SplitterRatio", _output_element ? _output_element->ratio() : _output_splitter._ratio);
-	_settings->write("Output", "FontSize", _styles.output_font_height);
-	_settings->write("Output", "Visible", _output_visible);
-	_settings->write("dd", "Configuration", _dd_config);
+	// The splitter's place for each panel, the one shown as it is dragged now
+	auto panel_ratio = _panel_splitter._ratio;
+	auto review_ratio = _review_splitter._ratio;
+	if (_panel_element) (_changes_panel ? review_ratio : panel_ratio) = _panel_element->ratio();
+	_settings->write("Splitter", "PanelRatio", panel_ratio);
+	_settings->write("Splitter", "ReviewRatio", review_ratio);
+	_settings->write("View", "SidebarOverview", _sidebar_overview_visible);
+	_settings->write("View", "ProjectsExpanded", _projects_expanded);
+	_settings->write("Review", "CheckDependenciesOnline", _check_dependencies_online);
+	// A project's own run command, where the user changed the one Rethinkify worked out
+	{
+		size_t idx = 0;
+		for (const auto& [folder, command] : _run_overrides)
+		{
+			if (idx >= 32) break;
+			++idx;
+			_settings->write("Projects", std::format("Folder{}", idx), folder);
+			_settings->write("Projects", std::format("Run{}", idx), command);
+		}
+		_settings->write("Projects", "Count", static_cast<int>(idx));
+	}
 	_settings->write("View", "WordWrap", _word_wrap);
+	_settings->write("View", "Navigate", _navigating);
 	_settings->write("View", "SpellCheck", spell_check_mode_config_value(_spell_check_mode));
 	// Save current root folder and document
 	if (root_item() && !root_item()->path.is_empty()) _settings->write("Recent", "Folder", root_item()->path.str());
@@ -1678,18 +1786,23 @@ void app_state::set_root(const index_item_ptr& root)
 	{
 		_back.clear();
 		_forward.clear();
-		_dd_pick.clear();
-		_dd_follow.clear();
+		_indexed_external_headers.clear();
+		_changed_file_symbols.clear();
+		clear_review_state();
+		_projects.clear();
+		if (_files_view) _files_view->clear_filter();
 		if (_git) _git->cancel_all();
+		if (_git_history) _git_history->cancel_all();
 	}
 
 	++_cpp_index_generation;
 	_cpp_index.reset();
+	_reverse_index.reset();
 	_symbols.reset();
 	_goto_word.clear();
 	_root_folder = root;
 
-	// What git and dd.psd1 said of a repository it held before is kept until they are asked again
+	// What git and CMake said of a repository it held before is kept until they are asked again
 	auto repos = root ? workspace::find_repositories(root->path) : std::vector<repository>{};
 	for (auto& r : repos)
 	{
@@ -1697,9 +1810,11 @@ void app_state::set_root(const index_item_ptr& root)
 		{
 			r.status = old->status;
 			r.status_known = old->status_known;
-			r.manifest_read = old->manifest_read;
-			r.manifest_time = old->manifest_time;
-			r.project = old->project;
+			r.history = old->history;
+			r.history_known = old->history_known;
+			r.cmake_loaded = old->cmake_loaded;
+			r.presets_time = old->presets_time;
+			r.cmake_project = old->cmake_project;
 		}
 	}
 	_repos = std::move(repos);
@@ -1707,6 +1822,7 @@ void app_state::set_root(const index_item_ptr& root)
 	// The status bar names the folder
 	update_bars();
 	watch_root();
+	invalidate(invalid::sidebar_overview | invalid::explore_model);
 }
 
 repository* app_state::find_repository(const core::file_path& path)
@@ -1717,47 +1833,32 @@ repository* app_state::find_repository(const core::file_path& path)
 
 const repository* app_state::target_repository() const
 {
-	const auto find = [&](const core::file_path& path) -> const repository*
-	{
-		const auto found = std::ranges::find_if(_repos, [&](const repository& r) { return r.path == path; });
-		return found == _repos.end() ? nullptr : &*found;
-	};
-
-	if (!_dd_pick.is_empty())
-		if (const auto* r = find(_dd_pick)) return r;
 	if (_repos.size() == 1) return &_repos.front();
-	return _dd_follow.is_empty() ? nullptr : find(_dd_follow);
-}
-
-void app_state::choose_repository(const core::file_path& repo)
-{
-	_dd_pick = repo;
-	discover_dd();
-	update_bars();
-	if (const auto* r = target_repository())
-		set_message(std::format("dd runs in {}{}.", r->name, repo.is_empty() ? ", the document's repository" : ""));
-}
-
-void app_state::follow_document()
-{
 	const auto item = active_item();
-	if (!item || item->path.is_empty()) return;
+	if (!item || item->path.is_empty()) return nullptr;
+	const auto i = workspace::repository_of(_repos, item->path);
+	return i < 0 ? nullptr : &_repos[static_cast<size_t>(i)];
+}
 
-	// A document outside every repository - the workspace's own AGENTS.md - leaves dd where it was
-	if (const auto i = workspace::repository_of(_repos, item->path); i >= 0)
-	{
-		const auto& path = _repos[static_cast<size_t>(i)].path;
-		if (_dd_follow == path) return;
-		_dd_follow = path;
-		discover_dd();
-		update_bars();
-	}
+const repository* app_state::repository_of(const core::file_path& path) const
+{
+	const auto i = workspace::repository_of(_repos, path);
+	return i < 0 ? nullptr : &_repos[static_cast<size_t>(i)];
 }
 
 void app_state::refresh_git(const core::file_path& repo)
 {
 	const auto any = std::ranges::any_of(_repos, [](const repository& r) { return r.git; });
 	if (!any) return;
+
+	// On mega-workspaces (> 20 repos, e.g. C:\code containing huge monorepos), avoid launching `git status`
+	// across dozens of repos at startup; only query the active repository on demand (or explicit repo refreshes).
+	core::file_path target = repo;
+	if (target.is_empty() && _repos.size() > 20)
+	{
+		if (const auto* active = target_repository(); active && active->git) target = active->path;
+		else return;
+	}
 
 	if (!_git)
 	{
@@ -1780,7 +1881,7 @@ void app_state::refresh_git(const core::file_path& repo)
 	_git_refreshed_ms = core::now_ms();
 
 	for (const auto& r : _repos)
-		if (r.git && (repo.is_empty() || r.path == repo)) _git->queue(r.path);
+		if (r.git && (target.is_empty() || r.path == target)) _git->queue(r.path);
 }
 
 void app_state::on_git_status(const core::file_path& repo, const std::optional<git::status>& status)
@@ -1788,27 +1889,26 @@ void app_state::on_git_status(const core::file_path& repo, const std::optional<g
 	auto* r = find_repository(repo);
 	if (!r) return;
 
+	const auto previous_head = r->status.head_oid;
 	r->status_known = status.has_value();
 	if (status) r->status = *status;
+
+	// Once git status confirms the repository is readable, load bounded read-only commit history eagerly for
+	// ordinary workspaces (<= 20 repos) and lazily on Explore open for mega-workspaces (e.g. C:\code). A commit made
+	// since moves HEAD, so the history the timeline, trends and a checkpoint read is read again.
+	if (status && !r->history_known && _repos.size() <= 20) refresh_git_history(repo);
+	else if (status && r->history_known && !previous_head.empty() && previous_head != status->head_oid)
+		refresh_git_history(repo);
 
 	// HEAD may have moved, by a commit made elsewhere: the changes shown are read again
 	if (_changes_shown && !_changes_against_disk && _changes_item && workspace::contains(repo, _changes_item->path))
 		refresh_changes();
 
-	invalidate(invalid::files_populate);
+	// Asked for at once rather than at the next idle, so whoever waits on git sees the review due as git finishes
+	if (status) request_review();
+	invalidate(invalid::files_populate | invalid::changes_populate | invalid::sidebar_overview |
+	           invalid::explore_model);
 	update_bars();
-}
-
-std::string app_state::dd_unavailable_reason() const
-{
-	if (!_dd_root.is_empty()) return _pwsh.is_empty() ? "pwsh was not found on PATH" : std::string{};
-
-	const auto* repo = target_repository();
-	if (!repo)
-		return _repos.empty() ? "No dd.ps1 in this folder" : "No repository chosen: choose one in the status bar";
-	if (!_dd_foreign.is_empty()) return std::format("dd.ps1 in {} is its own script, not dd", repo->name);
-	return _repos.size() == 1 && repo->path == root_item()->path ? "No dd.ps1 in this folder"
-	                                                             : std::format("No dd.ps1 in {}", repo->name);
 }
 
 std::vector<ui::list_cell> app_state::row_cells(const index_item_ptr& item) const
@@ -1857,8 +1957,7 @@ std::vector<ui::list_cell> app_state::row_cells(const index_item_ptr& item) cons
 			// The counts say something below changed; where there are none - files new to git - a dot says so, as
 			// VS Code's explorer marks a folder
 			const auto counted = folder->added + folder->removed > 0;
-			return {added, removed,
-			        counted ? ui::list_cell{} : ui::list_cell{"\xE2\x80\xA2", git_colors::modified}};
+			return {added, removed, counted ? ui::list_cell{} : ui::list_cell{"\xE2\x80\xA2", git_colors::modified}};
 		}
 		return {};
 	}
@@ -1898,7 +1997,10 @@ void app_state::list_folder(const index_item_ptr& folder)
 	{
 		const auto path = core::file_path{f.folder, f.name};
 		if (std::ranges::any_of(open, [&](const index_item_ptr& item) { return item->path == path; })) continue;
-		folder->children.push_back(std::make_shared<index_item>(path, std::string(f.name.sv()), false));
+		auto item = std::make_shared<index_item>(path, std::string(f.name.sv()), false);
+		item->file_size = f.attributes.size;
+		item->modified_time = f.attributes.modified;
+		folder->children.push_back(std::move(item));
 	}
 	folder->children.insert(folder->children.end(), open.begin(), open.end());
 
@@ -1957,7 +2059,8 @@ std::vector<quick_open::symbol_entry> app_state::document_symbols()
 		{
 			const auto name = _cpp_index->name_of(s);
 			result.push_back({std::string(name), std::string(_cpp_index->scope_of(s)), cpp::to_string(s.kind),
-			                  static_cast<int>(s.line), static_cast<int>(s.column), static_cast<int>(name.size())});
+			                  static_cast<int>(s.line), static_cast<int>(s.column), static_cast<int>(name.size()),
+			                  static_cast<int>(std::max(s.line, s.end_line)), s.complexity, s.max_nesting});
 		}
 		std::ranges::stable_sort(result, [](const auto& l, const auto& r) { return l.line < r.line; });
 	}
@@ -2013,8 +2116,8 @@ void app_state::open_find()
 	open_address(nullptr, "/" + text);
 }
 
-void app_state::select_match(const std::string& text, const quick_open::text_match& m, const int index,
-                             const int count, const std::string_view more)
+void app_state::select_match(const std::string& text, const quick_open::text_match& m, const int index, const int count,
+                             const std::string_view more)
 {
 	_find_text = text;
 	const auto* next = get_commands().find(command_id::view_next_result);
@@ -2051,6 +2154,13 @@ bool app_state::find_next(const bool forward)
 void app_state::open_root_folder(const core::file_path& folder)
 {
 	if (folder.is_empty() || (root_item() && folder == root_item()->path)) return;
+	// A recent folder can be out of reach - an offline drive, a folder since deleted, another system's path - and keeps
+	// its place in the list
+	if (!platform::is_directory(folder))
+	{
+		set_message(std::format("'{}' is not a folder.", folder.str()));
+		return;
+	}
 	if (!prompt_save_all_modified()) return;
 
 	// Resolved now rather than captured, so the folder reopens on the document last open in it
@@ -2098,13 +2208,8 @@ void app_state::search_in_files(const std::string_view text)
 }
 
 //
-// dd integration
+// Pure CMake build, test, run, debug and formatting integration
 //
-
-bool app_state::tools_busy() const
-{
-	return _tools && _tools->busy();
-}
 
 int app_state::ask(const std::string_view text, const uint32_t style) const
 {
@@ -2119,292 +2224,134 @@ int app_state::ask(const std::string_view text, const uint32_t style) const
 	return static_cast<int>(platform::message_box(nullptr, text, g_app_name, dialog));
 }
 
-void app_state::discover_dd(const bool force)
+bool app_state::is_reloaded_changed_line(const core::file_path& path, const int line_0based) const
 {
-	// The Output pane and F8 belong to the open folder. A run still going keeps its output, and its diagnostics stay
-	// rooted where it ran.
-	if (const auto folder = root_item() ? root_item()->path : core::file_path{}; folder != _output_folder)
+	if (path.is_empty()) return false;
+	const auto it = _reloaded_lines.find(path.str());
+	return it != _reloaded_lines.end() && it->second.contains(line_0based);
+}
+
+code_view_hooks app_state::make_view_hooks()
+{
+	code_view_hooks hooks;
+	hooks.is_changed_line = [this](const int line_0based)
 	{
-		_output_folder = folder;
-		if (!tools_busy()) clear_output();
-	}
-
-	auto* repo = const_cast<repository*>(target_repository());
-	if (repo) workspace::read_dd(*repo);
-
-	const auto has_dd = repo && repo->dd;
-	const auto dd_root = has_dd ? repo->path : core::file_path{};
-	const auto foreign = repo && repo->dd_script && !repo->dd ? repo->path : core::file_path{};
-	const auto manifest_time =
-		has_dd ? platform::file_attributes(core::folder_path{dd_root.str()}.combine_file("dd.psd1")).modified : 0;
-	const auto root_changed = dd_root != _dd_root || foreign != _dd_foreign;
-
-	// Coming back to the same repository costs three existence checks and a timestamp
-	if (!force && !root_changed && manifest_time == _dd_manifest_time) return;
-
-	if (root_changed) _dd_label.clear();
-
-	_dd = {};
-	_dd_root = dd_root;
-	_dd_foreign = foreign;
-	_dd_manifest_time = manifest_time;
-	_dd_reading = false;
-
-	if (has_dd && _pwsh.is_empty()) _pwsh = platform::find_executable("pwsh");
-
-	if (dd_available() && manifest_time != 0)
+		const auto item = active_item();
+		return item && !item->is_folder &&
+		       (is_reloaded_changed_line(item->path, line_0based) || is_review_changed_line(item->path, line_0based));
+	};
+	hooks.finding_on_line = [this](const int line_0based)
 	{
-		// A repository whose dd.psd1 has not changed since it was read needs no probe
-		if (!force && repo->manifest_read && repo->manifest_time == manifest_time)
+		const auto item = active_item();
+		const auto* entry = item && !item->is_folder ? review_entry(item->path) : nullptr;
+		if (!entry) return 0;
+		int worst = 0;
+		for (const auto& s : entry->report.signals)
+			if (s.line == line_0based) worst = std::max(worst, 1 + static_cast<int>(s.severity));
+		return worst;
+	};
+	hooks.on_finding_click = [this](const int line_0based)
+	{
+		const auto item = active_item();
+		if (!item || item->is_folder || !review_entry(item->path)) return;
+		// Pressed again, the message goes
+		if (_chosen_finding.path == item->path && _chosen_finding.line == line_0based) clear_chosen_finding();
+		else choose_finding(item->path, line_0based);
+	};
+	hooks.sticky_scope_at = [this](const int top_line_0based)
+	{
+		return sticky_scope_at(top_line_0based);
+	};
+	hooks.on_jump_to_line = [this](const int line_0based)
+	{
+		if (const auto item = active_item(); item && !item->is_folder)
 		{
-			_dd = repo->project;
+			record_location();
+			open_path_and_select(item, line_0based, 0, 0);
 		}
-		else
-		{
-			if (!_dd_probe)
-			{
-				_dd_probe = std::make_unique<tools::runner>();
-				_dd_probe->spawn = spawn;
-				_dd_probe->on_finished = [this](const tools::result& r)
-				{
-					on_manifest_read(r);
-				};
-			}
+	};
+	hooks.link_at = [this](const text_location at)
+	{
+		return link_at(at);
+	};
+	hooks.on_follow_link = [this](const text_location at)
+	{
+		follow_link(at);
+	};
+	hooks.on_edit_refused = [this]
+	{
+		const auto* def = get_commands().find(command_id::view_navigate_mode);
+		const auto keys = def ? ui::accelerator_text(*def->command) : std::string{};
+		set_message(std::format("Navigating, so the text does not change: choose Edit in the status bar{} to edit.",
+		                        keys.empty() ? std::string{} : std::format(" or press {}", keys)));
+	};
+	return hooks;
+}
 
-			_dd_reading = true;
-			_dd_probe->queue(dd::manifest_probe(_pwsh, _dd_root));
+void app_state::format_active_document()
+{
+	const auto item = active_item();
+	if (!can_edit_document() || !item || item->is_folder ||
+	    code::language_of(item->path.str()) != code::source_lang::cpp)
+	{
+		set_message("Format Document works in an editable C or C++ file.");
+		return;
+	}
+	if (!std::exchange(_clang_format_searched, true)) _clang_format_exe = cmake::find_tool("clang-format");
+	if (_clang_format_exe.is_empty())
+	{
+		set_message("clang-format was not found on PATH or in Visual Studio.");
+		return;
+	}
+
+	const auto exe = _clang_format_exe;
+	const auto path = item->path;
+	// clang-format finds the .clang-format that applies by walking up from the file, so it runs in the repository
+	const auto* repo = repository_of(path);
+	const auto cwd = repo ? repo->path : core::file_path{path.folder()};
+	auto source = doc()->str();
+	const auto gen = _content_generation;
+
+	in_background(
+		[exe, path, cwd, source = std::move(source)]() -> std::pair<bool, std::string>
+	{
+		platform::process_options opts;
+		opts.exe = exe.str();
+		opts.cwd = cwd.str();
+		opts.args = {"--assume-filename=" + path.str()};
+		const auto proc = platform::process_spawn(opts);
+		if (!proc) return {false, {}};
+		if (!source.empty()) (void)platform::process_write(proc, source);
+		platform::process_close_input(proc);
+		std::string out;
+		char buf[8192];
+		while (const auto n = platform::process_read(proc, buf, sizeof(buf))) out.append(buf, n);
+		// Wait briefly for exit; if clang-format wrote nothing for non-empty input, treat as failure
+		return {!out.empty() || source.empty(), std::move(out)};
+	}, [this, item, gen](std::pair<bool, std::string> formatted)
+	{
+		if (active_item() != item || !item->doc || _content_generation != gen) return;
+		if (!formatted.first)
+		{
+			set_message("clang-format failed.");
+			return;
 		}
-	}
-
-	update_bars();
-}
-
-void app_state::on_manifest_read(const tools::result& result)
-{
-	const auto folder = core::file_path{result.working_dir};
-	auto project = dd::parse_manifest(stdout_of(result), _dd_host);
-
-	// Kept with its repository, so coming back to it needs no probe
-	if (auto* repo = find_repository(folder))
-	{
-		repo->manifest_read = true;
-		repo->manifest_time = platform::file_attributes(core::folder_path{folder.str()}.combine_file("dd.psd1"))
-		                          .modified;
-		repo->project = project;
-	}
-
-	// A reply about a repository dd has moved away from says nothing about this one
-	if (folder != _dd_root) return;
-
-	_dd_reading = _dd_probe && _dd_probe->queued() > 0;
-	_dd = std::move(project);
-
-	if (const auto labels = _dd.test_labels(); std::ranges::find(labels, _dd_label) == labels.end()) _dd_label.clear();
-
-	update_bars();
-}
-
-void app_state::run_dd(std::vector<std::string> args, std::string confirm)
-{
-	if (!dd_available())
-	{
-		set_message(dd_unavailable_reason() + ".");
-		return;
-	}
-
-	auto cmd = dd::command_line(_pwsh, _dd_root, std::move(args));
-	cmd.confirm = std::move(confirm);
-	run_tool(std::move(cmd));
-}
-
-void app_state::run_target()
-{
-	if (!run_available())
-	{
-		set_message(disabled_reason(command_id::dd_run) + ".");
-		return;
-	}
-	if (const auto target = _dd.run_target(); target.empty()) run_dd({"run"});
-	else run_dd({"run", target});
-}
-
-// A read command runs as it is. A write command asks first, and offers a preview when it has one.
-void app_state::run_project_command(const dd::command& c)
-{
-	if (!c.runnable()) return;
-
-	if (!c.writes)
-	{
-		run_dd({c.name});
-		return;
-	}
-
-	const auto about = c.description.empty() ? c.name : std::format("{}: {}", c.name, c.description);
-
-	if (c.supports_dry_run)
-	{
-		const auto answer = ask(std::format("{}\n\nThis command changes files in the project.\n\n"
-		                                    "Yes runs it. No previews it with --dry-run.",
-		                                    about),
-		                        3);
-
-		if (answer == static_cast<int>(platform::message_box_result::yes)) run_dd({c.name, "--yes"});
-		else if (answer == static_cast<int>(platform::message_box_result::no)) run_dd({c.name, "--dry-run"});
-
-		return;
-	}
-
-	if (ask(std::format("{}\n\nThis command changes files in the project. Run it?", about), 2) ==
-	    static_cast<int>(platform::message_box_result::yes))
-		run_dd({c.name, "--yes"});
-}
-
-void app_state::run_tool(tools::command cmd)
-{
-	if (!cmd.confirm.empty() && ask(cmd.confirm, 2) != static_cast<int>(platform::message_box_result::yes)) return;
-
-	// Save / discard / cancel, so a build never silently compiles stale text
-	if (!prompt_save_all_modified()) return;
-
-	if (!_tools)
-	{
-		_tools = std::make_unique<tools::runner>();
-		_tools->spawn = spawn;
-		_tools->on_started = [this](const tools::command& started)
+		if (formatted.second == item->doc->str())
 		{
-			_diagnostics_root = started.working_dir;
-			begin_output(started.name);
-		};
-		_tools->on_output = [this](const tools::output_line& line, const bool starts_diagnostic)
+			set_message("Document is already formatted.");
+			return;
+		}
+		const auto pos = item->doc->cursor_pos();
 		{
-			append_output(line.text, starts_diagnostic);
-		};
-		_tools->on_finished = [this](const tools::result& result)
-		{
-			on_tool_finished(result);
-		};
-	}
-
-	const auto waiting = tools_busy();
-	const auto name = cmd.name;
-
-	if (_tools->queue(std::move(cmd)) == 0) set_message("Too many dd commands are already waiting to run.");
-	else if (waiting) set_message(std::format("'{}' will run when the current command finishes.", name));
-}
-
-void app_state::stop_dd()
-{
-	if (!tools_busy()) return;
-
-	// The run ends when its process does, which can be after the tools it started
-	append_output("> stopping", false);
-	_tools->stop_all();
-}
-
-void app_state::on_tool_finished(const tools::result& result)
-{
-	// A command that could not be launched never announced itself
-	if (!result.started)
-	{
-		_diagnostics_root = core::file_path{result.working_dir};
-		begin_output(result.name);
-	}
-
-	end_output(result);
-	_diagnostics = result.diagnostics;
-
-	const auto errors = std::ranges::count(result.diagnostics, tools::severity::error, &tools::diagnostic::level);
-	const auto warnings = std::ranges::count(result.diagnostics, tools::severity::warning, &tools::diagnostic::level);
-
-	if (!result.started) set_message(std::format("'{}' could not be started.", result.name));
-	else if (result.cancelled) set_message(std::format("'{}' was stopped.", result.name));
-	else
-		set_message(std::format("'{}' finished with exit code {}: {}, {}.", result.name, result.exit_code,
-		                        counted(errors, "error"), counted(warnings, "warning")));
-
-	// Format and project commands rewrite files, so the editor shows what is on disk now
-	if (const auto item = active_item();
-	    item && item->doc && !item->doc->is_modified() && item->doc->disk_modified_time() > 1 &&
-	    platform::file_attributes(item->path).modified != item->doc->disk_modified_time())
-		load_doc(item);
-
-	// And what git says of the repository it ran in may have changed with them
-	refresh_git(core::file_path{result.working_dir});
-	update_bars();
-}
-
-std::span<const tools::diagnostic> app_state::current_diagnostics() const
-{
-	if (tools_busy()) return _tools->diagnostics();
-
-	return _diagnostics;
-}
-
-int app_state::step_diagnostic_index(const int count, const int current, const int delta)
-{
-	if (count <= 0) return -1;
-
-	if (current < 0) return delta >= 0 ? 0 : count - 1;
-
-	return ((current + delta) % count + count) % count;
-}
-
-core::file_path app_state::resolve_diagnostic_path(const core::file_path& root, const std::string_view file)
-{
-	if (file.empty()) return {};
-
-	// A path the tool printed whole: from a drive or a share, or on Linux from the root
-	const auto absolute = core::is_path(file) || (file.size() > 2 && file[1] == ':') || file.starts_with("\\\\") ||
-	                      file.starts_with("//");
-
-	if (absolute) return core::file_path{file};
-
-	if (root.is_empty()) return {};
-	const auto slash = file.find_last_of("/\\");
-	if (slash == std::string_view::npos) return core::folder_path{root.str()}.combine_file(file);
-	auto folder = core::folder_path{root.str()}.combine(file.substr(0, slash));
-	return folder.combine_file(file.substr(slash + 1));
-}
-
-void app_state::on_next(const bool forward)
-{
-	if (is_search(get_mode())) on_navigate_next(forward);
-	else go_to_diagnostic(forward ? 1 : -1);
-}
-
-void app_state::go_to_diagnostic(const int delta)
-{
-	const auto diagnostics = current_diagnostics();
-
-	if (diagnostics.empty())
-	{
-		set_message("No diagnostics. Build first.");
-		return;
-	}
-
-	_diagnostic_index = step_diagnostic_index(static_cast<int>(diagnostics.size()), _diagnostic_index, delta);
-	const auto& d = diagnostics[_diagnostic_index];
-
-	if (_diagnostic_index < static_cast<int>(_diagnostic_lines.size()))
-		select_output_line(_diagnostic_lines[_diagnostic_index]);
-
-	auto message = std::format("{}/{}: {}{}", _diagnostic_index + 1, diagnostics.size(),
-	                           d.code.empty() ? std::string{} : d.code + " ", d.text);
-
-	if (!open_diagnostic(d, message)) set_message(std::move(message));
-}
-
-bool app_state::open_diagnostic(const tools::diagnostic& d, std::string message)
-{
-	// A linker error names an object file and no line, so there is nowhere to go
-	if (d.line <= 0) return false;
-
-	const auto path = resolve_diagnostic_path(_diagnostics_root, d.file);
-
-	if (path.is_empty() || !platform::exists(path)) return false;
-
-	open_path_and_select(item_in_browser(path), d.line - 1, std::max(d.column - 1, 0), 0, std::move(message));
-	return true;
+			undo_group ug(item->doc);
+			item->doc->replace_text(ug, item->doc->all(), formatted.second);
+		}
+		const auto row = std::clamp(pos.y, 0, std::max(0, static_cast<int>(item->doc->size()) - 1));
+		const auto col = std::clamp(pos.x, 0, static_cast<int>((*item->doc)[row].size()));
+		item->doc->select(text_location{col, row});
+		invalidate(invalid::doc | invalid::app_title | invalid::files_layout);
+		set_message("Formatted document with clang-format.");
+	});
 }
 
 index_item_ptr app_state::item_in_browser(const core::file_path& path)
@@ -2439,158 +2386,12 @@ index_item_ptr app_state::item_in_browser(const core::file_path& path)
 }
 
 //
-// Output pane
-//
-
-void app_state::clear_output()
-{
-	_diagnostics.clear();
-	_diagnostic_lines.clear();
-	_diagnostic_index = -1;
-	_diagnostics_root = {};
-	_output_dropped = 0;
-	_output_doc->set_text({});
-
-	if (_output_view) _output_view->set_buffer(_output_doc, highlight_output_line);
-
-	invalidate(invalid::output_layout);
-}
-
-void app_state::begin_output(const std::string_view name)
-{
-	_output_doc->set_text(std::format("> {}", name));
-	_output_view->set_buffer(_output_doc, highlight_output_line);
-	_output_dropped = 0;
-	_output_follow_tail = true;
-	_diagnostic_lines.clear();
-	_diagnostic_index = -1;
-	_status_text = name;
-
-	if (!_output_visible) show_output_panel(true);
-
-	set_message(std::format("{}...", name));
-	update_bars();
-	invalidate(invalid::output_layout);
-}
-
-void app_state::append_output(const std::string_view text, const bool starts_diagnostic)
-{
-	auto& d = *_output_doc;
-
-	// Following the stream is only welcome when the newest line is already on screen
-	if (_output_view->at_bottom()) _output_follow_tail = true;
-
-	const auto at = static_cast<int>(d.size()) - 1;
-	d.append_line(text);
-	_output_doc_events->line_count_changed(at, 1);
-
-	if (starts_diagnostic) _diagnostic_lines.push_back(at + 1);
-
-	// The pane keeps what the runner keeps: the first lines, a marker, then the newest
-	constexpr auto marker = 1 + static_cast<int>(tools::runner::head_lines);
-	const auto keep_from = static_cast<int>(d.size()) - static_cast<int>(tools::runner::tail_lines);
-	const auto gap = keep_from - (marker + 1);
-
-	if (gap >= static_cast<int>(output_drop_batch))
-	{
-		// The first time, the line that becomes the marker was output too
-		_output_dropped += gap + (_output_dropped == 0 ? 1 : 0);
-		d.drop_lines(marker + 1, gap);
-		d[marker].update(std::format("... {} lines omitted ...", _output_dropped));
-		_output_doc_events->line_count_changed(marker, -gap);
-		_output_doc_events->lines_changed(marker, marker);
-
-		for (auto& line : _diagnostic_lines)
-		{
-			if (line > marker + gap) line -= gap;
-			else if (line >= marker) line = -1;
-		}
-	}
-
-	if (const auto progress = _tools ? _tools->progress() : std::string_view{}; !progress.empty())
-		set_message(std::format("{}: {}", progress, text));
-	else if (!text.empty()) set_message(std::string(text));
-
-	update_status();
-}
-
-void app_state::end_output(const tools::result& result)
-{
-	const auto seconds = static_cast<double>(result.elapsed_ms) / 1000.0;
-	const auto errors = std::ranges::count(result.diagnostics, tools::severity::error, &tools::diagnostic::level);
-	const auto warnings = std::ranges::count(result.diagnostics, tools::severity::warning, &tools::diagnostic::level);
-	std::string summary;
-
-	if (!result.started)
-		summary = std::format("> could not start {}", _pwsh.is_empty() ? std::string_view("pwsh") : _pwsh.str());
-	else if (result.cancelled) summary = std::format("> stopped after {:.1f} s", seconds);
-	else
-		summary = std::format("> exit code {} after {:.1f} s: {}, {}", result.exit_code, seconds,
-		                      counted(errors, "error"), counted(warnings, "warning"));
-
-	if (!result.failed_targets.empty())
-		summary += std::format(", {}", counted(std::ssize(result.failed_targets), "failed target"));
-
-	append_output(summary, false);
-
-	// The status bar keeps what the last run came to, its command named in place of the Output pane's '>'
-	_status_text = std::format("{}: {}", result.name, std::string_view(summary).substr(2));
-}
-
-void app_state::select_output_line(const int line)
-{
-	if (line < 0 || line >= static_cast<int>(_output_doc->size())) return;
-
-	// Looking at a line is a request not to be moved off it
-	_output_follow_tail = false;
-	_output_doc->select(_output_doc->line_selection({0, line}, false));
-
-	if (_output_visible) _output_view->ensure_visible({0, line});
-
-	invalidate(invalid::output_layout);
-}
-
-bool app_state::open_output_line(const int line)
-{
-	if (line < 0 || line >= static_cast<int>(_output_doc->size())) return false;
-
-	std::string text;
-	(*_output_doc)[line].render(text);
-
-	tools::diagnostic d;
-
-	if (!tools::parse_line(text, d) || d.line <= 0)
-	{
-		set_message("This line does not name a place in a file.");
-		return false;
-	}
-
-	// F8 carries on from the diagnostic that was opened
-	if (const auto found = std::ranges::find(_diagnostic_lines, line); found != _diagnostic_lines.end())
-		_diagnostic_index = static_cast<int>(found - _diagnostic_lines.begin());
-
-	if (!open_diagnostic(d, std::format("{}{}", d.code.empty() ? std::string{} : d.code + " ", d.text)))
-	{
-		set_message(std::format("'{}' was not found.", d.file));
-		return false;
-	}
-
-	set_focus(view_focus::text);
-	return true;
-}
-
-//
 // C++ navigation
 //
 
 bool app_state::is_indexable_source(const std::string_view path)
 {
-	static const std::set<std::string_view, core::iless> extensions = {
-		".h", ".hpp", ".hh", ".hxx", ".inl", ".c", ".cpp", ".cc", ".cxx", ".ixx",
-	};
-
-	const auto dot = path.find_last_of("./\\");
-	return dot != std::string_view::npos && path[dot] == '.' && extensions.contains(path.substr(dot));
+	return code::language_of(path) != code::source_lang::none;
 }
 
 static void collect_source_paths(const index_item_ptr& item, std::vector<core::file_path>& out)
@@ -2612,43 +2413,48 @@ void app_state::rebuild_cpp_index()
 	if (paths.empty())
 	{
 		_cpp_index.reset();
+		_reverse_index.reset();
+		_cpp_index_building = false;
 		return;
 	}
 
-	_executor.background([t = shared_from_this(), generation, paths = std::move(paths)]
+	_cpp_index_building = true;
+
+	// What the worker hands back: the C/C++ index, the compressed reverse index, '#' catalog, and source mtimes
+	struct built_index
 	{
-		auto built = std::make_shared<cpp::index>();
+		std::shared_ptr<cpp::index> index;
+		idx::reverse_index_ptr reverse;
+		quick_open::symbol_catalog_ptr symbols;
+		std::shared_ptr<const source_times> times;
+	};
+
+	auto build = [paths = std::move(paths)]
+	{
 		// Each source's time as it was read, so a change on disk since is known for one the index read before it
 		auto times = std::make_shared<source_times>();
-
-		for (const auto& path : paths)
-		{
-			(*times)[path] = platform::file_attributes(path).modified;
-			const auto handle = platform::open_file(path, platform::file_open_mode::read);
-			if (!handle || handle->size() > max_indexed_source_size) continue;
-
-			std::string source;
-			iterate_file_lines(handle, [&source](const std::string& line, int)
-			{
-				source += line;
-				source += '\n';
-			});
-
-			if (source.size() <= max_indexed_source_size) built->update_file(built->add_file(path.str()), source);
-		}
+		auto res = cpp::index::build_parallel(paths, max_indexed_source_size, times.get(), true);
 
 		// '#' reads a copy taken now, while the worker still holds the only reference to the index
-		auto symbols = quick_open::make_symbol_catalog(*built);
-
-		t->_executor.foreground([t, built, symbols = std::move(symbols), times = std::move(times), generation]
-		{
-			if (generation != t->_cpp_index_generation) return;
-			t->_cpp_index = built;
-			t->_symbols = symbols;
-			t->_source_times = times;
-			t->_goto_word.clear();
-			t->reindex_open_documents();
-		});
+		auto symbols = quick_open::make_symbol_catalog(*res.cpp);
+		return built_index{std::move(res.cpp), std::move(res.reverse), std::move(symbols), std::move(times)};
+	};
+	in_background(std::move(build), [this, generation](built_index made)
+	{
+		if (generation != _cpp_index_generation) return;
+		_cpp_index_building = false;
+		_cpp_index = std::move(made.index);
+		_reverse_index = std::move(made.reverse);
+		_symbols = std::move(made.symbols);
+		_source_times = std::move(made.times);
+		_goto_word.clear();
+		reindex_open_documents();
+		if (auto* code_view = dynamic_cast<code_edit_view*>(_doc_view.get())) code_view->invalidate_sticky_scope();
+		update_breadcrumbs();
+		invalidate(invalid::explore_model);
+		// Build the Explore quality model quietly for normal-sized repos so Sidebar & Status Bar Health badges populate.
+		if (!_latest_explore_model && !_explore_building && _source_times && _source_times->size() <= 4000)
+			rebuild_explore_model();
 	});
 }
 
@@ -2681,10 +2487,14 @@ bool app_state::can_navigate_cpp() const
 app_state::caret_name app_state::name_at_caret() const
 {
 	const auto d = doc();
+	return d ? name_at(d->cursor_pos()) : caret_name{};
+}
+
+app_state::caret_name app_state::name_at(const text_location& pos) const
+{
+	const auto d = doc();
 
 	if (!d || d->size() == 0) return {};
-
-	const auto pos = d->cursor_pos();
 
 	if (pos.y < 0 || pos.y >= static_cast<int>(d->size())) return {};
 
@@ -2738,10 +2548,20 @@ std::vector<cpp::symbol> app_state::rank_candidates(std::vector<cpp::symbol> fou
 	const auto item = active_item();
 	const auto path = preferred_file.is_empty() && item ? item->path : preferred_file;
 	const auto current_file = _cpp_index ? _cpp_index->find_file(path.str()) : 0;
+	const auto current_lang = code::language_of(path.str());
+	const auto current_repo = workspace::repository_of(_repos, path);
 
 	const auto score = [&](const cpp::symbol& s)
 	{
 		auto value = 0;
+
+		if (current_lang != code::source_lang::none && _cpp_index && _cpp_index->file_language(s.file) == current_lang)
+			value += 16;
+
+		if (current_repo >= 0 && _cpp_index &&
+		    workspace::contains(_repos[static_cast<size_t>(current_repo)].path,
+		                        core::file_path{_cpp_index->file_path(s.file)}))
+			value += 6;
 
 		if ((s.flags & cpp::symbol_flag::definition) != 0) value += 8;
 
@@ -2774,9 +2594,85 @@ std::string app_state::describe_symbol(const cpp::symbol& s) const
 	                   std::string(path.name().sv()), s.line + 1);
 }
 
+std::span<const core::file_path> app_state::active_include_dirs() const
+{
+	const auto* repo = target_repository();
+	if (!repo) return {};
+	// The include folders are read once and kept with the repository, as a cache
+	auto& r = const_cast<repository&>(*repo);
+	workspace::load_cmake(r);
+	return r.cmake_project.include_dirs;
+}
+
+bool app_state::try_open_include_at_caret()
+{
+	const auto d = doc();
+	const auto item = active_item();
+	if (!d || !item || d->empty()) return false;
+	const auto pos = d->cursor_pos();
+	if (pos.y < 0 || pos.y >= static_cast<int>(d->size())) return false;
+
+	std::string line;
+	(*d)[pos.y].render(line);
+	const auto inc = cmake::parse_include_directive(line);
+	if (!inc) return false;
+
+	const auto resolved = cmake::resolve_include_path(item->path, inc->name, inc->angled, active_include_dirs());
+	if (resolved.is_empty())
+	{
+		set_message(std::format("Include '{}' was not found in project or compile_commands.json.", inc->name));
+		return true;
+	}
+	record_location();
+	open_location(resolved, 0, 0);
+	set_message(std::format("Opened include {}", resolved.name().sv()));
+	return true;
+}
+
+bool app_state::index_included_external_headers(const core::file_path& source_path, const std::string_view text)
+{
+	if (!_cpp_index) return false;
+	const auto inc_dirs = active_include_dirs();
+	if (inc_dirs.empty()) return false;
+
+	bool indexed_any = false;
+	size_t pos = 0;
+	while (pos < text.size())
+	{
+		auto end = text.find('\n', pos);
+		if (end == std::string_view::npos) end = text.size();
+		const auto line = text.substr(pos, end - pos);
+		pos = end + 1;
+
+		const auto inc = cmake::parse_include_directive(line);
+		if (!inc) continue;
+		const auto resolved = cmake::resolve_include_path(source_path, inc->name, inc->angled, inc_dirs);
+		if (resolved.is_empty() || _indexed_external_headers.contains(resolved.str())) continue;
+		if (_cpp_index->find_file(resolved.str()) != 0) continue;
+
+		_indexed_external_headers.insert(resolved.str());
+		const auto handle = platform::open_file(resolved, platform::file_open_mode::read);
+		if (!handle || handle->size() > max_indexed_source_size) continue;
+		std::string header_src;
+		iterate_file_lines(handle, [&header_src](const std::string& l, int)
+		{
+			header_src += l;
+			header_src += '\n';
+		});
+		if (header_src.size() <= max_indexed_source_size)
+		{
+			_cpp_index->update_file(_cpp_index->add_file(resolved.str()), header_src);
+			indexed_any = true;
+		}
+	}
+	return indexed_any;
+}
+
 void app_state::go_to_definition()
 {
 	if (!can_navigate_cpp()) return;
+
+	if (try_open_include_at_caret()) return;
 
 	if (!_cpp_index)
 	{
@@ -2803,7 +2699,14 @@ void app_state::go_to_definition()
 	}
 	reindex_open_documents();
 	const auto spelled = name.qualifier.empty() ? word : std::format("{}::{}", name.qualifier, word);
-	const auto found = rank_candidates(filter_candidates(_cpp_index->find(word), name), _goto_origin);
+	auto found = rank_candidates(filter_candidates(_cpp_index->find(word), name), _goto_origin);
+
+	// If not found in the open folder, lazily index #included external headers from compile_commands.json
+	if (found.empty() && !active_include_dirs().empty() && doc())
+	{
+		if (index_included_external_headers(active_item()->path, doc()->str()))
+			found = rank_candidates(filter_candidates(_cpp_index->find(word), name), _goto_origin);
+	}
 
 	if (found.empty())
 	{
@@ -2815,7 +2718,13 @@ void app_state::go_to_definition()
 	}
 
 	_goto_word = word;
-	const auto which = _goto_next % found.size();
+	go_to_candidate(found, _goto_next % found.size(), word);
+}
+
+void app_state::go_to_candidate(const std::vector<cpp::symbol>& found, const size_t which, const std::string& word)
+{
+	if (which >= found.size()) return;
+	_goto_word = word;
 	_goto_next = which + 1;
 	const auto& target = found[which];
 	_goto_destination = {core::file_path{_cpp_index->file_path(target.file)}, static_cast<int>(target.line),
@@ -2829,11 +2738,147 @@ void app_state::go_to_definition()
 		const auto* def = get_commands().find(command_id::nav_go_to_definition);
 		const auto next = def && !def->command->accelerators.empty()
 		                      ? std::format("press {} for the next",
-		                                    dde::format_accelerator(def->command->accelerators.front()))
+		                                    rethinkify::format_accelerator(def->command->accelerators.front()))
 		                      : std::string("Go to Definition again for the next");
 		message = std::format("{} of {}: {} \xE2\x80\x94 {}", which + 1, found.size(), message, next);
 	}
 	go_to_symbol(found[which], std::move(message));
+}
+
+void app_state::set_navigating(const bool on)
+{
+	_navigating = on;
+	_link_answer = {};
+	if (auto* code_view = dynamic_cast<code_edit_view*>(_doc_view.get())) code_view->navigating(on);
+	set_message(on ? std::string("Navigating: a name that leads somewhere is a link to click; Edit changes the text.")
+	               : std::string("Editing: Navigate makes the names links again."));
+	refresh_bar_states();
+	invalidate(invalid::doc);
+}
+
+std::optional<ui::text_selection> app_state::link_at(const text_location& at)
+{
+	const auto item = active_item();
+	const auto& d = doc();
+	if (!_navigating || !_cpp_index || !item || item->is_folder || !d || at.y < 0 ||
+	    at.y >= static_cast<int>(d->size()) || !is_indexable_source(item->path.str()))
+		return {};
+
+	// The pointer asks as it moves: the line and word last asked about answer again until the text or index changes
+	auto& last = _link_answer;
+	if (last.doc == d.get() && last.content == _content_generation && last.index == _cpp_index_generation &&
+	    last.range.start.y == at.y && at.x >= last.range.start.x && at.x < last.range.end.x)
+		return last.link ? std::optional(last.range) : std::nullopt;
+
+	std::string line;
+	(*d)[at.y].render(line);
+	last = {d.get(), _content_generation, _cpp_index_generation, {}, false};
+
+	// An include's name leads to the file it names
+	if (const auto inc = cmake::parse_include_directive(line))
+	{
+		const auto start = static_cast<int>(line.find(inc->name));
+		if (start >= 0)
+		{
+			last.range = ui::text_selection(start, at.y, start + static_cast<int>(inc->name.size()), at.y);
+			last.link = !cmake::resolve_include_path(item->path, inc->name, inc->angled, active_include_dirs())
+			                 .is_empty();
+			if (at.x >= start && at.x < last.range.end.x) return last.link ? std::optional(last.range) : std::nullopt;
+		}
+	}
+
+	const auto word = d->word_selection(at, false);
+	if (word.start.y != word.end.y || word.end.x <= word.start.x || word.end.x > static_cast<int>(line.size()))
+	{
+		last.range = ui::text_selection(at.x, at.y, at.x + 1, at.y);
+		return {};
+	}
+	last.range = word;
+	const auto first = static_cast<unsigned char>(line[static_cast<size_t>(word.start.x)]);
+	const auto is_name = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_' ||
+	                     first >= 0x80;
+	if (!is_name) return {};
+	const auto text = std::string_view(line).substr(static_cast<size_t>(word.start.x),
+	                                                static_cast<size_t>(word.end.x - word.start.x));
+	last.link = !_cpp_index->find(text).empty();
+	return last.link ? std::optional(last.range) : std::nullopt;
+}
+
+void app_state::follow_link(const text_location& at)
+{
+	const auto item = active_item();
+	const auto d = doc();
+	if (!_cpp_index || !item || item->is_folder || !d || at.y < 0 || at.y >= static_cast<int>(d->size())) return;
+
+	// An include opens the file it names
+	std::string line;
+	(*d)[at.y].render(line);
+	if (const auto inc = cmake::parse_include_directive(line))
+	{
+		const auto start = static_cast<int>(line.find(inc->name));
+		if (start >= 0 && at.x >= start && at.x <= start + static_cast<int>(inc->name.size()))
+		{
+			d->select(text_selection(at, at));
+			(void)try_open_include_at_caret();
+			return;
+		}
+	}
+
+	const auto name = name_at(at);
+	if (name.word.empty()) return;
+	reindex_open_documents();
+	auto found = rank_candidates(filter_candidates(_cpp_index->find(name.word), name));
+	if (found.empty() && !active_include_dirs().empty() && index_included_external_headers(item->path, d->str()))
+		found = rank_candidates(filter_candidates(_cpp_index->find(name.word), name));
+	if (found.empty())
+	{
+		set_message(std::format("No declaration of '{}' in this folder.", name.word));
+		return;
+	}
+
+	// Pressed where the name is declared: to its other declaration - a definition's declaration, a declaration's
+	// definition - or where it is used, where it has none
+	const auto here_file = _cpp_index->find_file(item->path.str());
+	const auto is_here = [&](const cpp::symbol& s)
+	{
+		return s.file == here_file && static_cast<int>(s.line) == at.y;
+	};
+	const auto here = std::ranges::find_if(found, is_here);
+	_goto_origin = item->path;
+	if (here == found.end())
+	{
+		go_to_candidate(found, 0, name.word);
+		return;
+	}
+	const auto defined_here = (here->flags & cpp::symbol_flag::definition) != 0;
+	const auto other = std::ranges::find_if(found, [&](const cpp::symbol& s)
+	{ return !is_here(s) && ((s.flags & cpp::symbol_flag::definition) != 0) != defined_here; });
+	if (other != found.end())
+	{
+		go_to_candidate(found, static_cast<size_t>(other - found.begin()), name.word);
+		return;
+	}
+	find_references_for(name.word);
+}
+
+void app_state::go_to_counterpart_at(const text_location& at, const bool declaration)
+{
+	const auto item = active_item();
+	if (!_cpp_index || !item) return;
+	const auto name = name_at(at);
+	if (name.word.empty()) return;
+	reindex_open_documents();
+	const auto found = rank_candidates(filter_candidates(_cpp_index->find(name.word), name));
+	const auto wanted = std::ranges::find_if(found, [declaration](const cpp::symbol& s)
+	{ return ((s.flags & cpp::symbol_flag::definition) != 0) != declaration; });
+	if (wanted == found.end())
+	{
+		set_message(std::format("'{}' has no {} in this folder.", name.word,
+		                        declaration ? "declaration apart from its definition" : "definition"));
+		return;
+	}
+	_goto_origin = item->path;
+	go_to_candidate(found, static_cast<size_t>(wanted - found.begin()), name.word);
 }
 
 void app_state::go_to_symbol(const cpp::symbol& s, std::string message)
@@ -2846,14 +2891,16 @@ void app_state::go_to_symbol(const cpp::symbol& s, std::string message)
 
 	if (const auto item = find_item_recursively(root_item(), path))
 		open_path_and_select(item, static_cast<int>(s.line), static_cast<int>(s.column), length, std::move(message));
-	else if (platform::exists(path)) load_doc(path);
+	else if (platform::exists(path))
+		open_path_and_select(item_in_browser(path), static_cast<int>(s.line), static_cast<int>(s.column), length,
+		                     std::move(message));
 }
 
 std::vector<std::string> app_state::counterpart_names(const std::string_view name)
 {
 	const auto dot = name.find_last_of('.');
 
-	if (dot == std::string_view::npos || !is_indexable_source(name)) return {};
+	if (dot == std::string_view::npos || code::language_of(name) != code::source_lang::cpp) return {};
 
 	const auto stem = std::string(name.substr(0, dot));
 	const auto extension = name.substr(dot);
@@ -2919,15 +2966,81 @@ void app_state::switch_header_source()
 
 void app_state::record_location()
 {
-	const auto item = active_item();
+	const auto here = current_location();
+	if (here.path.is_empty()) return;
 
-	if (!item || item->path.is_empty()) return;
-
-	const auto pos = doc() ? doc()->cursor_pos() : text_location{};
-	_back.push_back({item->path, pos.y, pos.x});
+	// Remembered twice without going anywhere between is one place
+	const auto same = !_back.empty() && _back.back().path == here.path && _back.back().changes == here.changes &&
+	                  _back.back().line == here.line && _back.back().panel == here.panel;
+	if (same) _back.back() = here;
+	else _back.push_back(here);
 	_forward.clear();
 
 	if (_back.size() > max_history) _back.erase(_back.begin());
+}
+
+app_state::visited_location app_state::current_location() const
+{
+	const auto item = _changes_shown && _changes_item ? _changes_item : active_item();
+	if (!item || item->is_folder || item->path.is_empty()) return {};
+
+	visited_location here{item->path};
+	if (_changes_shown && _diff_view)
+	{
+		here.changes = true;
+		here.line = std::max(0, _diff_view->line_in_view());
+	}
+	else if (const auto& d = doc())
+	{
+		const auto pos = d->cursor_pos();
+		here.line = pos.y;
+		here.column = pos.x;
+	}
+	here.panel = is_search(get_mode()) ? sidebar_panel_kind::search
+	             : _changes_panel      ? sidebar_panel_kind::review
+	                                   : sidebar_panel_kind::files;
+	here.finding = _chosen_finding.path == item->path ? _chosen_finding.line : -1;
+	return here;
+}
+
+void app_state::go_to_location(const visited_location& place)
+{
+	const auto item = find_item_recursively(root_item(), place.path);
+	if (!item) return;
+
+	// The sidebar as it was, so what was chosen in it shows chosen again
+	const auto panel = is_search(get_mode()) ? sidebar_panel_kind::search
+	                   : _changes_panel      ? sidebar_panel_kind::review
+	                                         : sidebar_panel_kind::files;
+	if (place.panel != panel)
+	{
+		if (place.panel == sidebar_panel_kind::review) set_changes_panel(true);
+		else if (place.panel == sidebar_panel_kind::search)
+		{
+			if (_changes_panel) set_changes_panel(false);
+			if (!is_search(get_mode())) set_mode(with_search(get_mode(), true));
+		}
+		else
+		{
+			if (is_search(get_mode())) set_mode(with_search(get_mode(), false));
+			if (_changes_panel) set_changes_panel(false);
+		}
+	}
+
+	_chosen_finding = place.finding >= 0 ? chosen_finding{place.path, place.finding} : chosen_finding{};
+	if (_changes_view)
+	{
+		if (place.finding >= 0) _changes_view->select_finding(place.path, place.finding);
+		else _changes_view->select_path(place.path);
+	}
+	if (place.changes && shows_changes_of(item))
+	{
+		show_changes(item);
+		if (_diff_view) _diff_view->reveal_line(place.path, place.line);
+		return;
+	}
+	set_focus(view_focus::text);
+	open_path_and_select(item, place.line, place.column, 0);
 }
 
 void app_state::go_back()
@@ -2944,20 +3057,10 @@ void app_state::go_back()
 		return;
 	}
 
-	if (const auto item = active_item(); item && !item->path.is_empty())
-	{
-		const auto pos = doc() ? doc()->cursor_pos() : text_location{};
-		_forward.push_back({item->path, pos.y, pos.x});
-	}
-
+	if (const auto here = current_location(); !here.path.is_empty()) _forward.push_back(here);
 	const auto entry = _back.back();
 	_back.pop_back();
-
-	if (const auto item = find_item_recursively(root_item(), entry.path))
-	{
-		set_focus(view_focus::text);
-		open_path_and_select(item, entry.line, entry.column, 0);
-	}
+	go_to_location(entry);
 }
 
 void app_state::go_forward()
@@ -2974,130 +3077,10 @@ void app_state::go_forward()
 		return;
 	}
 
-	if (const auto item = active_item(); item && !item->path.is_empty())
-	{
-		const auto pos = doc() ? doc()->cursor_pos() : text_location{};
-		_back.push_back({item->path, pos.y, pos.x});
-	}
-
+	if (const auto here = current_location(); !here.path.is_empty()) _back.push_back(here);
 	const auto entry = _forward.back();
 	_forward.pop_back();
-
-	if (const auto item = find_item_recursively(root_item(), entry.path))
-	{
-		set_focus(view_focus::text);
-		open_path_and_select(item, entry.line, entry.column, 0);
-	}
-}
-
-std::vector<ui::command_ptr> app_state::build_dd_menu()
-{
-	using cid = command_id;
-	std::vector<ui::command_ptr> items;
-	const auto available = [this]
-	{
-		return dd_available();
-	};
-	auto disabled = [&](const std::string_view text)
-	{
-		return make_ui_command(text, {}, false);
-	};
-	// Says why everything below is greyed out, or that dd.psd1 is still being read
-	const auto unavailable = dd_unavailable_reason();
-	if (!unavailable.empty()) items.push_back(disabled(std::format("({})", unavailable)));
-	else if (_dd_reading) items.push_back(disabled("(Reading dd.psd1...)"));
-	else if (!_dd.manifest) items.push_back(disabled("(dd.psd1 was not read: dd's own commands only)"));
-	if (_repos.size() > 1) items.push_back(command_menu_item(cid::dd_choose_repository));
-	if (!items.empty()) items.push_back(make_ui_separator());
-	items.push_back(command_menu_item(cid::dd_build));
-	items.push_back(command_menu_item(cid::dd_test));
-	items.push_back(command_menu_item(cid::dd_run));
-	auto submenu = [](std::string_view text, std::vector<ui::command_ptr> children)
-	{
-		auto command = make_ui_command(text);
-		command->menu = [children = std::move(children)]
-		{
-			return children;
-		};
-		return command;
-	};
-	if (const auto targets = _dd.runnable_targets(); targets.size() > 1)
-	{
-		std::vector<ui::command_ptr> run;
-		for (const auto& id : targets)
-		{
-			auto target = make_ui_command(ui::escape_mnemonic(id), [this, id]
-			{
-				if (!tools_busy()) run_dd({"run", id});
-			}, available() && !tools_busy());
-			if (!target->enable) target->disabled_reason = disabled_reason(cid::dd_run);
-			run.push_back(std::move(target));
-		}
-		items.push_back(submenu("Run &Target", std::move(run)));
-	}
-	items.push_back(command_menu_item(cid::dd_stop));
-	items.push_back(make_ui_separator());
-	items.push_back(
-		submenu("&Configuration", {command_menu_item(cid::dd_config_debug), command_menu_item(cid::dd_config_release),
-	                               command_menu_item(cid::dd_config_both)}));
-	std::vector<ui::command_ptr> labels;
-	labels.push_back(make_ui_command("&All", [this] { _dd_label.clear(); }, available()));
-	for (const auto& label : _dd.test_labels())
-	{
-		auto self = std::make_shared<std::weak_ptr<ui::command>>();
-		auto item = make_ui_command(ui::escape_mnemonic(label), [this, label, self]
-		{
-			_dd_label = label;
-			if (const auto command = self->lock()) command->checked = true;
-		}, available());
-		*self = item;
-		item->checked = _dd_label == label;
-		item->checkable = true;
-		labels.push_back(std::move(item));
-	}
-	items.push_back(submenu("Test &Label", std::move(labels)));
-	items.push_back(make_ui_separator());
-	// dde never asks for a parameter's value, so a command that needs one says so and waits
-	std::vector<ui::command_ptr> project_commands;
-	for (const auto& c : _dd.commands)
-	{
-		auto text = ui::escape_mnemonic(c.name);
-		if (!c.on_host) text += " (not on this host)";
-		else if (const auto needs = c.needs(); !needs.empty())
-			text += std::format(" (needs {})", join(needs, [](const std::string& value) { return value; }, ", "));
-		else if (c.writes) text += "...";
-		project_commands.push_back(
-			make_ui_command(std::move(text), [this, c] { run_project_command(c); }, c.runnable() && dd_available()));
-	}
-	if (project_commands.empty()) project_commands.push_back(disabled("(None in dd.psd1)"));
-	items.push_back(submenu("&Project Commands", std::move(project_commands)));
-	items.push_back(make_ui_separator());
-	// Next and Previous Diagnostic are Go's, and Build, Test, Run and Stop are above
-	for (const auto id : {cid::dd_format, cid::dd_clean, cid::dd_doctor, cid::dd_targets, cid::dd_dependencies,
-	                      cid::dd_refresh})
-	{
-		items.push_back(command_menu_item(id));
-		if (id == cid::dd_dependencies) items.push_back(make_ui_separator());
-	}
-
-	// The first line says why dd's commands are dimmed, so none says it again as a menu brings it up to date
-	const auto quiet = [&unavailable](const auto& self, const std::vector<ui::command_ptr>& commands) -> void
-	{
-		for (const auto& command : commands)
-		{
-			if (!command) continue;
-			if (command->update)
-				command->update = [unavailable, update = std::move(command->update)](ui::command& c)
-				{
-					update(c);
-					if (c.disabled_reason == unavailable) c.disabled_reason.clear();
-				};
-			if (command->disabled_reason == unavailable) command->disabled_reason.clear();
-			if (command->menu) self(self, command->menu());
-		}
-	};
-	if (!unavailable.empty()) quiet(quiet, items);
-	return items;
+	go_to_location(entry);
 }
 
 // About and test output are generated, not authored: read-only and never dirty
@@ -3178,28 +3161,33 @@ void app_state::on_idle()
 	}
 	if (invalids & invalid::files_populate) _files_view->populate();
 	if (invalids & invalid::search_populate) _search_view->populate();
+	if (invalids & invalid::review_model) request_review();
+	if (invalids & invalid::projects) detect_projects();
+	if (invalids & invalid::changes_populate) populate_changes_panel();
+	if (invalids & invalid::sidebar_overview) refresh_sidebar_overview();
+	if ((invalids & invalid::explore_model) && (_explore_shown || _sidebar_overview_visible)) rebuild_explore_model();
 	if (invalids & invalid::files_layout) _files_view->layout_list();
 	if (invalids & invalid::search_layout) _search_view->layout_list();
-	if (invalids & invalid::output_layout)
+	// Keep Navigation Address Bar symbol crumb and Status Bar Ln/Col synced cleanly when the caret moves.
+	if (!_explore_shown && !_changes_shown && doc())
 	{
-		// Hidden, it keeps its lines and lays them out once shown, rather than at every line
-		if (_output_view && _output_visible)
+		const auto pos = doc()->cursor_pos();
+		if (pos.y != _last_caret_line || pos.x != _last_caret_col)
 		{
-			_output_view->layout();
-			_output_view->recalc_vert_scrollbar();
-			// Only now does the view know how tall the new output is
-			if (std::exchange(_output_follow_tail, false))
-			{
-				_output_view->scroll_to_end();
-				_output_view->recalc_vert_scrollbar();
-			}
+			_last_caret_line = pos.y;
+			_last_caret_col = pos.x;
+			const auto sym = active_symbol_at_caret();
+			if (sym != _last_crumb_symbol) update_breadcrumbs();
+			refresh_bar_states();
 		}
 	}
-	if (invalids) refresh_bar_states();
+	if (invalids)
+	{
+		sync_sidebar_nav();
+		refresh_bar_states();
+	}
 	if (invalids && _frame) _frame->invalidate();
 }
-
-static std::shared_ptr<app_state> g_main_app;
 
 namespace
 {
@@ -3259,81 +3247,6 @@ namespace
 		}
 		return out;
 	}
-
-	int run_dd_diagnostics(const std::string_view folder)
-	{
-		const auto root = folder.empty() ? core::file_path{platform::current_directory().text().sv()}
-		                                 : core::file_path{folder};
-		platform::write_stdout(std::format("Folder: {}\n", root.str()));
-		if (!platform::exists(core::folder_path{root.str()}.combine_file("dd.ps1")))
-		{
-			platform::write_stdout("There is no dd.ps1 here, so the dd menu is disabled.\n");
-			return 1;
-		}
-		if (!platform::exists(core::folder_path{root.str()}.combine(".dd").combine_file("core.ps1")))
-		{
-			platform::write_stdout("dd.ps1 here is the project's own script, not dd: there is no .dd beside it, so the "
-			                       "dd menu is disabled.\n");
-			return 1;
-		}
-		const auto pwsh = platform::find_executable("pwsh");
-		if (pwsh.is_empty())
-		{
-			platform::write_stdout("pwsh was not found on PATH; dd needs PowerShell 7.4 or later.\n");
-			return 1;
-		}
-		platform::write_stdout(std::format("pwsh: {}\n", pwsh.str()));
-		if (!platform::exists(core::folder_path{root.str()}.combine_file("dd.psd1")))
-		{
-			platform::write_stdout("There is no dd.psd1 here, so the menu offers dd's own verbs only.\n");
-			return 1;
-		}
-		tools::runner runner;
-		std::optional<tools::result> read;
-		runner.on_finished = [&](const tools::result& result)
-		{
-			read = result;
-		};
-		runner.queue(dd::manifest_probe(pwsh, root));
-		const auto deadline = core::now() + 60.0;
-		while (!read && core::now() < deadline) platform::pump_ui_tasks(std::chrono::milliseconds{100});
-		if (!read)
-		{
-			platform::write_stdout("Timed out reading dd.psd1.\n");
-			return 1;
-		}
-		const auto project = dd::parse_manifest(stdout_of(*read));
-		if (!project.manifest)
-		{
-			platform::write_stdout(
-				std::format("dd.psd1 could not be read (exit code {}), so the menu offers dd's own verbs only.\n",
-			                read->exit_code));
-			for (const auto& line : read->output) platform::write_stdout(std::format("  {}\n", line.text));
-			return 1;
-		}
-		platform::write_stdout(std::format("Project: {}, default target {}\n", project.name,
-		                                   project.default_target.empty() ? "(none)" : project.default_target));
-		platform::write_stdout("Targets:\n");
-		for (const auto& target : project.targets)
-			platform::write_stdout(std::format("  {} ({}){}{}\n", target.id, target.kind,
-			                                   target.test_label.empty() ? "" : ", test label " + target.test_label,
-			                                   target.on_host ? "" : ", not for this host"));
-		platform::write_stdout(std::format("Test labels: {}\n", join(project.test_labels(), [](const std::string& value)
-		{ return value; }, ", ")));
-		platform::write_stdout(project.can_run() ? std::format("Run: dd run {}\n", project.run_target())
-		                                         : "Run: nothing here can be run\n");
-		platform::write_stdout(std::format("Commands:{}\n", project.commands.empty() ? " (none)" : ""));
-		for (const auto& command : project.commands)
-		{
-			auto state = std::string(command.writes ? "write" : "read");
-			if (command.supports_dry_run) state += ", dry run";
-			if (!command.on_host) state += ", not on this host";
-			if (const auto needs = command.needs(); !needs.empty())
-				state += ", needs " + join(needs, [](const std::string& value) { return value; }, ", ");
-			platform::write_stdout(std::format("  {} ({}): {}\n", command.name, state, command.description));
-		}
-		return 0;
-	}
 }
 
 // Handles the non-GUI command-line modes; also reports any file argument to open.
@@ -3344,15 +3257,25 @@ bool app_state::parse_command_line(const std::string_view command_line)
 	_console_mode = false;
 	// An agent's session, or a single call of one of its tools, which the console answers
 	_agent = ui::agent_host::from_command_line(*this, command_line);
+	if (_agent) add_agent_tools(*_agent);
 	if (_agent && _agent->is_console()) return true;
 	for (const auto& param : command_line_words(command_line))
 	{
 		if (core::icmp(param, "/test") == 0 || core::icmp(param, "--test") == 0) _console_mode = true;
-		else if (core::icmp(param, "/dd") == 0 || core::icmp(param, "--dd") == 0) _console_mode = true;
+		else if (core::icmp(param, "/projects") == 0 || core::icmp(param, "--projects") == 0) _console_mode = true;
 		else if (core::icmp(param, "/index") == 0 || core::icmp(param, "--index") == 0) _console_mode = true;
-		else if (param.starts_with("/dd:") || param.starts_with("--dd:") || param.starts_with("/spell:") ||
-		         param.starts_with("--spell:") || param.starts_with("/index:") || param.starts_with("--index:"))
+		else if (core::icmp(param, "/audit") == 0 || core::icmp(param, "--audit") == 0 ||
+		         core::icmp(param, "/audit-json") == 0 || core::icmp(param, "--audit-json") == 0)
 			_console_mode = true;
+		else if (param.starts_with("/projects:") || param.starts_with("--projects:") || param.starts_with("/spell:") ||
+		         param.starts_with("--spell:") || param.starts_with("/index:") || param.starts_with("--index:") ||
+		         param.starts_with("/audit:") || param.starts_with("--audit:") || param.starts_with("/audit-json:") ||
+		         param.starts_with("--audit-json:"))
+			_console_mode = true;
+		// How many commits /audit reads in each repository, and from what date
+		else if (param.starts_with("/commits:") || param.starts_with("--commits:") || param.starts_with("/since:") ||
+		         param.starts_with("--since:"))
+			continue;
 		// A leading slash is a switch on Windows, and the root of a path everywhere else
 		else if (!param.starts_with('-') && (!param.starts_with('/') || !core::windows_path_semantics))
 			_command_line_file = command_line_path(param);
@@ -3363,15 +3286,33 @@ bool app_state::parse_command_line(const std::string_view command_line)
 int app_state::run_console_mode()
 {
 	if (_agent && _agent->is_console()) return _agent->run_tool_once();
+	size_t commits = 30;
+	std::string since;
 	for (const auto& param : command_line_words(_command_line))
 	{
+		if (param.starts_with("/commits:") || param.starts_with("--commits:"))
+			if (const auto n = core::to_int(std::string_view(param).substr(param.find(':') + 1)); n > 0)
+				commits = static_cast<size_t>(n);
+		if (param.starts_with("/since:") || param.starts_with("--since:")) since = param.substr(param.find(':') + 1);
+	}
+	for (const auto& param : command_line_words(_command_line))
+	{
+		const auto audit = param.starts_with("/audit") || param.starts_with("--audit");
+		if (audit)
+		{
+			const auto json = param.find("audit-json") != std::string::npos;
+			const auto colon = param.find(':');
+			return print_review_audit(colon == std::string::npos ? std::string_view{}
+			                                                     : std::string_view(param).substr(colon + 1),
+			                          commits, since, json);
+		}
 		if (core::icmp(param, "/test") == 0 || core::icmp(param, "--test") == 0)
 		{
 			const auto result = run_all_tests_result();
 			platform::write_stdout(result.output);
 			return result.fail_count == 0 ? 0 : 1;
 		}
-		if (core::icmp(param, "/dd") == 0 || core::icmp(param, "--dd") == 0) return run_dd_diagnostics({});
+		if (core::icmp(param, "/projects") == 0 || core::icmp(param, "--projects") == 0) return print_projects({});
 		if (core::icmp(param, "/index") == 0 || core::icmp(param, "--index") == 0) return quick_open::run_benchmark({});
 		if (param.starts_with("/index:") || param.starts_with("--index:"))
 			return quick_open::run_benchmark(std::string_view(param).substr(param.find(':') + 1));
@@ -3381,16 +3322,13 @@ int app_state::run_console_mode()
 			platform::write_stdout(spell_check_diagnostics(std::string_view(param).substr(colon + 1)));
 			return 0;
 		}
-		if (param.starts_with("/dd:") || param.starts_with("--dd:"))
-		{
-			const auto colon = param.find(':');
-			return run_dd_diagnostics(std::string_view(param).substr(colon + 1));
-		}
+		if (param.starts_with("/projects:") || param.starts_with("--projects:"))
+			return print_projects(std::string_view(param).substr(param.find(':') + 1));
 	}
 	return _console_exit_code;
 }
 
-// dde.ini lives beside the executable, or in the temp folder where that cannot be written: the process's one settings
+// rethinkify.ini lives beside the executable, or in the temp folder where that cannot be written: the process's one settings
 // store, which load_settings is given, and libdesktop keeps the window's place and its crash guard in it too
 bool app_state::pre_init()
 {
@@ -3408,8 +3346,13 @@ bool app_state::load_settings(const platform::setting_file_ptr& store)
 	{
 		return _settings->get(section, name, std::string{});
 	};
-	const auto folder = core::file_path{text("Recent", "Folder")};
-	const auto document = core::file_path{text("Recent", "Document")};
+	// Text edited by hand, or written on another system, may name no path, which is taken as none
+	const auto path = [&text](const std::string_view section, const std::string_view name)
+	{
+		return core::file_path::parse(text(section, name)).value_or(core::file_path{});
+	};
+	const auto folder = path("Recent", "Folder");
+	const auto document = path("Recent", "Document");
 	if (platform::is_directory(folder)) _startup_folder = folder;
 	if (!document.is_empty() && platform::exists(document)) _startup_document = document;
 	std::vector<recent_root_entry> recent;
@@ -3417,27 +3360,40 @@ bool app_state::load_settings(const platform::setting_file_ptr& store)
 	for (size_t i = 0; i < max_recent_root_folders; ++i)
 	{
 		// Kept even when currently unreachable, so an offline drive is not forgotten
-		recent.push_back({core::file_path{text("RecentFolders", recent_root_folder_config_key(i))},
-		                  core::file_path{text("RecentFolders", recent_root_document_config_key(i))}});
+		recent.push_back({path("RecentFolders", recent_root_folder_config_key(i)),
+		                  path("RecentFolders", recent_root_document_config_key(i))});
 	}
 	restore_recent_root_folders(recent);
 	for (size_t i = 0; i < saved_recent_files; ++i)
-		if (const auto file = text("RecentFiles", std::format("File{}", i + 1)); !file.empty())
-			_recent_files.emplace_back(file);
+		if (const auto file = path("RecentFiles", std::format("File{}", i + 1)); !file.is_empty())
+			_recent_files.push_back(file);
 	// Restore font sizes from config
 	if (const auto size = _settings->get<int>("Font", "ListSize")) _styles.list_font_height = std::clamp(*size, 8, 72);
 	if (const auto size = _settings->get<int>("Font", "TextSize")) _styles.text_font_height = std::clamp(*size, 8, 72);
-	if (const auto size = _settings->get<int>("Output", "FontSize"))
-		_styles.output_font_height = std::clamp(*size, 8, 72);
 	// Restore splitter positions from config
 	if (const auto ratio = _settings->get<double>("Splitter", "PanelRatio"))
 		_panel_splitter._ratio = std::clamp(*ratio, split_state::min_ratio, split_state::max_ratio);
-	if (const auto ratio = _settings->get<double>("Output", "SplitterRatio"))
-		_output_splitter._ratio = std::clamp(*ratio, split_state::min_ratio, split_state::max_ratio);
-	if (const auto config = text("dd", "Configuration"); config == "release" || config == "both") _dd_config = config;
+	if (const auto ratio = _settings->get<double>("Splitter", "ReviewRatio"))
+		_review_splitter._ratio = std::clamp(*ratio, split_state::min_ratio, split_state::max_ratio);
+	if (const auto count = _settings->get<int>("Projects", "Count"))
+	{
+		const auto limit = std::clamp(*count, 0, 32);
+		for (int i = 1; i <= limit; ++i)
+		{
+			auto project = text("Projects", std::format("Folder{}", i));
+			auto command = text("Projects", std::format("Run{}", i));
+			if (!project.empty() && !command.empty()) _run_overrides[std::move(project)] = std::move(command);
+		}
+	}
+	_projects_expanded = _settings->get("View", "ProjectsExpanded", true);
+	_check_dependencies_online = _settings->get("Review", "CheckDependenciesOnline", false);
 	_word_wrap = _settings->get("View", "WordWrap", _word_wrap);
+	// A session starts navigating the code the agent wrote, until Edit is chosen
+	_navigating = _settings->get("View", "Navigate", true);
+	if (auto* code_view = dynamic_cast<code_edit_view*>(_doc_view.get())) code_view->navigating(_navigating);
 	_spell_check_mode = parse_spell_check_mode(text("View", "SpellCheck"));
-	_output_visible = _settings->get("Output", "Visible", false);
+	_sidebar_overview_visible = _settings->get("View", "SidebarOverview", true);
+	if (_files_view) _files_view->set_overview_visible(_sidebar_overview_visible);
 	update_styles();
 	return true;
 }
@@ -3457,18 +3413,14 @@ bool app_state::init(const std::string_view)
 	style.can_drop = true;
 	style.hardware_accelerated = !unseen;
 	style.offscreen = unseen;
-	const auto app = std::static_pointer_cast<ui::app>(shared_from_this());
-	const auto host = std::weak_ptr<ui::frame_host>(std::static_pointer_cast<ui::frame_host>(shared_from_this()));
 	// Create the main window, restoring its placement from config
 	const auto placement = _agent ? platform::setting_file_ptr{} : _settings;
-	_frame = ui::create_app_frame(app, placement, host, style);
+	_frame = ui::create_app_frame(*this, placement, *this, style);
 	build_window_content();
 	if (_frame) _frame->layout();
-	// After a command has run - from a key, a menu, a button or an agent - the bars show what it changed
-	ui::on_command_run([weak = weak_from_this()](const ui::command&)
-	{
-		if (const auto self = weak.lock()) self->update_bars();
-	});
+	// After a command has run - from a key, a menu, a button or an agent - the bars show what it changed; the hook is
+	// the process's, so it reaches Rethinkify through its scope
+	ui::on_command_run(_scope.guard([this](const ui::command&) { update_bars(); }));
 	apply_spell_check_mode(doc());
 	// The folder open is watched once there is a window for what changes in it to show in; a test watches nothing
 	watch_folders = [](const std::vector<platform::watched_folder>& folders)
@@ -3495,6 +3447,7 @@ bool app_state::init(const std::string_view)
 	set_focus(view_focus::text);
 	// From here on the session's tiers hold however a command is reached
 	if (_agent) _agent->started();
+	else check_updates(false);
 	return true;
 }
 
@@ -3507,7 +3460,41 @@ core::file_path app_state::startup_root() const
 	                                            : _startup_folder;
 }
 
-// The icons are glyphs of the font dde embeds, and the address box and popups are dark like the panes they sit over
+view_styles::view_styles()
+{
+	const auto& s = palette::current();
+	window_background = s.canvas;
+	tool_background = s.panel;
+	header_background = s.frame;
+	text = s.text;
+	dim_text = s.text_dim;
+	group_text = s.text_dim;
+	line = s.hairline;
+	handle = s.selected;
+	handle_hover = s.thumb;
+	handle_tracking = s.accent;
+	focus_handle = s.accent;
+	row_hover = s.hover;
+	row_selected = s.selected;
+	row_selected_focus = s.selected_focus;
+	current_line = s.current_line;
+}
+
+core::color32 view_styles::style_color(const ui::text_style s) const
+{
+	const auto& colors = palette::current();
+	switch (s)
+	{
+	case ui::text_style::main_wnd_clr:
+	case ui::text_style::normal_bkgnd:
+	case ui::text_style::sel_margin: return colors.canvas;
+	case ui::text_style::tool_wnd_clr: return colors.panel;
+	case ui::text_style::sel_bkgnd: return colors.text_selection;
+	default: return ui::view_theme::style_color(s);
+	}
+}
+
+// The icons are glyphs of the font Rethinkify embeds, and every bar, panel and field is the palette's grey
 void app_state::install_icons()
 {
 	if (const auto font = platform::embedded_resource_data("icons.ttf"); !font.empty())
@@ -3526,10 +3513,26 @@ void app_state::install_icons()
 	                      .more = icon_index::more,
 	                      .search = icon_index::search});
 
-	auto palette = ui::style::colors;
-	palette.edit_background = ui::style::dark_edit_background;
-	palette.edit_text = ui::style::dark_edit_text;
-	ui::style::set_palette(palette);
+	const auto& s = palette::current();
+	auto colors = ui::style::colors;
+	colors.toolbar_background = s.frame;
+	colors.sidebar_background = s.panel;
+	colors.menu_background = s.menu;
+	colors.menu_text = s.text;
+	colors.menu_shortcut_text = s.text_dim;
+	colors.bubble_background = s.menu;
+	colors.group_background = s.hover;
+	colors.button_background = s.hover;
+	colors.edit_background = s.field;
+	colors.edit_text = s.text;
+	colors.view_background = s.canvas;
+	colors.view_text = s.text;
+	colors.view_selected_background = s.selected_focus;
+	colors.dialog_background = s.frame;
+	colors.dialog_text = s.text;
+	colors.dialog_selected_background = s.selected_focus;
+	colors.dialog_selected_text = core::rgba(255, 255, 255);
+	ui::style::set_palette(colors);
 }
 
 void app_state::idle()
@@ -3537,8 +3540,8 @@ void app_state::idle()
 	on_idle();
 }
 
-// The frame ticks only while something waits on time: a search, for typing to pause; and what changed on disk, for its
-// burst of changes to settle.
+// The frame ticks only while something waits on time: a search, for typing to pause; what changed on disk, for its
+// burst of changes to settle; and the review, for git's answers about a burst to arrive.
 void app_state::frame_tick()
 {
 	const auto now = core::now_ms();
@@ -3548,9 +3551,15 @@ void app_state::frame_tick()
 		run_pending_search();
 	}
 	if (disk_changes_pending() && now - _disk_change_ms >= disk_settle_ms) apply_disk_changes();
+	if (_review_due_ms != 0 && now >= _review_due_ms)
+	{
+		_review_due_ms = 0;
+		rebuild_review();
+	}
 
 	if (_search_due_ms != 0) platform::set_frame_delay(search_tick);
 	else if (disk_changes_pending()) platform::set_frame_delay(disk_tick);
+	else if (_review_due_ms != 0) platform::set_frame_delay(disk_tick);
 	else platform::set_frame_delay(std::chrono::milliseconds::zero());
 }
 bool app_state::can_exit()
@@ -3568,10 +3577,14 @@ void app_state::exit()
 	// found it
 	save_config();
 }
-// Release the COM spell checker while COM is still initialised
+// Before COM and the renderer go: the spell checker, then the window's graphics and the window, which must not outlive
+// the renderer.
 void app_state::final_exit()
 {
 	reset_spell_checker();
+	if (_doc_view) _doc_view->dispatch_event({ui::element_event_type::free_graphics_resources, {}});
+	_tooltips.hide();
+	_frame.reset();
 }
 
 bool app_state::text_input(std::string_view)
@@ -3583,15 +3596,14 @@ ui::focus_mode app_state::focus_mode() const
 	return _focus == view_focus::text || _focus == view_focus::address ? ui::focus_mode::text_edit
 	                                                                   : ui::focus_mode::view;
 }
-void app_state::track_menu(const ui::frame_ptr& parent, core::recti bounds,
-                           const std::vector<ui::command_ptr>& commands)
+void app_state::track_menu(ui::frame& parent, const core::recti bounds, const std::vector<ui::command_ptr>& commands)
 {
-	if (parent) parent->track_menu(bounds, commands);
+	parent.track_menu(bounds, commands);
 }
 
 int main(const int argc, char* argv[])
 {
-	core::set_app_name("dde");
-	auto app = std::make_shared<app_state>(platform::executor::process());
+	core::set_app_name("rethinkify");
+	app_state app(platform::executor::process());
 	return platform::run(app, argc, argv);
 }

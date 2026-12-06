@@ -72,7 +72,7 @@ namespace quick_open
 			{
 				core::fuzzy::item_spans spans;
 				(void)core::fuzzy::score_item(q, item.text, item.description, scratch(), &spans,
-				                            core::preferred_path_sep);
+				                              core::preferred_path_sep);
 				item.text_spans = std::move(spans.label);
 				item.description_spans = std::move(spans.description);
 			}
@@ -80,12 +80,17 @@ namespace quick_open
 			return item;
 		}
 
-		std::function<void()> open_action(const std::weak_ptr<app_state>& app, core::file_path path, const int line,
-		                                  const int column)
+		// Runs use with Rethinkify, where the results have one to reach: a measurement's have none
+		void reach(const app_link& app, const std::function<void(app_state&)>& use)
+		{
+			if (app) app(use);
+		}
+
+		std::function<void()> open_action(const app_link& app, core::file_path path, const int line, const int column)
 		{
 			return [app, path, line, column]
 			{
-				if (const auto a = app.lock()) a->open_location(path, line, column);
+				reach(app, [&](app_state& a) { a.open_location(path, line, column); });
 			};
 		}
 
@@ -93,6 +98,29 @@ namespace quick_open
 		{
 			const auto slash = relative.find_last_of("\\/");
 			return slash == std::string_view::npos ? 0 : slash + 1;
+		}
+
+		std::optional<completion_item> whole_path_item(const std::string_view text, const app_link& app,
+		                                               const int line, const int column)
+		{
+			if (!core::is_path(text)) return std::nullopt;
+			const core::file_path path{text};
+			completion_item item;
+			item.text = std::string(path.name().sv().empty() ? text : path.name().sv());
+			item.description = std::string(text);
+			if (platform::is_directory(path))
+			{
+				item.icon = icon_index::open_folder;
+				item.detail = "open folder";
+				item.action = [app, path] { reach(app, [&](app_state& a) { (void)a.open_folder(path); }); };
+			}
+			else if (platform::exists(path))
+			{
+				item.icon = icon_index::document;
+				item.action = open_action(app, path, line, column);
+			}
+			else return std::nullopt;
+			return item;
 		}
 
 		// Files by name, the default
@@ -109,7 +137,7 @@ namespace quick_open
 			{
 				file_snapshot s;
 				s.catalog = _app.file_catalog();
-				s.app = _app.weak_from_this();
+				s.app = _app.link();
 
 				const auto active = _app.active_item() ? _app.active_item()->path : core::file_path{};
 				const auto root = _app.root_item() ? _app.root_item()->path : core::file_path{};
@@ -163,7 +191,7 @@ namespace quick_open
 			// listed holds the ids of the commands added to out, which keeps them alive
 			void collect(completion_items& out, const std::vector<ui::command_ptr>& commands,
 			             std::vector<std::string>& path, std::unordered_set<std::string_view>& listed,
-			             const bool row = false) const
+			             const app_link& app, const bool row = false) const
 			{
 				for (const auto& c : commands)
 				{
@@ -172,7 +200,7 @@ namespace quick_open
 					if (c->menu)
 					{
 						path.push_back(plain_menu_text(c->text));
-						collect(out, c->menu(), path, listed);
+						collect(out, c->menu(), path, listed, app);
 						path.pop_back();
 						continue;
 					}
@@ -180,7 +208,7 @@ namespace quick_open
 					// A row's buttons are commands each
 					if (!c->buttons.empty())
 					{
-						collect(out, c->buttons, path, listed, true);
+						collect(out, c->buttons, path, listed, app, true);
 						continue;
 					}
 
@@ -201,12 +229,13 @@ namespace quick_open
 					item.text += title;
 					item.detail = ui::accelerator_text(*c);
 					item.edit_text = ">" + item.text;
-					item.action = [app = _app.weak_from_this(), c, title = item.text]
+					item.action = [app, c, title = item.text]
 					{
-						const auto a = app.lock();
-						if (!a) return;
-						a->remember_command(title);
-						ui::run_command(c);
+						reach(app, [&](app_state& a)
+						{
+							a.remember_command(title);
+							ui::run_command(c);
+						});
 					};
 					out.push_back(std::move(item));
 				}
@@ -222,7 +251,7 @@ namespace quick_open
 				completion_items all;
 				std::vector<std::string> path;
 				std::unordered_set<std::string_view> listed;
-				collect(all, _app.build_menu(), path, listed);
+				collect(all, _app.build_menu(), path, listed, _app.link());
 
 				return [q, all = std::move(all), recent = _app._recent_commands]() mutable
 				{
@@ -308,7 +337,7 @@ namespace quick_open
 				const auto lines = open ? static_cast<int>(d->size()) : 0;
 				const auto caret = open ? d->cursor_pos() : text_location{};
 
-				return [q, open, lines, caret, app = _app.weak_from_this()]
+				return [q, open, lines, caret, app = _app.link()]
 				{
 					completion_results r;
 					if (!open)
@@ -338,7 +367,7 @@ namespace quick_open
 					                     : std::format("Go to line {}", line);
 					go.action = [app, line, column]
 					{
-						if (const auto a = app.lock()) a->go_to_line(line - 1, std::max(column - 1, 0));
+						reach(app, [&](app_state& a) { a.go_to_line(line - 1, std::max(column - 1, 0)); });
 					};
 					r.items.push_back(std::move(go));
 					return r;
@@ -365,7 +394,7 @@ namespace quick_open
 				const auto path = item ? item->path : core::file_path{};
 				const auto markdown = is_markdown_path(path);
 
-				return [q, path, markdown, symbols = _app.document_symbols(), app = _app.weak_from_this()]
+				return [q, path, markdown, symbols = _app.document_symbols(), app = _app.link()]
 				{
 					completion_results r;
 					const auto query = core::fuzzy::prepare(q.text);
@@ -390,7 +419,7 @@ namespace quick_open
 
 						i.action = [app, path, line = s.line, column = s.column, length = s.length]
 						{
-							if (const auto a = app.lock()) a->open_location(path, line, column, length);
+							reach(app, [&](app_state& a) { a.open_location(path, line, column, length); });
 						};
 						r.items.push_back(std::move(i));
 					}
@@ -419,7 +448,7 @@ namespace quick_open
 			{
 				const auto root = _app.root_item() ? _app.root_item()->path : core::file_path{};
 
-				return [q, root, catalog = _app._symbols, app = _app.weak_from_this()]
+				return [q, root, catalog = _app._symbols, app = _app.link()]
 				{
 					if (!catalog)
 					{
@@ -453,9 +482,23 @@ namespace quick_open
 				                                     : std::vector<std::string>{};
 				const auto selection = open ? d->selection() : text_selection{};
 
-				return [q, open, lines = std::move(lines), selection, app = _app.weak_from_this()]
+				return [q, open, lines = std::move(lines), selection, app = _app.link()]
 				{
 					completion_results r;
+					if constexpr (!core::windows_path_semantics)
+					{
+						// An existing POSIX path takes precedence over the '/' find prefix.
+						if (q.prefix == "/" && !q.text.empty())
+						{
+							const auto text = q.full_text();
+							const auto at = parse_position(text);
+							if (auto item = whole_path_item(at.pattern, app, at.line, at.column))
+							{
+								r.items.push_back(std::move(*item));
+								return r;
+							}
+						}
+					}
 					if (!open)
 					{
 						r.message = "Open a document in the editor to find text in it";
@@ -502,7 +545,7 @@ namespace quick_open
 						item.detail = std::format(":{}", m.line + 1);
 						item.action = [app, text = q.text, m, i, count, more]
 						{
-							if (const auto a = app.lock()) a->select_match(text, m, i, count, more);
+							reach(app, [&](app_state& a) { a.select_match(text, m, i, count, more); });
 						};
 						r.items.push_back(std::move(item));
 					}
@@ -512,7 +555,7 @@ namespace quick_open
 			}
 		};
 
-		// Text in files, '%': dde's own search, in its panel
+		// Text in files, '%': Rethinkify's own search, in its panel
 		class text_search_provider final : public ui::completion_provider
 		{
 			app_state& _app;
@@ -524,7 +567,7 @@ namespace quick_open
 
 			completion_job prepare(const completion_query& q) override
 			{
-				return [q, app = _app.weak_from_this()]
+				return [q, app = _app.link()]
 				{
 					completion_results r;
 					if (q.text.empty())
@@ -539,7 +582,7 @@ namespace quick_open
 					item.description = "in the search panel";
 					item.action = [app, text = q.text]
 					{
-						if (const auto a = app.lock()) a->search_in_files(text);
+						reach(app, [&](app_state& a) { a.search_in_files(text); });
 					};
 					r.items.push_back(std::move(item));
 					return r;
@@ -597,8 +640,7 @@ namespace quick_open
 					listed = true;
 				}
 
-				return [q, folder, within, filter, entries = std::move(entries), listed,
-				        app = _app.weak_from_this()]() mutable
+				return [q, folder, within, filter, entries = std::move(entries), listed, app = _app.link()]() mutable
 				{
 					if (!listed)
 					{
@@ -675,6 +717,49 @@ namespace quick_open
 		};
 
 		// The folders opened before, for Open Recent
+		// Text typed for Rethinkify to take: a note for the agent, a project's run command. Enter takes what is typed
+		class text_entry_provider final : public ui::completion_provider
+		{
+			app_state& _app;
+			std::string _placeholder;
+			std::string _describe;
+			std::function<void(app_state&, const std::string&)> _accept;
+
+		public:
+			text_entry_provider(app_state& app, std::string placeholder, std::string describe,
+			                    std::function<void(app_state&, const std::string&)> accept) :
+				_app(app), _placeholder(std::move(placeholder)), _describe(std::move(describe)),
+				_accept(std::move(accept))
+			{
+			}
+
+			[[nodiscard]] std::string placeholder() const override { return _placeholder; }
+
+			completion_job prepare(const completion_query& q) override
+			{
+				return
+					[text = std::string(core::trim(q.text)), describe = _describe, accept = _accept, app = _app.link()]
+				{
+					completion_results r;
+					if (text.empty())
+					{
+						r.message = describe;
+						return r;
+					}
+					completion_item item;
+					item.icon = icon_index::note;
+					item.text = text;
+					item.description = describe;
+					item.action = [app, accept, text]
+					{
+						reach(app, [&](app_state& a) { accept(a, text); });
+					};
+					r.items.push_back(std::move(item));
+					return r;
+				};
+			}
+		};
+
 		class recent_folders_provider final : public ui::completion_provider
 		{
 			app_state& _app;
@@ -693,7 +778,7 @@ namespace quick_open
 				const auto* def = _app.get_commands().find(command_id::file_open_folder);
 
 				return [q, folders = std::move(folders),
-				        keys = def ? ui::accelerator_text(*def->command) : std::string{}, app = _app.weak_from_this()]
+				        keys = def ? ui::accelerator_text(*def->command) : std::string{}, app = _app.link()]
 				{
 					completion_results r;
 					const auto query = core::fuzzy::prepare(q.text);
@@ -708,14 +793,14 @@ namespace quick_open
 						{
 							core::fuzzy::item_spans spans;
 							item.score = core::fuzzy::score_item(query, item.text, item.description, scratch(), &spans,
-							                                   core::preferred_path_sep);
+							                                     core::preferred_path_sep);
 							if (item.score <= 0) continue;
 							item.text_spans = std::move(spans.label);
 							item.description_spans = std::move(spans.description);
 						}
 						item.action = [app, f]
 						{
-							if (const auto a = app.lock()) a->open_root_folder(f);
+							reach(app, [&](app_state& a) { a.open_root_folder(f); });
 						};
 						r.items.push_back(std::move(item));
 					}
@@ -730,7 +815,7 @@ namespace quick_open
 						item.detail = keys;
 						item.action = [app]
 						{
-							if (const auto a = app.lock()) a->on_open_folder();
+							reach(app, [&](app_state& a) { a.on_open_folder(); });
 						};
 						r.items.push_back(std::move(item));
 					}
@@ -740,83 +825,6 @@ namespace quick_open
 			}
 		};
 
-		// The repositories dd can run in
-		class repository_provider final : public ui::completion_provider
-		{
-			app_state& _app;
-
-		public:
-			explicit repository_provider(app_state& app) : _app(app) {}
-
-			[[nodiscard]] std::string placeholder() const override { return "Choose the repository dd runs in"; }
-
-			completion_job prepare(const completion_query& q) override
-			{
-				struct row
-				{
-					std::string name;
-					core::file_path path;
-					std::string status;
-					std::string detail;
-				};
-
-				std::vector<row> rows;
-				const auto* target = _app.target_repository();
-				for (const auto& r : _app._repos)
-				{
-					auto detail = std::string(r.dd ? "dd" : r.dd_script ? "its own dd.ps1" : "no dd");
-					if (&r == target) detail += ", chosen";
-					rows.push_back({r.name, r.path, workspace::describe_status(r), std::move(detail)});
-				}
-
-				return [q, rows = std::move(rows), follow = _app._dd_pick.is_empty(), app = _app.weak_from_this()]
-				{
-					completion_results r;
-					const auto query = core::fuzzy::prepare(q.text);
-
-					for (const auto& row : rows)
-					{
-						completion_item item;
-						item.icon = icon_index::repository;
-						item.text = row.name;
-						item.description = row.status;
-						item.detail = row.detail;
-						if (!query.empty())
-						{
-							core::fuzzy::item_spans spans;
-							item.score = core::fuzzy::score_item(query, item.text, {}, scratch(), &spans);
-							if (item.score <= 0) continue;
-							item.text_spans = std::move(spans.label);
-						}
-						item.action = [app, path = row.path]
-						{
-							if (const auto a = app.lock()) a->choose_repository(path);
-						};
-						r.items.push_back(std::move(item));
-					}
-
-					if (!query.empty()) ui::sort_completions(r.items);
-
-					if (rows.size() > 1 && query.empty())
-					{
-						completion_item item;
-						item.icon = icon_index::history;
-						item.text = "Follow the document";
-						item.description = "the repository the document on screen is in";
-						item.detail = follow ? "chosen" : "";
-						item.action = [app]
-						{
-							if (const auto a = app.lock()) a->choose_repository({});
-						};
-						r.items.insert(r.items.begin(), std::move(item));
-					}
-
-					if (r.items.empty())
-						r.message = rows.empty() ? "This folder holds no repository" : "No repository matches";
-					return r;
-				};
-			}
-		};
 	}
 
 	size_t file_catalog::bytes() const
@@ -1005,13 +1013,13 @@ namespace quick_open
 				item.section = "recent folders";
 				item.action = [app = s.app, folder]
 				{
-					if (const auto a = app.lock()) a->open_root_folder(folder);
+					reach(app, [&](app_state& a) { a.open_root_folder(folder); });
 				};
 				r.items.push_back(std::move(item));
 			}
 
 			// And another, with the picker
-			if (!s.app.expired())
+			if (s.app)
 			{
 				completion_item item;
 				item.icon = icon_index::open_folder;
@@ -1020,7 +1028,7 @@ namespace quick_open
 				item.section = "recent folders";
 				item.action = [app = s.app]
 				{
-					if (const auto a = app.lock()) a->on_open_folder();
+					reach(app, [&](app_state& a) { a.on_open_folder(); });
 				};
 				r.items.push_back(std::move(item));
 			}
@@ -1030,31 +1038,8 @@ namespace quick_open
 		}
 
 		// A whole path opens as it is: a file in the editor, a folder as the workspace
-		if (core::is_path(at.pattern))
-		{
-			if (const auto path = core::file_path{at.pattern}; platform::is_directory(path))
-			{
-				completion_item item;
-				item.icon = icon_index::open_folder;
-				item.text = std::string(path.name().sv().empty() ? at.pattern : path.name().sv());
-				item.description = std::string(at.pattern);
-				item.detail = "open folder";
-				item.action = [app = s.app, path]
-				{
-					if (const auto a = app.lock()) (void)a->open_folder(path);
-				};
-				r.items.push_back(std::move(item));
-			}
-			else if (platform::exists(path))
-			{
-				completion_item item;
-				item.icon = icon_index::document;
-				item.text = std::string(path.name().sv());
-				item.description = std::string(at.pattern);
-				item.action = open_action(s.app, path, line, column);
-				r.items.push_back(std::move(item));
-			}
-		}
+		if (auto item = whole_path_item(at.pattern, s.app, line, column))
+			r.items.push_back(std::move(*item));
 
 		// The files opened recently that match, then every other that does
 		std::vector<std::string> recent_relatives;
@@ -1065,8 +1050,8 @@ namespace quick_open
 			const auto name_at = name_offset(relative);
 			const std::string_view rel = relative;
 			const auto score = core::fuzzy::score_item(query, rel.substr(name_at),
-			                                         name_at > 0 ? rel.substr(0, name_at - 1) : std::string_view{},
-			                                         scratch(), nullptr, core::preferred_path_sep);
+			                                           name_at > 0 ? rel.substr(0, name_at - 1) : std::string_view{},
+			                                           scratch(), nullptr, core::preferred_path_sep);
 			if (score <= 0) continue;
 			auto item = file_item(query, relative, name_at, score);
 			item.section = "recently opened";
@@ -1098,7 +1083,7 @@ namespace quick_open
 			}
 		}
 
-		// A repository the query names, to run dd in
+		// A repository the query names, shown in the Files panel with its projects
 		for (const auto& repo : s.repositories)
 		{
 			if (!std::ranges::any_of(query.terms, [&](const core::fuzzy::term& t)
@@ -1108,14 +1093,14 @@ namespace quick_open
 			item.icon = icon_index::repository;
 			item.text = repo.name;
 			item.description = repo.status;
-			item.detail = "run dd here";
+			item.detail = "show in Files";
 			item.section = "repositories";
 			core::fuzzy::item_spans spans;
 			item.score = core::fuzzy::score_item(query, item.text, {}, scratch(), &spans);
 			item.text_spans = std::move(spans.label);
 			item.action = [app = s.app, path = repo.path]
 			{
-				if (const auto a = app.lock()) a->choose_repository(path);
+				reach(app, [&](app_state& a) { a.show_folder_in_files(path); });
 			};
 			r.items.push_back(std::move(item));
 		}
@@ -1124,53 +1109,43 @@ namespace quick_open
 		return r;
 	}
 
-	size_t symbol_catalog::bytes() const
-	{
-		auto total = sizeof(*this) + symbols.capacity() * sizeof(entry);
-		for (const auto* list : {&strings, &files})
-		{
-			total += list->capacity() * sizeof(std::string);
-			for (const auto& s : *list) total += s.capacity() > 15 ? s.capacity() + 1 : 0;
-		}
-		return total;
-	}
-
 	symbol_catalog_ptr make_symbol_catalog(const cpp::index& index)
 	{
 		auto c = std::make_shared<symbol_catalog>();
-		std::unordered_map<std::string_view, uint32_t> ids;
-		c->strings.emplace_back();
-		ids.emplace(std::string_view{}, 0);
-
-		// The catalog's own copy of each distinct name and scope, so it reads nothing of the index once taken
-		const auto intern = [&](const std::string_view text) -> uint32_t
+		if (index.frozen())
 		{
-			if (const auto found = ids.find(text); found != ids.end()) return found->second;
-			const auto id = static_cast<uint32_t>(c->strings.size());
-			c->strings.emplace_back(text);
-			ids.emplace(text, id);
-			return id;
-		};
+			// Zero-copy: share the immutable CSR snapshot directly!
+			c->data = index.frozen();
+			return c;
+		}
 
-		index.for_each_file([&](const uint32_t file, const std::vector<cpp::symbol>& symbols)
+		// Fallback for small unit-test indexes built incrementally via update_file()
+		auto f = std::make_shared<cpp::frozen_data>();
+		index.for_each_file([&](const uint32_t file, const std::span<const cpp::symbol> syms)
 		{
-			const auto slot = static_cast<uint32_t>(c->files.size());
-			c->files.emplace_back(index.file_path(file));
-
-			for (const auto& s : symbols)
+			const uint32_t fid = f->files.id(index.file_path(file));
+			for (const auto& s : syms)
 			{
-				symbol_catalog::entry e;
-				e.name = intern(index.name_of(s));
-				e.scope = intern(index.scope_of(s));
-				e.file = slot;
-				e.line = s.line;
-				e.column = s.column;
-				e.kind = s.kind;
-				e.definition = (s.flags & cpp::symbol_flag::definition) != 0;
-				c->symbols.push_back(e);
+				cpp::symbol copy = s;
+				copy.file = fid;
+				copy.name = f->names.id(index.name_of(s));
+				copy.scope = f->names.id(index.scope_of(s));
+				f->symbols.push_back(copy);
 			}
 		});
-
+		const size_t n_names = f->names.size();
+		f->name_offsets.assign(n_names + 1, 0);
+		for (const auto& s : f->symbols)
+			if (s.name < n_names) ++f->name_offsets[s.name + 1];
+		for (size_t i = 1; i <= n_names; ++i) f->name_offsets[i] += f->name_offsets[i - 1];
+		f->name_indices.resize(f->symbols.size());
+		std::vector<uint32_t> write_pos = f->name_offsets;
+		for (uint32_t si = 0; si < static_cast<uint32_t>(f->symbols.size()); ++si)
+		{
+			const uint32_t nid = f->symbols[si].name;
+			if (nid < n_names) f->name_indices[write_pos[nid]++] = si;
+		}
+		c->data = std::move(f);
 		return c;
 	}
 
@@ -1297,19 +1272,24 @@ namespace quick_open
 		return std::make_shared<recent_folders_provider>(app);
 	}
 
-	ui::completion_provider_ptr repository_pick(app_state& app)
+	ui::completion_provider_ptr text_entry(app_state& app, std::string placeholder, std::string describe,
+	                                       std::function<void(app_state&, const std::string&)> accept)
 	{
-		return std::make_shared<repository_provider>(app);
+		return std::make_shared<text_entry_provider>(app, std::move(placeholder), std::move(describe),
+		                                             std::move(accept));
 	}
 
 	completion_results find_workspace_symbols(const completion_query& q, const symbol_catalog& catalog,
-	                                          const core::file_path& root, const std::weak_ptr<app_state>& app)
+	                                          const core::file_path& root, const app_link& app)
 	{
 		completion_results r;
+		if (!catalog.data) return r;
+		const auto& data = *catalog.data;
+
 		const auto query = core::fuzzy::prepare(q.text);
 		if (query.empty())
 		{
-			r.message = std::format("Type the name of one of {} C and C++ declarations", catalog.symbols.size());
+			r.message = std::format("Type the name of one of {} workspace declarations", data.symbols.size());
 			return r;
 		}
 
@@ -1321,13 +1301,40 @@ namespace quick_open
 		std::vector<found> matches;
 		auto& s = scratch();
 
-		for (uint32_t i = 0; i < catalog.symbols.size(); ++i)
+		// Score each distinct symbol name ONCE via CSR name_offsets instead of re-scoring duplicates across files!
+		const uint32_t n_names = static_cast<uint32_t>(data.names.size());
+		const bool has_csr = data.name_offsets.size() == static_cast<size_t>(n_names) + 1;
+		if (has_csr)
 		{
-			if ((i & 4095) == 0 && q.overtaken()) return r;
-			const auto& e = catalog.symbols[i];
-			// A definition before its declarations
-			if (const auto score = core::fuzzy::score_item(query, catalog.strings[e.name], {}, s); score > 0)
-				matches.push_back({i, score * 2 + (e.definition ? 1 : 0)});
+			for (uint32_t nid = 1; nid < n_names; ++nid)
+			{
+				if ((nid & 4095) == 0 && q.overtaken()) return r;
+				const uint32_t lo = data.name_offsets[nid];
+				const uint32_t hi = data.name_offsets[nid + 1];
+				if (lo == hi) continue;
+				if (const auto score = core::fuzzy::score_item(query, data.names.text(nid), {}, s); score > 0)
+				{
+					for (uint32_t k = lo; k < hi; ++k)
+					{
+						const uint32_t si = data.name_indices[k];
+						const bool def = (data.symbols[si].flags & cpp::symbol_flag::definition) != 0;
+						matches.push_back({si, score * 2 + (def ? 1 : 0)});
+					}
+				}
+			}
+		}
+		else
+		{
+			for (uint32_t i = 0; i < data.symbols.size(); ++i)
+			{
+				if ((i & 4095) == 0 && q.overtaken()) return r;
+				const auto& e = data.symbols[i];
+				if (const auto score = core::fuzzy::score_item(query, data.names.text(e.name), {}, s); score > 0)
+				{
+					const bool def = (e.flags & cpp::symbol_flag::definition) != 0;
+					matches.push_back({i, score * 2 + (def ? 1 : 0)});
+				}
+			}
 		}
 
 		const auto keep = std::min(matches.size(), max_symbol_results);
@@ -1335,19 +1342,19 @@ namespace quick_open
 		                  [&](const found& l, const found& rr)
 		{
 			if (l.score != rr.score) return l.score > rr.score;
-			return catalog.strings[catalog.symbols[l.index].name].size() <
-			       catalog.strings[catalog.symbols[rr.index].name].size();
+			return data.names.text(data.symbols[l.index].name).size() <
+			       data.names.text(data.symbols[rr.index].name).size();
 		});
 		matches.resize(keep);
 
 		for (const auto& m : matches)
 		{
-			const auto& e = catalog.symbols[m.index];
-			const auto path = core::file_path{catalog.files[e.file]};
-			const auto& scope = catalog.strings[e.scope];
+			const auto& e = data.symbols[m.index];
+			const auto path = core::file_path{data.files.text(e.file)};
+			const auto scope = data.names.text(e.scope);
 			completion_item item;
 			item.icon = icon_index::symbol;
-			item.text = catalog.strings[e.name];
+			item.text = std::string(data.names.text(e.name));
 			item.description = scope.empty() ? relative_text(root, path)
 			                                 : std::format("{} {} {}", scope, em_dash, relative_text(root, path));
 			item.detail = cpp::to_string(e.kind);
@@ -1359,7 +1366,7 @@ namespace quick_open
 			item.action = [app, path, line = static_cast<int>(e.line), column = static_cast<int>(e.column),
 			               length = static_cast<int>(item.text.size())]
 			{
-				if (const auto a = app.lock()) a->open_location(path, line, column, length);
+				reach(app, [&](app_state& a) { a.open_location(path, line, column, length); });
 			};
 			r.items.push_back(std::move(item));
 		}
@@ -1455,8 +1462,8 @@ namespace quick_open
 		file_snapshot snapshot;
 		snapshot.catalog = catalog;
 		print("Quick open, per keystroke:\n");
-		for (const auto text : {"a", "app.cpp", "readme", "libdesktop readme", "dde", "appst", "ui/app", "cmakelists",
-		                        "dd_project.cpp:42"})
+		for (const auto text : {"a", "app.cpp", "readme", "libdesktop readme", "rethinkify", "appst", "ui/app", "cmakelists",
+		                        "cmake_project.cpp:42"})
 			time_query(text, [&](const std::string_view t)
 			{
 				completion_query q;
@@ -1474,28 +1481,24 @@ namespace quick_open
 		collect(collect, tree);
 
 		started = clock::now();
-		cpp::index index;
-		for (const auto& path : sources)
-		{
-			const auto handle = platform::open_file(path, platform::file_open_mode::read);
-			if (!handle || handle->size() > app_state::max_indexed_source_size) continue;
-			std::string source;
-			iterate_file_lines(handle, [&source](const std::string& line, int)
-			{
-				source += line;
-				source += '\n';
-			});
-			index.update_file(index.add_file(path.str()), source);
-		}
+		const auto built = cpp::index::build_parallel(sources, app_state::max_indexed_source_size, nullptr, true);
+		const auto& index = *built.cpp;
 		const auto parse_ms = ms(clock::now() - started);
 		started = clock::now();
 		const auto symbols = make_symbol_catalog(index);
 		const auto symbols_ms = ms(clock::now() - started);
-		print(
-			std::format("C/C++ index: {} declarations in {} sources, parsed in {:.0f} ms; '#' catalog {} KB, taken in "
-		                "{:.1f} ms\n",
-		                index.symbol_count(), sources.size(), parse_ms, symbols->bytes() / 1024, symbols_ms));
-		print(std::format("Working set with the C/C++ index and both catalogs: {} MB\n", memory() / (1024 * 1024)));
+		const double mb = static_cast<double>(built.total_bytes) / (1024.0 * 1024.0);
+		const double mb_s = built.io_parse_ms > 0.0 ? mb / (built.io_parse_ms / 1000.0) : 0.0;
+		print(std::format("Code index: {} declarations in {} sources ({:.1f} MB), total {:.0f} ms "
+		                  "[io+parse {:.0f} ms ({:.0f} MB/s), merge {:.0f} ms, reverse {:.0f} ms]; "
+		                  "symbol CSR {} KB (zero-copy '#' {:.2f} ms); reverse index: {} idents, {} trigrams ({} KB)\n",
+		                  index.symbol_count(), sources.size(), mb, parse_ms, built.io_parse_ms, mb_s, built.merge_ms,
+		                  built.reverse_ms, index.byte_size() / 1024, symbols_ms,
+		                  built.reverse ? built.reverse->ident_term_count() : 0u,
+		                  built.reverse ? built.reverse->trigram_term_count() : 0u,
+		                  built.reverse ? built.reverse->byte_size() / 1024 : 0u));
+		print(std::format("Working set with the C/C++ index, reverse index and catalogs: {} MB\n",
+		                  memory() / (1024 * 1024)));
 		print("Workspace symbols, per keystroke:\n");
 		for (const auto text : {"app_state", "make_edit", "title_bar", "complet"})
 			time_query(text, [&](const std::string_view t)
@@ -1504,6 +1507,58 @@ namespace quick_open
 				q.text = t;
 				return find_workspace_symbols(q, *symbols, root, {});
 			});
+
+		// Benchmark O(hits) reverse-indexed lexical Find References + trigram substring narrowing
+		std::string sample_sym;
+		if (symbols->data && !symbols->data->symbols.empty())
+		{
+			const auto name_id = symbols->data->symbols[symbols->data->symbols.size() / 3].name;
+			sample_sym = std::string(symbols->data->names.text(name_id));
+		}
+		if (!sample_sym.empty())
+		{
+			started = clock::now();
+			const auto refs = cpp::find_references_fast(sample_sym, built.reverse, {}, {}, {}, built.cpp);
+			const auto refs_ms = ms(clock::now() - started);
+			print(std::format("Reverse-indexed references ('{}'): {} matches across {} sources in {:.2f} ms\n",
+			                  sample_sym, refs.matches.size(), sources.size(), refs_ms));
+			if (built.reverse && sample_sym.size() >= 3)
+			{
+				started = clock::now();
+				const auto cands = built.reverse->candidate_files_for_substring(sample_sym);
+				const auto tri_ms = ms(clock::now() - started);
+				print(std::format("Trigram narrowing ('{}'): {} candidate files out of {} in {:.3f} ms\n", sample_sym,
+				                  cands ? cands->size() : sources.size(), sources.size(), tri_ms));
+			}
+		}
+
+		// Benchmark Explore model build + detail-culled squarified treemap layout
+		started = clock::now();
+		explore::build_request ereq;
+		ereq.root_path = root;
+		ereq.root_name = std::string(root.name().sv());
+		ereq.cpp_index = built.cpp;
+		ereq.today = code::today_day();
+		const auto snap_files = [&](const auto& self, const index_item_ptr& n, const std::string& pref) -> void
+		{
+			for (const auto& ch : n->children)
+			{
+				const auto rel = pref.empty() ? ch->name : std::format("{}/{}", pref, ch->name);
+				if (ch->is_folder) self(self, ch, rel);
+				else ereq.files.push_back({ch->path, rel, ch->name, ch->file_size, ch->modified_time});
+			}
+		};
+		snap_files(snap_files, tree, {});
+		for (const auto& r : repos) ereq.repos.push_back({r.path, r.name, r.git, r.status, r.status_known, {}, {}, {}});
+		const auto em = explore::build_model(ereq);
+		const auto explore_ms = ms(clock::now() - started);
+		started = clock::now();
+		const auto tiles = explore::layout_treemap(*em, 0, {0, 0, 700, 680}, 18, 4);
+		const auto treemap_ms = ms(clock::now() - started);
+		print(std::format("Explore model: {} files, {} include edges, {} hotspots built in {:.1f} ms; treemap ({} "
+		                  "tiles) in {:.2f} ms\n",
+		                  em->files.size(), em->total_include_edges, em->hotspots.size(), explore_ms, tiles.size(),
+		                  treemap_ms));
 
 		return 0;
 	}

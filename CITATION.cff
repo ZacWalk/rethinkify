@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-title: "dde"
+title: "Rethinkify"
 message: "If you use this software, please cite it using the metadata from this file."
 type: software
 authors:
@@ -7,16 +7,18 @@ authors:
     family-names: "Walker"
     alias: "ZacWalk"
     website: "https://github.com/ZacWalk"
-repository-code: "https://github.com/ZacWalk/dde"
+repository-code: "https://github.com/ZacWalk/rethinkify"
+url: "https://rethinkify.com"
 abstract: >-
-  dde is the editor for dd projects. Open a folder that dd builds, edit it, and
-  build, test and run it from the keyboard, with the output streaming
-  into a pane beside the code and every error one key away. It is written in
-  C++20 on libdesktop, runs on Windows and Linux, and needs nothing third-party.
+  Rethinkify is a fast, native polyglot code navigator, visual Change Observatory,
+  diff reviewer and editor for large C/C++, Rust, C#, TypeScript/JS and Python
+  repositories and multi-repo workspaces. Written in C++23 on libdesktop, it runs
+  on Windows, Linux and macOS with no language-server overhead and no persistent
+  disk index cache.
 keywords:
+  - "code navigation"
+  - "code visualization"
   - "code editor"
-  - "text editor"
-  - "build tools"
-  - "C++20"
+  - "C++23"
   - "libdesktop"
 license: MIT

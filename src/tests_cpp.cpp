@@ -1,13 +1,16 @@
-// tests_cpp.cpp — Unit tests for the C++ tooling: lexer, tool output, tool runner
+// tests_cpp.cpp — Unit tests for the C++ tooling: lexer, declaration index, references and the Explore model
 
 #include "pch.h"
+#include "code_model.h"
 #include "cpp_lex.h"
 #include "cpp_index.h"
+#include "cpp_refs.h"
 #include "document.h"
-#include "tool_output.h"
-#include "tool_runner.h"
+#include "explore_model.h"
+#include "git_history.h"
+#include "reverse_index.h"
 #include "test.h"
-#include "test_process.h"
+#include "libdesktop/platform/test_support.h"
 
 #include <cstdlib>
 
@@ -239,528 +242,6 @@ static void should_highlight_cpp_source_and_header_suffixes()
 		{ return block.pos == 0 && block.style == style::code_keyword; }),
 		                      suffix);
 	}
-}
-
-//
-// Tool output parsing
-//
-
-static tools::output_parser parse_output(const std::initializer_list<std::string_view> lines)
-{
-	tools::output_parser parser;
-
-	for (const auto line : lines) parser.add_line(line);
-
-	parser.finish();
-	return parser;
-}
-
-static void should_parse_msvc_diagnostics()
-{
-	const auto parser = parse_output({
-		R"(C:\src\app.cpp(120,5): error C2065: 'x': undeclared identifier)",
-		R"(C:\src\app.cpp(9): warning C4996: 'strcpy' was declared deprecated)",
-	});
-
-	const auto found = parser.diagnostics();
-	should::is_equal(size_t{2}, found.size());
-
-	should::is_equal(R"(C:\src\app.cpp)", found[0].file);
-	should::is_equal(120, found[0].line);
-	should::is_equal(5, found[0].column);
-	should::is_equal("C2065", found[0].code);
-	should::is_equal("'x': undeclared identifier", found[0].text);
-	should::is_equal_true(found[0].level == tools::severity::error, "an error");
-
-	should::is_equal(9, found[1].line);
-	should::is_equal(0, found[1].column, "no column was given");
-	should::is_equal_true(found[1].level == tools::severity::warning, "a warning");
-}
-
-static void should_parse_msvc_path_containing_parentheses()
-{
-	const auto parser = parse_output({
-		R"(C:\Program Files (x86)\sdk\a.h(9): warning C4100: unreferenced parameter)",
-	});
-
-	should::is_equal(size_t{1}, parser.diagnostics().size());
-	should::is_equal(R"(C:\Program Files (x86)\sdk\a.h)", parser.diagnostics()[0].file);
-	should::is_equal(9, parser.diagnostics()[0].line);
-}
-
-static void should_parse_linker_errors_without_a_line()
-{
-	const auto parser = parse_output({
-		"LINK : fatal error LNK1104: cannot open file 'x.lib'",
-		R"lnk(main.obj : error LNK2019: unresolved external symbol "void __cdecl f(void)" (?f@@YAXXZ))lnk",
-	});
-
-	const auto found = parser.diagnostics();
-	should::is_equal(size_t{2}, found.size());
-	should::is_equal("LINK", found[0].file);
-	should::is_equal("LNK1104", found[0].code);
-	should::is_equal(0, found[0].line, "the linker names no line");
-	should::is_equal("main.obj", found[1].file);
-	should::is_equal("LNK2019", found[1].code);
-}
-
-static void should_attach_msvc_notes_to_the_diagnostic_above()
-{
-	const auto parser = parse_output({
-		"a.cpp(1,1): error C2065: 'x': undeclared identifier",
-		"a.h(3,1): note: see declaration of 'x'",
-		"a.cpp(1,1): message : while compiling class template member function",
-	});
-
-	should::is_equal(size_t{1}, parser.diagnostics().size(), "one diagnostic owns both notes");
-	should::is_equal(size_t{2}, parser.diagnostics()[0].notes.size());
-	should::is_equal("a.h(3): see declaration of 'x'", parser.diagnostics()[0].notes[0]);
-}
-
-// Verbatim from cl.exe, where the template context is indented under the note
-static void should_attach_an_indented_template_context()
-{
-	const auto parser = parse_output({
-		"bad.cpp",
-		R"(tmp\bad.cpp(2): error C2665: 'std::vector<int>::push_back': no overloaded function)",
-		R"(C:\vs\include\vector(939): note: could be 'void std::vector<int>::push_back(_Ty &&)')",
-		"        with",
-		"        [",
-		"            _Ty=int",
-		"        ]",
-		"Microsoft (R) Incremental Linker",
-		"  Creating library x.lib and object x.exp",
-	});
-
-	should::is_equal(size_t{1}, parser.diagnostics().size(), "the source name echo is not a diagnostic");
-
-	const auto& notes = parser.diagnostics()[0].notes;
-	should::is_equal(size_t{5}, notes.size(), "the note and its four indented lines");
-	should::is_equal("_Ty=int", notes[3]);
-	should::is_equal_true(notes.back() == "]", "and nothing after the block is swallowed");
-}
-
-static void should_parse_clang_diagnostics()
-{
-	const auto parser = parse_output({
-		"src/a.cpp:12:5: error: expected ';' after expression",
-		R"(C:\x\b.h:3: warning: unused variable 'y')",
-	});
-
-	const auto found = parser.diagnostics();
-	should::is_equal(size_t{2}, found.size());
-	should::is_equal("src/a.cpp", found[0].file);
-	should::is_equal(12, found[0].line);
-	should::is_equal(5, found[0].column);
-	should::is_equal("expected ';' after expression", found[0].text);
-	should::is_equal(R"(C:\x\b.h)", found[1].file, "a drive letter is not a line number");
-	should::is_equal(3, found[1].line);
-	should::is_equal(0, found[1].column);
-}
-
-static void should_attach_the_include_chain()
-{
-	const auto parser = parse_output({
-		"In file included from a.cpp:1:",
-		"b.h:2:3: error: bad",
-	});
-
-	should::is_equal(size_t{1}, parser.diagnostics().size());
-	should::is_equal(size_t{1}, parser.diagnostics()[0].notes.size());
-	should::is_equal("In file included from a.cpp:1:", parser.diagnostics()[0].notes[0]);
-}
-
-static void should_parse_a_cmake_error_block()
-{
-	const auto parser = parse_output({
-		"CMake Error at CMakeLists.txt:12 (add_executable):",
-		"  Cannot find source file:",
-		"",
-		"    missing.cpp",
-		"",
-		"Call Stack (most recent call first):",
-	});
-
-	should::is_equal(size_t{1}, parser.diagnostics().size(), "the call stack line is not a diagnostic");
-
-	const auto& d = parser.diagnostics()[0];
-	should::is_equal("CMakeLists.txt", d.file);
-	should::is_equal(12, d.line);
-	should::is_equal("CMake", d.code);
-	should::is_equal("Cannot find source file:", d.text);
-	should::is_equal(size_t{1}, d.notes.size());
-	should::is_equal("missing.cpp", d.notes[0]);
-}
-
-static void should_parse_a_cmake_error_without_a_location()
-{
-	const auto parser = parse_output({"CMake Error: Could not find CMAKE_ROOT"});
-
-	should::is_equal(size_t{1}, parser.diagnostics().size());
-	should::is_equal("Could not find CMAKE_ROOT", parser.diagnostics()[0].text);
-	should::is_equal_true(parser.diagnostics()[0].file.empty(), "no file");
-}
-
-static void should_track_ninja_progress_and_failures()
-{
-	const auto parser = parse_output({
-		"[12/345] Building CXX object CMakeFiles/x.dir/a.cpp.obj",
-		"FAILED: CMakeFiles/x.dir/a.cpp.obj",
-		"a.cpp(1,1): error C2065: 'x': undeclared identifier",
-	});
-
-	should::is_equal("12/345", parser.progress());
-	should::is_equal(size_t{1}, parser.failed_targets().size());
-	should::is_equal("CMakeFiles/x.dir/a.cpp.obj", parser.failed_targets()[0]);
-	should::is_equal(size_t{1}, parser.diagnostics().size(), "the failed target is not itself a diagnostic");
-}
-
-static void should_parse_ctest_failures_only()
-{
-	const auto parser = parse_output({
-		"1/3 Test #1: alpha ...........................   Passed    0.01 sec",
-		"2/3 Test #2: beta ............................***Failed    0.02 sec",
-	});
-
-	should::is_equal(size_t{1}, parser.diagnostics().size(), "a passing test is not a diagnostic");
-	should::is_equal("CTest", parser.diagnostics()[0].code);
-	should::is_equal("beta: Failed", parser.diagnostics()[0].text);
-}
-
-static void should_parse_a_powershell_error_record()
-{
-	const auto parser = parse_output({
-		"Write-Error: boom",
-		"Line |",
-		"   3 |  Write-Error \"boom\"",
-		"     |  ~~~~~~~~~~~~~~~~~~",
-		"     | boom",
-		"[1/2] Building",
-	});
-
-	should::is_equal(size_t{1}, parser.diagnostics().size());
-	should::is_equal("PowerShell", parser.diagnostics()[0].code);
-	should::is_equal("boom", parser.diagnostics()[0].text);
-	should::is_equal(size_t{4}, parser.diagnostics()[0].notes.size(), "the record block follows it");
-	should::is_equal("1/2", parser.progress(), "and the block ends at ordinary output");
-}
-
-static void should_strip_ansi_sequences()
-{
-	should::is_equal("error", tools::strip_ansi("\x1b[31merror\x1b[0m"));
-	should::is_equal("x", tools::strip_ansi("\x1b]0;title\x07x"));
-	should::is_equal("plain", tools::strip_ansi("plain"));
-
-	// A coloured path still has to match
-	const auto parser = parse_output({"\x1b[31ma.cpp(1,1): error C2065: bad\x1b[0m"});
-	should::is_equal(size_t{1}, parser.diagnostics().size());
-	should::is_equal("a.cpp", parser.diagnostics()[0].file);
-}
-
-static void should_ignore_ordinary_output()
-{
-	const auto parser = parse_output({
-		"-- Configuring done (0.4s)",
-		"-- Generating done",
-		"Microsoft (R) C/C++ Optimizing Compiler Version 19.44",
-		"  Creating library x.lib and object x.exp",
-		"Time Elapsed 00:00:03.45",
-		"2 Warning(s)",
-		"note: this is only prose",
-		"Call Stack (most recent call first):",
-		"",
-	});
-
-	should::is_equal(size_t{0}, parser.diagnostics().size(), "none of this is a diagnostic");
-}
-
-static void should_count_by_severity()
-{
-	const auto parser = parse_output({
-		"a.cpp(1,1): error C2065: one",
-		"a.cpp(2,1): warning C4100: two",
-		"a.cpp(3,1): error C2065: three",
-	});
-
-	should::is_equal(2, parser.count(tools::severity::error));
-	should::is_equal(1, parser.count(tools::severity::warning));
-}
-
-//
-// Tool runner
-//
-
-static tools::command make_command(const std::string_view name)
-{
-	tools::command cmd;
-	cmd.name = std::string(name);
-	cmd.exe = core::file_path{R"(C:\tools\pwsh.exe)"};
-	cmd.args = {"-NoProfile", std::string(name)};
-	cmd.working_dir = core::file_path{R"(C:\root)"};
-	return cmd;
-}
-
-static void should_run_a_tool_and_report_its_output()
-{
-	fake_spawner spawner;
-	tools::runner runner;
-	runner.spawn = spawner.function();
-
-	tools::result finished;
-	auto finish_count = 0;
-	runner.on_finished = [&](const tools::result& r)
-	{
-		finished = r;
-		++finish_count;
-	};
-
-	const auto id = runner.queue(make_command("build"));
-	should::is_equal_true(id != 0, "it was queued");
-	should::is_equal_true(runner.busy(), "and started at once");
-
-	spawner.live[0]->say("[1/2] Building");
-	spawner.live[0]->say("a.cpp(1,1): error C2065: 'x': undeclared identifier");
-	spawner.live[0]->say("boom", true);
-	spawner.live[0]->exit_with(2);
-
-	should::is_equal(1, finish_count);
-	should::is_equal(false, runner.busy(), "and is idle again");
-	should::is_equal("build", finished.name);
-	should::is_equal(2, finished.exit_code);
-	should::is_equal_true(finished.started, "it launched");
-	should::is_equal(size_t{3}, finished.output.size(), "every line is kept");
-	should::is_equal_true(finished.output[2].from_stderr, "stderr is identified");
-	should::is_equal(size_t{1}, finished.diagnostics.size(), "and the error was parsed");
-	should::is_equal("C2065", finished.diagnostics[0].code);
-}
-
-static void should_report_a_tool_that_could_not_start()
-{
-	fake_spawner spawner;
-	spawner.refuse = true;
-
-	tools::runner runner;
-	runner.spawn = spawner.function();
-
-	tools::result finished;
-	runner.on_finished = [&](const tools::result& r)
-	{
-		finished = r;
-	};
-	runner.queue(make_command("build"));
-
-	should::is_equal(false, finished.started, "it never launched");
-	should::is_equal(false, runner.busy(), "and the runner is free for the next one");
-}
-
-static void should_queue_a_second_run_rather_than_refusing_it()
-{
-	fake_spawner spawner;
-	tools::runner runner;
-	runner.spawn = spawner.function();
-
-	std::vector<std::string> finished;
-	runner.on_finished = [&](const tools::result& r)
-	{
-		finished.push_back(r.name);
-	};
-
-	runner.queue(make_command("build"));
-	const auto second = runner.queue(make_command("test"));
-
-	should::is_equal_true(second != 0, "the second run was accepted");
-	should::is_equal(size_t{1}, runner.queued(), "and waits its turn");
-	should::is_equal(size_t{1}, spawner.live.size(), "only one process at a time");
-
-	spawner.live[0]->exit_with(0);
-
-	should::is_equal(size_t{2}, spawner.live.size(), "the queued run starts next");
-
-	spawner.live[1]->exit_with(0);
-
-	should::is_equal(size_t{2}, finished.size());
-	should::is_equal("build", finished[0]);
-	should::is_equal("test", finished[1]);
-}
-
-static void should_refuse_a_full_queue()
-{
-	fake_spawner spawner;
-	tools::runner runner;
-	runner.spawn = spawner.function();
-
-	// One is running, so the bound is on how many are waiting behind it
-	for (size_t i = 0; i <= tools::runner::max_queued; ++i)
-		should::is_equal_true(runner.queue(make_command("build")) != 0, "accepted while there is room");
-
-	should::is_equal(tools::runner::max_queued, runner.queued());
-	should::is_equal(0, runner.queue(make_command("build")), "and refused once full");
-}
-
-static void should_cancel_a_queued_run()
-{
-	fake_spawner spawner;
-	tools::runner runner;
-	runner.spawn = spawner.function();
-
-	std::vector<std::string> finished;
-	runner.on_finished = [&](const tools::result& r)
-	{
-		finished.push_back(r.name);
-	};
-
-	runner.queue(make_command("build"));
-	const auto queued = runner.queue(make_command("clean"));
-
-	should::is_equal_true(runner.cancel(queued), "the waiting run is dropped");
-	should::is_equal(size_t{0}, runner.queued());
-
-	spawner.live[0]->exit_with(0);
-
-	should::is_equal(size_t{1}, finished.size(), "and never runs");
-	should::is_equal(size_t{1}, spawner.live.size());
-}
-
-static void should_stop_the_running_tool()
-{
-	fake_spawner spawner;
-	tools::runner runner;
-	runner.spawn = spawner.function();
-
-	tools::result finished;
-	runner.on_finished = [&](const tools::result& r)
-	{
-		finished = r;
-	};
-	runner.queue(make_command("build"));
-	runner.stop_current();
-
-	should::is_equal_true(spawner.live[0]->terminated, "the process was terminated");
-	should::is_equal_true(finished.cancelled, "and the result says so");
-	should::is_equal(false, runner.busy());
-}
-
-static void should_bound_the_output_it_keeps()
-{
-	fake_spawner spawner;
-	tools::runner runner;
-	runner.spawn = spawner.function();
-
-	tools::result finished;
-	runner.on_finished = [&](const tools::result& r)
-	{
-		finished = r;
-	};
-	runner.queue(make_command("build"));
-
-	const auto total = tools::runner::head_lines + tools::runner::tail_lines + 500;
-
-	for (size_t i = 0; i < total; ++i) spawner.live[0]->say(std::format("line {}", i));
-
-	spawner.live[0]->exit_with(0);
-
-	should::is_equal(size_t{500}, finished.dropped_lines, "the middle is what goes");
-	should::is_equal(tools::runner::head_lines + tools::runner::tail_lines + 1, finished.output.size(),
-	                 "the beginning, a marker and the end");
-	should::is_equal("line 0", finished.output[0].text, "the beginning is kept");
-	should::is_equal(std::format("line {}", total - 1), finished.output.back().text, "and so is the end");
-}
-
-// Stop means stop: what was waiting behind the running command goes too
-static void should_stop_everything_waiting()
-{
-	fake_spawner spawner;
-	tools::runner runner;
-	runner.spawn = spawner.function();
-
-	std::vector<tools::result> finished;
-	runner.on_finished = [&](const tools::result& r)
-	{
-		finished.push_back(r);
-	};
-
-	runner.queue(make_command("build"));
-	runner.queue(make_command("test"));
-	runner.stop_all();
-
-	should::is_equal(size_t{1}, spawner.live.size(), "the waiting run never started");
-	should::is_equal(size_t{1}, finished.size());
-	should::is_equal_true(finished[0].cancelled, "and the running one was stopped");
-	should::is_equal(false, runner.busy());
-}
-
-// F8 works while a build is still running, and the Output pane knows which line began each one
-static void should_report_diagnostics_as_they_arrive()
-{
-	fake_spawner spawner;
-	tools::runner runner;
-	runner.spawn = spawner.function();
-
-	std::vector<std::pair<std::string, bool>> lines;
-	runner.on_output = [&](const tools::output_line& line, const bool starts_diagnostic)
-	{
-		lines.emplace_back(line.text, starts_diagnostic);
-	};
-
-	tools::result finished;
-	runner.on_finished = [&](const tools::result& r)
-	{
-		finished = r;
-	};
-	runner.queue(make_command("build"));
-
-	spawner.live[0]->say("[1/2] Building CXX object a.obj");
-	spawner.live[0]->say("\x1b[31ma.cpp(1,1): error C2065: 'x': undeclared identifier\x1b[0m", true);
-	spawner.live[0]->say("a.cpp(1,1): note: see declaration of 'x'", true);
-
-	should::is_equal(size_t{1}, runner.diagnostics().size(), "the error is known before the run ends");
-	should::is_equal("1/2", runner.progress(), "and so is how far the build got");
-
-	spawner.live[0]->say("FAILED: a.obj");
-	spawner.live[0]->exit_with(1);
-
-	should::is_equal(size_t{4}, lines.size(), "every line is reported");
-	should::is_equal("a.cpp(1,1): error C2065: 'x': undeclared identifier", lines[1].first, "without escapes");
-	should::is_equal_true(lines[1].second, "the error begins a diagnostic");
-	should::is_equal(false, lines[2].second, "its note belongs to it");
-	should::is_equal(false, lines[0].second || lines[3].second, "progress and FAILED do not");
-	should::is_equal(size_t{1}, finished.failed_targets.size(), "the failed target is in the result");
-	should::is_equal(size_t{1}, finished.diagnostics[0].notes.size(), "with the note attached");
-}
-
-// The Output pane reads one line at a time, without the parser's context
-static void should_parse_a_single_output_line()
-{
-	tools::diagnostic d;
-
-	should::is_equal_true(tools::parse_line(R"(  C:\src\a.cpp(12,5): error C2065: 'x': undeclared)", d),
-	                      "an indented msvc error");
-	should::is_equal(R"(C:\src\a.cpp)", d.file);
-	should::is_equal(12, d.line);
-	should::is_equal(5, d.column);
-	should::is_equal_true(d.level == tools::severity::error, "an error");
-
-	should::is_equal_true(tools::parse_line("src/b.h:7:3: warning: unused variable 'y'", d), "a clang warning");
-	should::is_equal("src/b.h", d.file);
-	should::is_equal(7, d.line);
-	should::is_equal_true(d.level == tools::severity::warning, "a warning");
-
-	should::is_equal_true(tools::parse_line(R"(C:\src\a.h(3): note: see declaration of 'x')", d),
-	                      "a note names a place too");
-	should::is_equal(3, d.line);
-	should::is_equal_true(d.level == tools::severity::note, "a note");
-
-	should::is_equal_true(tools::parse_line("CMake Error at CMakeLists.txt:12 (add_executable):", d), "cmake");
-	should::is_equal("CMakeLists.txt", d.file);
-	should::is_equal(12, d.line);
-
-	should::is_equal_true(tools::parse_line("LINK : fatal error LNK1104: cannot open file 'a.exe'", d),
-	                      "a linker error");
-	should::is_equal(0, d.line, "which names no line");
-
-	for (const auto line : {"", "dd: debug build", "[3/10] Building CXX object a.obj", "debug built",
-	                        "  Log: C:\\Temp\\dd-logs\\a.log", "-- Configuring done (0.4s)"})
-		should::is_equal(false, tools::parse_line(line, d), std::format("'{}' is not a diagnostic", line));
 }
 
 //
@@ -1047,12 +528,12 @@ static void should_index_this_repository()
 		{"open_path_and_select", "app_state"}, // an out-of-line member definition
 		{"tokenize", "cpp"},                   // a free function in a namespace
 		{"keyword_of", "cpp"},
-		{"strip_ansi", "tools"},
-		{"output_parser", "tools"},           // a class inside a namespace
-		{"add_line", "tools::output_parser"}, // a method declared in a class body
-		{"symbol", "cpp"},                    // a struct
+		{"analyse_file", "review"},
+		{"batch_process", "trends"},       // a class inside a namespace
+		{"read", "trends::batch_process"}, // a method declared in a class body
+		{"symbol", "cpp"},                 // a struct
 		{"parse_declarations", "cpp"},
-		{"runner", "tools"},
+		{"status_runner", "git"},
 	};
 
 	for (const auto& [name, scope] : expected)
@@ -1096,6 +577,691 @@ static void should_read_the_qualifier_before_a_name()
 	should::is_equal_true(cpp::scope_matches("std", "::std"), "which it does");
 }
 
+static void should_record_declaration_ranges_enclosing_scopes_and_includes()
+{
+	const char* src = "#include \"widget.h\"\n"
+					  "#include <vector>\n"
+					  "namespace demo {\n"
+					  "struct Engine {\n"
+					  "\tint run(int x) {\n"
+					  "\t\tint y = x + 1;\n"
+					  "\t\treturn y;\n"
+					  "\t}\n"
+					  "\tvoid stop() {\n"
+					  "\t}\n"
+					  "};\n"
+					  "}\n";
+
+	cpp::index idx;
+	const auto fid = idx.add_file("engine.cpp");
+	idx.update_file(fid, src);
+
+	const auto incs = idx.includes_in_file(fid);
+	should::is_equal(size_t{2}, incs.size(), "captures both local and angled #includes");
+	should::is_equal("widget.h", std::string(idx.include_name(incs[0])), "first include name");
+	should::is_equal(false, incs[0].angled, "local include is not angled");
+	should::is_equal("vector", std::string(idx.include_name(incs[1])), "second include name");
+	should::is_equal(true, incs[1].angled, "system include is angled");
+
+	// Line 6 (0-based) is inside demo -> Engine -> run
+	const auto enc = idx.enclosing_symbols(fid, 6);
+	should::is_equal(size_t{3}, enc.size(), "enclosing_symbols returns namespace, struct and function");
+	should::is_equal("demo", std::string(idx.name_of(enc[0])), "outermost scope is namespace");
+	should::is_equal("Engine", std::string(idx.name_of(enc[1])), "middle scope is struct");
+	should::is_equal("run", std::string(idx.name_of(enc[2])), "innermost scope is function");
+
+	// Changed line 6 hits Engine and run, not stop
+	const std::array<int, 1> changed{6};
+	const auto hit = idx.changed_symbols(fid, changed);
+	bool saw_run = false, saw_stop = false;
+	for (const auto& s : hit)
+	{
+		if (idx.name_of(s) == "run") saw_run = true;
+		if (idx.name_of(s) == "stop") saw_stop = true;
+	}
+	should::is_equal_true(saw_run, "changed_symbols reports modified function");
+	should::is_equal(false, saw_stop, "changed_symbols ignores untouched sibling function");
+}
+
+static void should_find_lexical_references_skipping_comments_and_strings()
+{
+	const char* src = "// compute_value in comment should be ignored\n"
+					  "const char* msg = \"compute_value in string\";\n"
+					  "int compute_value(int n) {\n"
+					  "\treturn n * 2;\n"
+					  "}\n"
+					  "int caller() {\n"
+					  "\treturn compute_value(21);\n"
+					  "}\n";
+
+	auto idx = std::make_shared<cpp::index>();
+	const core::file_path p{R"(C:\repo\src\calc.cpp)"};
+	idx->update_file(idx->add_file(p.str()), src);
+
+	std::vector<cpp::reference_file_input> inputs{{p, src, 0}};
+	const auto res = cpp::find_references("compute_value", std::move(inputs), idx);
+	should::is_equal(size_t{2}, res.matches.size(), "matches declaration and call, skipping comment and string");
+	should::is_equal(2, res.matches[0].line, "first match on declaration line");
+	should::is_equal(6, res.matches[1].line, "second match on call line");
+	should::is_equal("caller", res.matches[1].enclosing_symbol, "annotates call site with enclosing function");
+}
+
+static void should_find_test_counterpart()
+{
+	const std::vector<core::file_path> files{
+		core::file_path{R"(C:\repo\src\parser.cpp)"},
+		core::file_path{R"(C:\repo\src\parser.h)"},
+		core::file_path{R"(C:\repo\tests\test_parser.cpp)"},
+		core::file_path{R"(C:\repo\tests\test_other.cpp)"},
+	};
+	const auto test_for_impl = cpp::find_test_counterpart(files[0], files);
+	should::is_equal_true(test_for_impl.has_value() && *test_for_impl == files[2],
+	                      "finds test file for implementation");
+
+	const auto impl_for_test = cpp::find_test_counterpart(files[2], files);
+	should::is_equal_true(impl_for_test.has_value() && (*impl_for_test == files[0] || *impl_for_test == files[1]),
+	                      "finds implementation file for test");
+}
+
+static void should_parse_read_only_git_history_and_bursts()
+{
+	const auto args = git::log_arguments(core::file_path{R"(C:\repo)"}, 250);
+	should::is_equal_true(std::ranges::find(args, "--no-optional-locks") != args.end(), "git log uses read-only flag");
+	should::is_equal_true(std::ranges::find(args, "--max-count=250") != args.end(), "git log bounds commit depth");
+
+	const char* sample = "@aaa111222333\t1765324800\tAlice\tAdd explore view\n"
+						 "120\t15\tsrc/view_explore.cpp\n"
+						 "30\t5\tsrc/app.cpp\n"
+						 "\n"
+						 "@bbb444555666\t1765238400\tAlice\tAdd sidebar charts\n"
+						 "80\t10\tsrc/sidebar_charts.cpp\n"
+						 "10\t2\tsrc/app.cpp\n"
+						 "\n"
+						 "@ccc777888999\t1760000000\tBob\tInitial commit\n"
+						 "50\t0\tsrc/app.cpp\n";
+
+	const auto h = git::parse_history(sample, core::file_path{R"(C:\repo)"}, "repo", code::unix_to_day(1765324800));
+	should::is_equal(size_t{3}, h.commits.size(), "parses all commits");
+	should::is_equal(size_t{3}, h.paths.size(), "interns unique paths");
+	const auto* app_churn = h.find_churn("src/app.cpp");
+	should::is_equal_true(app_churn != nullptr && app_churn->commits == 3 && app_churn->added == 90,
+	                      "aggregates per-file commits and added lines");
+	should::is_equal_true(h.days.size() == 3, "groups commits into calendar days");
+	should::is_equal_true(!h.bursts.empty(), "detects semantic change bursts");
+	should::is_equal(2, static_cast<int>(h.bursts.front().commits), "merges adjacent days into one burst");
+}
+
+static void should_build_explore_model_and_cull_large_treemap()
+{
+	explore::build_request req;
+	req.root_path = core::file_path{R"(C:\big)"};
+	req.root_name = "big";
+	req.today = code::unix_to_day(1765324800);
+
+	// Synthesize 4,000 files across 20 modules to verify large-codebase treemap culling & hotspot ranking.
+	req.files.reserve(4000);
+	for (int m = 0; m < 20; ++m)
+	{
+		for (int f = 0; f < 200; ++f)
+		{
+			const auto rel = std::format("mod{:02d}/file_{:03d}.{}", m, f, (f % 3 == 0) ? "h" : "cpp");
+			const auto name = std::format("file_{:03d}.{}", f, (f % 3 == 0) ? "h" : "cpp");
+			const auto full = core::file_path{std::format(R"(C:\big\mod{:02d}\{})", m, name)};
+			req.files.push_back({full, rel, name, static_cast<uint64_t>(500 + (f * 37) % 20000),
+			                     core::date_t::from_days(req.today - static_cast<uint32_t>(f % 30)).to_int64()});
+		}
+	}
+
+	const auto model = explore::build_model(req);
+	should::is_equal(size_t{4000}, model->files.size(), "stores all 4000 files");
+	should::is_equal_true(model->hotspots.size() <= 400 && !model->hotspots.empty(),
+	                      "caps hotspot scatter plot at 400");
+	should::is_equal_true(!model->days.empty(), "populates mtime timeline fallback");
+
+	const auto tiles = explore::layout_treemap(*model, 0, {0, 0, 640, 480}, 18, 4);
+	should::is_equal_true(!tiles.empty() && tiles.size() < 2000,
+	                      "detail culling keeps rendered treemap tile count bounded for huge codebases");
+}
+
+static void should_index_real_world_oss_cpp_idioms()
+{
+	const char* src = "class JXL_EXPORT [[nodiscard]] Decoder final : public Base {\n"
+					  "\tvoid decode();\n"
+					  "};\n"
+					  "struct __declspec(dllexport) alignas(64) CacheNode {\n"
+					  "\tint key;\n"
+					  "};\n"
+					  "struct Outer::Inner {\n"
+					  "\tvoid nested_fn() {}\n"
+					  "};\n"
+					  "typedef struct {\n"
+					  "\tint w;\n"
+					  "\tint h;\n"
+					  "} AVSize;\n"
+					  "typedef struct AVPacket {\n"
+					  "\tint size;\n"
+					  "} AVPacket;\n"
+					  "HWY_BEFORE_NAMESPACE()\n"
+					  "namespace hwy {\n"
+					  "\tvoid simd_kernel() { int local = 0; }\n"
+					  "}\n"
+					  "template<typename T>\n"
+					  "void check_concept(T t) requires requires(T x) { x.foo(); } {\n"
+					  "\tt.foo();\n"
+					  "}\n";
+
+	cpp::index idx;
+	const auto fid = idx.add_file("oss.cpp");
+	idx.update_file(fid, src);
+
+	auto has = [&](const std::string_view name, const cpp::symbol_kind kind, const std::string_view scope = {})
+	{
+		for (const auto& s : idx.find(name))
+			if (s.kind == kind && (scope.empty() || idx.scope_of(s) == scope)) return true;
+		return false;
+	};
+
+	should::is_equal_true(has("Decoder", cpp::symbol_kind::class_type),
+	                      "indexes class after export macro and attribute");
+	should::is_equal_true(has("decode", cpp::symbol_kind::function, "Decoder"), "indexes method inside exported class");
+	should::is_equal_true(has("CacheNode", cpp::symbol_kind::struct_type),
+	                      "indexes struct after __declspec and alignas");
+	should::is_equal_true(has("Inner", cpp::symbol_kind::struct_type, "Outer"),
+	                      "indexes out-of-line Outer::Inner struct");
+	should::is_equal_true(has("nested_fn", cpp::symbol_kind::function, "Outer::Inner"),
+	                      "indexes method in Outer::Inner");
+	should::is_equal_true(has("AVSize", cpp::symbol_kind::type_alias), "indexes anonymous typedef struct name");
+	should::is_equal_true(has("AVPacket", cpp::symbol_kind::struct_type), "indexes named typedef struct");
+	should::is_equal(size_t{1}, idx.find("AVPacket").size(), "does not duplicate named typedef struct");
+	should::is_equal_true(has("simd_kernel", cpp::symbol_kind::function, "hwy"),
+	                      "indexes namespace after un-semicoloned macro call");
+	should::is_equal_true(has("check_concept", cpp::symbol_kind::function),
+	                      "indexes C++20 function with requires-expression");
+}
+
+static void should_build_and_query_reverse_index()
+{
+	const char* file0 = "// secret_comment_only\n"
+						"int alpha_helper(int x) {\n"
+						"\treturn body_only_callee(x) + 1;\n"
+						"}\n";
+	const char* file1 = "const char* s = \"body_only_callee\";\n"
+						"void beta_worker() {\n"
+						"\talpha_helper(42);\n"
+						"}\n";
+
+	cpp::name_table names;
+	std::vector<idx::reverse_index::file_tokens> per_file;
+	idx::file_token_collector col;
+
+	const std::array<std::string_view, 2> texts{file0, file1};
+	for (uint32_t fid = 0; fid < 2; ++fid)
+	{
+		col.reset();
+		(void)cpp::parse_declarations(texts[fid], fid, names, nullptr, &col);
+		col.extract_trigrams(texts[fid]);
+		col.finish_file();
+		per_file.push_back({fid, std::vector<uint64_t>(col.idents().begin(), col.idents().end()),
+		                    std::vector<uint32_t>(col.trigrams().begin(), col.trigrams().end())});
+	}
+
+	const std::vector<core::file_path> paths{core::file_path{R"(C:\repo\a.cpp)"}, core::file_path{R"(C:\repo\b.cpp)"}};
+	const auto rev = idx::reverse_index::build(paths, std::move(per_file));
+
+	const auto h_alpha = rev->files_with_ident("alpha_helper");
+	should::is_equal(size_t{2}, h_alpha.size(), "alpha_helper appears in both files (decl + body call)");
+
+	const auto h_body = rev->files_with_ident("body_only_callee");
+	should::is_equal(size_t{1}, h_body.size(),
+	                 "body_only_callee indexed from function body, skipped in string literal");
+	should::is_equal(0, static_cast<int>(h_body[0]), "body_only_callee maps to file 0 only");
+
+	const auto h_comment = rev->files_with_ident("secret_comment_only");
+	should::is_equal(size_t{0}, h_comment.size(), "comment-only identifier is not indexed");
+
+	const auto tri_beta = rev->candidate_files_for_substring("BETA_WORK");
+	should::is_equal_true(tri_beta.has_value() && tri_beta->size() == 1 && (*tri_beta)[0] == 1u,
+	                      "case-folded trigram lookup narrows substring to exact file");
+
+	const auto tri_none = rev->candidate_files_for_substring("zz_nonexistent_token_99");
+	should::is_equal_true(tri_none.has_value() && tri_none->empty(), "absent trigram returns empty candidate set");
+
+	const auto tri_short = rev->candidate_files_for_substring("ab");
+	should::is_equal(false, tri_short.has_value(), "queries under 3 chars fall back cleanly");
+}
+
+static void should_index_rust_csharp_typescript_and_python()
+{
+	// Rust: nested block comments, raw strings, lifetimes, traits, impl blocks, mod/use
+	const char* rs_src = "/* outer /* nested */ comment fn fake_fn() {} */\n"
+						 "mod engine;\n"
+						 "use crate::core::Config;\n"
+						 "pub trait Runner<'a> {\n"
+						 "\tfn start(&self, cfg: &'a Config);\n"
+						 "}\n"
+						 "pub struct Worker {\n"
+						 "\tid: u32,\n"
+						 "}\n"
+						 "impl<'a> Runner<'a> for Worker {\n"
+						 "\tfn start(&self, _cfg: &'a Config) {\n"
+						 "\t\tlet s = r#\"fn not_a_func() {}\"#;\n"
+						 "\t\tlet _ = s;\n"
+						 "\t}\n"
+						 "}\n";
+
+	cpp::index idx;
+	const auto rs_f = idx.add_file(R"(C:\repo\src\worker.rs)");
+	idx.update_file(rs_f, rs_src);
+	should::is_equal(static_cast<int>(code::source_lang::rust), static_cast<int>(idx.file_language(rs_f)),
+	                 "detects Rust language");
+	should::is_equal(size_t{0}, idx.find("fake_fn").size(), "skips Rust nested block comments");
+	should::is_equal(size_t{0}, idx.find("not_a_func").size(), "skips Rust raw string literals");
+	should::is_equal_true(!idx.find("Runner").empty() && idx.find("Runner")[0].kind == cpp::symbol_kind::trait_type,
+	                      "indexes Rust trait");
+	should::is_equal_true(!idx.find("Worker").empty() && idx.find("Worker")[0].kind == cpp::symbol_kind::struct_type,
+	                      "indexes Rust struct");
+	bool found_impl_start = false;
+	for (const auto& s : idx.find("start"))
+		if (idx.scope_of(s) == "Worker" && s.end_line > s.line) found_impl_start = true;
+	should::is_equal_true(found_impl_start, "indexes Rust impl method scoped to Worker with end_line");
+	should::is_equal_true(idx.includes_in_file(rs_f).size() >= 2, "captures Rust mod and use imports");
+
+	// C#: file-scoped namespace, verbatim/raw strings, class, record, interface, property, method
+	const char* cs_src = "using System.Collections.Generic;\n"
+						 "namespace Acme.Storage;\n"
+						 "public interface IStore {\n"
+						 "\tint Count { get; }\n"
+						 "}\n"
+						 "public sealed class BlobStore : IStore {\n"
+						 "\tpublic int Count { get; private set; }\n"
+						 "\tpublic string ReadAll() {\n"
+						 "\t\tvar s = @\"class FakeClass {}\";\n"
+						 "\t\treturn s;\n"
+						 "\t}\n"
+						 "}\n"
+						 "public record StorageItem(string Key, long Size);\n";
+
+	const auto cs_f = idx.add_file(R"(C:\repo\src\BlobStore.cs)");
+	idx.update_file(cs_f, cs_src);
+	should::is_equal(size_t{0}, idx.find("FakeClass").size(), "skips C# verbatim string");
+	should::is_equal_true(!idx.find("IStore").empty() && idx.find("IStore")[0].kind == cpp::symbol_kind::interface_type,
+	                      "indexes C# interface");
+	should::is_equal_true(!idx.find("BlobStore").empty() && idx.scope_of(idx.find("BlobStore")[0]) == "Acme.Storage",
+	                      "scopes C# class under file-scoped namespace");
+	bool found_read_all = false;
+	for (const auto& s : idx.find("ReadAll"))
+		if (idx.scope_of(s) == "Acme.Storage.BlobStore" && s.end_line > s.line) found_read_all = true;
+	should::is_equal_true(found_read_all, "indexes C# method with enclosing scope and end_line");
+	should::is_equal_true(!idx.find("StorageItem").empty(), "indexes C# positional record");
+	should::is_equal_true(!idx.includes_in_file(cs_f).empty(), "captures C# using directive");
+
+	// TypeScript & Python
+	const char* ts_src = "import { Engine } from './engine';\n"
+						 "export interface PanelProps { title: string; }\n"
+						 "export class PanelView {\n"
+						 "\trender() {\n"
+						 "\t\treturn `class FakeTs {}`;\n"
+						 "\t}\n"
+						 "}\n";
+	const auto ts_f = idx.add_file(R"(C:\repo\web\panel.ts)");
+	idx.update_file(ts_f, ts_src);
+	should::is_equal(size_t{0}, idx.find("FakeTs").size(), "skips TS template string");
+	should::is_equal_true(!idx.find("PanelProps").empty() && !idx.find("PanelView").empty(),
+	                      "indexes TS interface and class");
+	should::is_equal_true(!idx.includes_in_file(ts_f).empty(), "captures TS import");
+
+	const char* py_src = "from core import utils\n"
+						 "class Pipeline:\n"
+						 "    def run(self, x):\n"
+						 "        return x + 1\n"
+						 "def helper():\n"
+						 "    return 0\n";
+	const auto py_f = idx.add_file(R"(C:\repo\scripts\pipe.py)");
+	idx.update_file(py_f, py_src);
+	should::is_equal_true(!idx.find("Pipeline").empty() && !idx.find("helper").empty(),
+	                      "indexes Python class and function");
+	const auto py_enc = idx.enclosing_symbols(py_f, 3);
+	should::is_equal_true(py_enc.size() == 2 && idx.name_of(py_enc[0]) == "Pipeline" && idx.name_of(py_enc[1]) == "run",
+	                      "tracks Python indentation enclosing scopes");
+}
+
+static void should_prioritize_code_and_polyglot_graphs_in_explore()
+{
+	platform::test::temp_files tmp;
+	const auto root = tmp.folder();
+	const auto cargo_path = root.combine_file("Cargo.toml");
+	const auto csproj_path = root.combine_file("Core.csproj");
+	const auto rs_mod = root.combine("src").combine("client").combine_file("mod.rs");
+	const auto rs_main = root.combine("src").combine_file("main.rs");
+	const auto cs_ns = root.combine("cs").combine_file("Cache.cs");
+	const auto cs_use = root.combine("cs").combine_file("App.cs");
+	const auto big_json = root.combine("data").combine_file("heap_dump.json");
+
+	const auto write = [](const core::file_path& p, const std::string_view text)
+	{
+		std::filesystem::create_directories(platform::to_stream_path(p).parent_path());
+		if (const auto f = platform::open_file(p, platform::file_open_mode::create))
+			(void)f->write(reinterpret_cast<const uint8_t*>(text.data()), static_cast<uint32_t>(text.size()));
+	};
+	write(cargo_path, "[package]\nname = \"demo_crate\"\n[dependencies]\n");
+	write(csproj_path, "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n");
+	write(rs_mod, "pub struct Client {}\n");
+	write(rs_main, "use crate::client::Client;\nfn main() {}\n");
+	write(cs_ns, "namespace Acme.Cache;\npublic class CacheStore {}\n");
+	write(cs_use, "using Acme.Cache;\npublic class Runner {}\n");
+
+	auto cpp_idx = std::make_shared<cpp::index>();
+	const std::array<std::pair<core::file_path, std::string_view>, 4> sources = {{
+		{rs_mod, "pub struct Client {}\n"},
+		{rs_main, "use crate::client::Client;\nfn main() {}\n"},
+		{cs_ns, "namespace Acme.Cache;\npublic class CacheStore {}\n"},
+		{cs_use, "using Acme.Cache;\npublic class Runner {}\n"},
+	}};
+	for (const auto& [p, text] : sources)
+	{
+		const auto fid = cpp_idx->add_file(p.str());
+		cpp_idx->update_file(fid, text);
+	}
+
+	explore::build_request req;
+	req.root_path = core::file_path{root.text()};
+	req.root_name = "demo";
+	req.cpp_index = cpp_idx;
+	req.files = {
+		{cargo_path, "Cargo.toml", "Cargo.toml", 48, 0},
+		{csproj_path, "Core.csproj", "Core.csproj", 48, 0},
+		{rs_mod, "src/client/mod.rs", "mod.rs", 25000, 0},
+		{rs_main, "src/main.rs", "main.rs", 25000, 0},
+		{cs_ns, "cs/Cache.cs", "Cache.cs", 25000, 0},
+		{cs_use, "cs/App.cs", "App.cs", 25000, 0},
+		{big_json, "data/heap_dump.json", "heap_dump.json", 50000000, 0}, // 50 MB JSON dump
+	};
+	explore::build_request::repo_snap r;
+	r.path = core::file_path{root.text()};
+	r.name = "demo";
+	cmake::target_info cm_target;
+	cm_target.name = "demo_cpp";
+	cm_target.type = "EXECUTABLE";
+	r.targets.push_back(std::move(cm_target));
+	req.repos.push_back(std::move(r));
+
+	const auto m = explore::build_model(req);
+	should::is_equal_true(m->predominantly_polyglot, "detects predominantly polyglot workspace");
+
+	// 1. 50 MB JSON data file is capped at 16 KB in the treemap so code dominates!
+	uint64_t json_weight = 0;
+	uint64_t rs_weight = 0;
+	for (const auto& n : m->tree)
+	{
+		if (n.name == "heap_dump.json") json_weight = n.weight;
+		if (n.name == "main.rs") rs_weight = n.weight;
+	}
+	should::is_equal_true(json_weight <= 16384 && rs_weight > json_weight,
+	                      "caps large non-code data blobs so source code dominates the treemap");
+	for (const auto& hp : m->hotspots)
+		should::is_equal_true(code::is_code_category(m->files[hp.file_id].cat),
+		                      "hotspots exclude non-code data fixtures");
+
+	// 2. Mixed targets graph keeps CMake + Cargo + .csproj together!
+	bool has_cmake = false, has_cargo = false, has_csproj = false;
+	for (const auto& tn : m->targets_graph.nodes)
+	{
+		if (tn.label == "demo_cpp") has_cmake = true;
+		if (tn.label == "demo_crate") has_cargo = true;
+		if (tn.label == "Core") has_csproj = true;
+	}
+	should::is_equal_true(has_cmake && has_cargo && has_csproj,
+	                      "mixed workspace Targets graph includes CMake, Cargo, and .csproj together");
+
+	// 3. Rust mod.rs parent-module & C# namespace using both resolve real import edges!
+	should::is_equal_true(m->total_include_edges >= 2,
+	                      "resolves Rust crate::client::Client -> client/mod.rs and C# using Acme.Cache -> Cache.cs");
+}
+
+static void should_measure_complexity_cycles_dsm_temporal_coupling_and_change_briefing()
+{
+	// 1. Cognitive Complexity & Max Nesting across C++, Rust, C#, Python
+	cpp::index idx;
+	const char* cpp_src = "int flat(int x) {\n"
+						  "  if (x < 0) return -1;\n"
+						  "  else if (x == 0) return 0;\n"
+						  "  else if (x == 1) return 1;\n"
+						  "  return x;\n"
+						  "}\n"
+						  "int nested(int a, int b, int c, int d) {\n"
+						  "  if (a) {\n"
+						  "    for (int i = 0; i < b; ++i) {\n"
+						  "      if (c && d || a) {\n"
+						  "        while (d > 0) { --d; }\n"
+						  "      }\n"
+						  "    }\n"
+						  "  }\n"
+						  "  return a;\n"
+						  "}\n";
+	const auto cf = idx.add_file(R"(C:\repo\cx.cpp)");
+	idx.update_file(cf, cpp_src);
+	const auto flat_s = idx.find("flat");
+	const auto nest_s = idx.find("nested");
+	should::is_equal_true(flat_s.size() == 1 && flat_s[0].complexity == 3 && flat_s[0].max_nesting == 1,
+	                      "flat else-if chain has low cognitive complexity (3) and nesting 1");
+	should::is_equal_true(nest_s.size() == 1 && nest_s[0].complexity > flat_s[0].complexity + 6 &&
+	                          nest_s[0].max_nesting >= 4,
+	                      "deeply nested loops/conditions produce high cognitive complexity and nesting >= 4");
+
+	const char* rs_src = "fn check(v: &[i32]) -> i32 {\n"
+						 "  for x in v {\n"
+						 "    if *x > 0 {\n"
+						 "      match *x { 1 => return 1, _ => {} }\n"
+						 "    }\n"
+						 "  }\n"
+						 "  0\n"
+						 "}\n";
+	const auto rf = idx.add_file(R"(C:\repo\lib.rs)");
+	idx.update_file(rf, rs_src);
+	const auto rs_fn = idx.find("check");
+	should::is_equal_true(rs_fn.size() == 1 && rs_fn[0].complexity >= 6 && rs_fn[0].max_nesting >= 3,
+	                      "measures Rust cognitive complexity and nesting");
+
+	const char* py_src = "def decide(xs):\n"
+						 "    for x in xs:\n"
+						 "        if x > 0:\n"
+						 "            while x > 1:\n"
+						 "                x -= 1\n"
+						 "    return 0\n";
+	const auto pf = idx.add_file(R"(C:\repo\script.py)");
+	idx.update_file(pf, py_src);
+	const auto py_fn = idx.find("decide");
+	should::is_equal_true(py_fn.size() == 1 && py_fn[0].complexity >= 6 && py_fn[0].max_nesting >= 3,
+	                      "measures Python indentation-based cognitive complexity and nesting");
+
+	// 2. Temporal / Change Coupling mined from git history
+	const std::string fake_log = "@aaa1\t1700000100\tdev\tfeat: step 1\n10\t2\tsrc/core.h\n20\t5\tsrc/core_tests.cpp\n"
+								 "@aaa2\t1700000200\tdev\tfeat: step 2\n8\t1\tsrc/core.h\n12\t3\tsrc/core_tests.cpp\n"
+								 "@aaa3\t1700000300\tdev\tfeat: step 3\n5\t2\tsrc/core.h\n9\t1\tsrc/core_tests.cpp\n"
+								 "@aaa4\t1700000400\tdev\tfeat: step 4\n4\t0\tsrc/other.cpp\n";
+	const auto hist = git::parse_history(fake_log, core::file_path{R"(C:\repo)"}, "repo");
+	should::is_equal_true(!hist.temporal_couples.empty() && hist.temporal_couples[0].shared_commits == 3 &&
+	                          hist.temporal_couples[0].strength >= 0.99f,
+	                      "mines temporal co-change pairs with strength from git history");
+
+	// 3. Tarjan SCC Cycles, Lakos NCCD, DSM, Duplicate Blocks & Change Briefing (blast radius + missing test)
+	platform::test::temp_files tmp;
+	const auto root = tmp.folder();
+	const auto a_h = root.combine("src").combine_file("a.h");
+	const auto b_h = root.combine("src").combine_file("b.h");
+	const auto c_cpp = root.combine("src").combine_file("c.cpp");
+	const auto a_test = root.combine("src").combine_file("a_tests.cpp");
+	const auto write = [](const core::file_path& p, const std::string_view text)
+	{
+		std::filesystem::create_directories(platform::to_stream_path(p).parent_path());
+		if (const auto f = platform::open_file(p, platform::file_open_mode::create))
+			(void)f->write(reinterpret_cast<const uint8_t*>(text.data()), static_cast<uint32_t>(text.size()));
+	};
+	const std::string a_src = "#include \"b.h\"\n"
+							  "int dup_work(int x) {\n"
+							  "  int value_alpha = x * 10 + 1;\n"
+							  "  int value_beta  = value_alpha + 2;\n"
+							  "  int value_gamma = value_beta * 3;\n"
+							  "  int value_delta = value_gamma - 4;\n"
+							  "  int value_alpha = x * 10 + 1;\n"
+							  "  int value_beta  = value_alpha + 2;\n"
+							  "  int value_gamma = value_beta * 3;\n"
+							  "  int value_delta = value_gamma - 4;\n"
+							  "  return value_delta;\n"
+							  "}\n";
+	const std::string b_src = "#include \"a.h\"\nstruct B { int v; };\n";
+	const std::string c_src = "#include \"a.h\"\nint main() { return dup_work(1); }\n";
+	const std::string t_src = "#include \"a.h\"\nvoid test_a() {}\n";
+	write(a_h, a_src);
+	write(b_h, b_src);
+	write(c_cpp, c_src);
+	write(a_test, t_src);
+
+	auto cidx = std::make_shared<cpp::index>();
+	for (const auto& [p, txt] : std::array<std::pair<core::file_path, std::string_view>, 4>{{
+			 {a_h, a_src}, {b_h, b_src}, {c_cpp, c_src}, {a_test, t_src}}})
+	{
+		const auto fid = cidx->add_file(p.str());
+		cidx->update_file(fid, txt);
+	}
+
+	explore::build_request req;
+	req.root_path = core::file_path{root.text()};
+	req.root_name = "cyc";
+	req.cpp_index = cidx;
+	req.files = {
+		{a_h, "src/a.h", "a.h", a_src.size(), 0},
+		{b_h, "src/b.h", "b.h", b_src.size(), 0},
+		{c_cpp, "src/c.cpp", "c.cpp", c_src.size(), 0},
+		{a_test, "src/a_tests.cpp", "a_tests.cpp", t_src.size(), 0},
+	};
+	explore::build_request::repo_snap r;
+	r.path = core::file_path{root.text()};
+	r.name = "cyc";
+	r.git = true;
+	r.status_known = true;
+	r.status.files.push_back({.path = "src/a.h", .code = 'M', .added = 12, .removed = 2});
+	req.repos.push_back(std::move(r));
+
+	const auto m = explore::build_model(req);
+	should::is_equal(size_t{1}, static_cast<size_t>(m->cycle_count), "Tarjan SCC detects a.h <-> b.h cycle");
+	should::is_equal_true(m->dsm.nodes.size() >= 3 && m->dsm.cycle_cells >= 1,
+	                      "DSM flags cyclic dependency above diagonal");
+	should::is_equal(size_t{1}, static_cast<size_t>(m->changes.total_changed_files), "briefing tracks changed a.h");
+	should::is_equal_true(m->changes.changed_in_cycles == 1, "briefing flags changed file in cycle");
+	should::is_equal_true(m->changes.total_duplicate_blocks >= 1, "briefing detects copy-pasted 4-line block");
+	should::is_equal_true(m->changes.blast_radius_files.size() >= 2,
+	                      "briefing computes untouched blast-radius dependents (b.h, c.cpp, a_tests.cpp)");
+	should::is_equal_true(m->changes.missing_test_count == 1, "briefing flags untouched paired test a_tests.cpp");
+	should::is_equal_true(!m->changes.impact_graph.nodes.empty(), "briefing builds causal Change Impact Graph");
+	should::is_equal_true(m->cycles.size() == 1 && m->cycles[0].file_ids.size() == 2,
+	                      "records exact Tarjan SCC cycle member list");
+
+	// 4. Bare angled C stdlib `#include <locale.h>` must not match `platform/locale.h`, and JS `./` relative imports
+	// must resolve cleanly without false cycles!
+	const auto dialect_h = root.combine("core").combine_file("dialect.h");
+	const auto plat_loc_h = root.combine("platform").combine_file("locale.h");
+	const auto js_a = root.combine("web").combine_file("main.js");
+	const auto js_b = root.combine("web").combine_file("config.js");
+	const auto codec_h = root.combine("lib").combine_file("codec.h");
+	const auto codec_detail_h = root.combine("lib").combine("detail").combine_file("codec.h");
+	const std::string dialect_src = "#include <locale.h>\nint dialect_fn() { return 1; }\n";
+	const std::string plat_loc_src = "#include \"core/dialect.h\"\nint loc_fn() { return 2; }\n";
+	const std::string js_a_src = "const cfg = require('./config');\nfunction run() { return cfg; }\n";
+	const std::string js_b_src = "function load() { return 1; }\n";
+	// A header that includes its definitions at its end, from a part that includes it back to stand alone
+	const std::string codec_src = "int decode(int v);\n#include \"lib/detail/codec.h\"\n";
+	const std::string codec_detail_src = "#include \"lib/codec.h\"\ninline int decode(int v) { return v; }\n";
+	write(dialect_h, dialect_src);
+	write(plat_loc_h, plat_loc_src);
+	write(js_a, js_a_src);
+	write(js_b, js_b_src);
+	write(codec_h, codec_src);
+	write(codec_detail_h, codec_detail_src);
+
+	auto cidx2 = std::make_shared<cpp::index>();
+	for (const auto& [p, txt] :
+	     std::array<std::pair<core::file_path, std::string_view>, 6>{{{dialect_h, dialect_src},
+	                                                                  {plat_loc_h, plat_loc_src},
+	                                                                  {js_a, js_a_src},
+	                                                                  {js_b, js_b_src},
+	                                                                  {codec_h, codec_src},
+	                                                                  {codec_detail_h, codec_detail_src}}})
+	{
+		const auto fid = cidx2->add_file(p.str());
+		cidx2->update_file(fid, txt);
+	}
+	explore::build_request req2;
+	req2.root_path = core::file_path{root.text()};
+	req2.root_name = "clean";
+	req2.cpp_index = cidx2;
+	req2.files = {
+		{dialect_h, "core/dialect.h", "dialect.h", dialect_src.size(), 0},
+		{plat_loc_h, "platform/locale.h", "locale.h", plat_loc_src.size(), 0},
+		{js_a, "web/main.js", "main.js", js_a_src.size(), 0},
+		{js_b, "web/config.js", "config.js", js_b_src.size(), 0},
+		{codec_h, "lib/codec.h", "codec.h", codec_src.size(), 0},
+		{codec_detail_h, "lib/detail/codec.h", "codec.h", codec_detail_src.size(), 0},
+	};
+	const auto m2 = explore::build_model(req2);
+	should::is_equal(
+		size_t{0}, static_cast<size_t>(m2->cycle_count),
+		"neither bare angled <locale.h> with platform/locale.h nor a header and its detail part is a cycle");
+	should::is_equal_true(m2->total_include_edges >= 2,
+	                      "resolves platform/locale.h -> core/dialect.h AND JS require('./config') -> web/config.js");
+
+	// 5. A Rust module names a file of its own crate: never its namesake in another crate, or another repository
+	const auto app_cargo = root.combine("one").combine("app").combine_file("Cargo.toml");
+	const auto app_client = root.combine("one").combine("app").combine("src").combine_file("client.rs");
+	const auto app_logging = root.combine("one").combine("app").combine("src").combine_file("logging.rs");
+	const auto util_cargo = root.combine("one").combine("util").combine_file("Cargo.toml");
+	const auto util_logging = root.combine("one").combine("util").combine("src").combine_file("logging.rs");
+	const auto two_logging = root.combine("two").combine("src").combine_file("logging.rs");
+	const std::string cargo_src = "[package]\nname = \"crate\"\n";
+	const std::string client_src = "use crate::logging;\npub fn connect() {}\n";
+	const std::string logging_src = "pub fn log() {}\n";
+	const std::string namesake_src = "use crate::client;\npub fn log() {}\n";
+	write(app_cargo, cargo_src);
+	write(util_cargo, cargo_src);
+	write(app_client, client_src);
+	write(app_logging, logging_src);
+	write(util_logging, namesake_src);
+	write(two_logging, namesake_src);
+	auto cidx3 = std::make_shared<cpp::index>();
+	for (const auto& [p, txt] :
+	     std::array<std::pair<core::file_path, std::string_view>, 4>{{{app_client, client_src},
+	                                                                  {app_logging, logging_src},
+	                                                                  {util_logging, namesake_src},
+	                                                                  {two_logging, namesake_src}}})
+	{
+		const auto fid = cidx3->add_file(p.str());
+		cidx3->update_file(fid, txt);
+	}
+	explore::build_request req3;
+	req3.root_path = core::file_path{root.text()};
+	req3.root_name = "rust";
+	req3.cpp_index = cidx3;
+	req3.files = {
+		{app_cargo, "one/app/Cargo.toml", "Cargo.toml", cargo_src.size(), 0},
+		{app_client, "one/app/src/client.rs", "client.rs", client_src.size(), 0},
+		{app_logging, "one/app/src/logging.rs", "logging.rs", logging_src.size(), 0},
+		{util_cargo, "one/util/Cargo.toml", "Cargo.toml", cargo_src.size(), 0},
+		{util_logging, "one/util/src/logging.rs", "logging.rs", namesake_src.size(), 0},
+		{two_logging, "two/src/logging.rs", "logging.rs", namesake_src.size(), 0},
+	};
+	for (const auto* name : {"one", "two"})
+	{
+		explore::build_request::repo_snap repo;
+		repo.path = core::file_path{root.combine(name).text()};
+		repo.name = name;
+		repo.git = true;
+		req3.repos.push_back(std::move(repo));
+	}
+	const auto m3 = explore::build_model(req3);
+	should::is_equal(1, static_cast<int>(m3->total_include_edges),
+	                 "app's client.rs uses its own logging.rs; util's and two's crate::client name no file of theirs");
+}
+
 void register_cpp_tests(tests& suite)
 {
 	// C++ lexer
@@ -1122,37 +1288,6 @@ void register_cpp_tests(tests& suite)
 	suite.register_test("should lex byte columns", should_lex_byte_columns);
 	suite.register_test("should highlight cpp source and header suffixes",
 	                    should_highlight_cpp_source_and_header_suffixes);
-
-	// Tool output
-	suite.register_test("should parse msvc diagnostics", should_parse_msvc_diagnostics);
-	suite.register_test("should parse msvc path containing parentheses", should_parse_msvc_path_containing_parentheses);
-	suite.register_test("should parse linker errors without a line", should_parse_linker_errors_without_a_line);
-	suite.register_test("should attach msvc notes to the diagnostic above",
-	                    should_attach_msvc_notes_to_the_diagnostic_above);
-	suite.register_test("should attach an indented template context", should_attach_an_indented_template_context);
-	suite.register_test("should parse clang diagnostics", should_parse_clang_diagnostics);
-	suite.register_test("should attach the include chain", should_attach_the_include_chain);
-	suite.register_test("should parse a cmake error block", should_parse_a_cmake_error_block);
-	suite.register_test("should parse a cmake error without a location", should_parse_a_cmake_error_without_a_location);
-	suite.register_test("should track ninja progress and failures", should_track_ninja_progress_and_failures);
-	suite.register_test("should parse ctest failures only", should_parse_ctest_failures_only);
-	suite.register_test("should parse a powershell error record", should_parse_a_powershell_error_record);
-	suite.register_test("should strip ansi sequences", should_strip_ansi_sequences);
-	suite.register_test("should ignore ordinary output", should_ignore_ordinary_output);
-	suite.register_test("should count by severity", should_count_by_severity);
-	suite.register_test("should parse a single output line", should_parse_a_single_output_line);
-
-	// Tool runner
-	suite.register_test("should run a tool and report its output", should_run_a_tool_and_report_its_output);
-	suite.register_test("should report a tool that could not start", should_report_a_tool_that_could_not_start);
-	suite.register_test("should queue a second run rather than refusing it",
-	                    should_queue_a_second_run_rather_than_refusing_it);
-	suite.register_test("should refuse a full queue", should_refuse_a_full_queue);
-	suite.register_test("should cancel a queued run", should_cancel_a_queued_run);
-	suite.register_test("should stop the running tool", should_stop_the_running_tool);
-	suite.register_test("should stop everything waiting", should_stop_everything_waiting);
-	suite.register_test("should bound the output it keeps", should_bound_the_output_it_keeps);
-	suite.register_test("should report diagnostics as they arrive", should_report_diagnostics_as_they_arrive);
 
 	// Declaration parser and symbol table
 	suite.register_test("should index namespaces and types", should_index_namespaces_and_types);
@@ -1187,4 +1322,20 @@ void register_cpp_tests(tests& suite)
 	suite.register_test("should replace a file when it is reparsed", should_replace_a_file_when_it_is_reparsed);
 	suite.register_test("should keep symbols from two files apart", should_keep_symbols_from_two_files_apart);
 	suite.register_test("should index this repository", should_index_this_repository);
+	suite.register_test("should record declaration ranges, enclosing scopes and includes",
+	                    should_record_declaration_ranges_enclosing_scopes_and_includes);
+	suite.register_test("should find lexical references skipping comments and strings",
+	                    should_find_lexical_references_skipping_comments_and_strings);
+	suite.register_test("should find test counterpart", should_find_test_counterpart);
+	suite.register_test("should parse read-only git history and bursts", should_parse_read_only_git_history_and_bursts);
+	suite.register_test("should build explore model and cull large treemap",
+	                    should_build_explore_model_and_cull_large_treemap);
+	suite.register_test("should index real world oss cpp idioms", should_index_real_world_oss_cpp_idioms);
+	suite.register_test("should build and query reverse index", should_build_and_query_reverse_index);
+	suite.register_test("should index rust csharp typescript and python",
+	                    should_index_rust_csharp_typescript_and_python);
+	suite.register_test("should prioritize code and polyglot graphs in explore",
+	                    should_prioritize_code_and_polyglot_graphs_in_explore);
+	suite.register_test("should measure complexity cycles dsm temporal coupling and change briefing",
+	                    should_measure_complexity_cycles_dsm_temporal_coupling_and_change_briefing);
 }

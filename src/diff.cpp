@@ -125,6 +125,7 @@ namespace diff
 		size_t suffix = 0;
 		while (suffix < n - prefix && suffix < m - prefix && left[n - 1 - suffix] == right[m - 1 - suffix]) ++suffix;
 
+		rows.reserve(std::max(n, m));
 		for (size_t i = 0; i < prefix; ++i) rows.push_back({static_cast<int>(i), static_cast<int>(i), row_kind::same});
 
 		const auto a = left.subspan(prefix, n - prefix - suffix);

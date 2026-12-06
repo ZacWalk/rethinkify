@@ -19,7 +19,9 @@
 #include "libdesktop/ui/text_types.h"
 #include "libdesktop/ui/views/view_theme.h"
 #include "libdesktop/ui/text/view_host.h"
-#include "libdesktop/ui/views/text_view.h"
+#include "libdesktop/ui/views/doc_view.h"
+
+#include "palette.h"
 
 class document;
 using document_ptr = std::shared_ptr<document>;
@@ -78,6 +80,9 @@ struct index_item
 	uint32_t load_generation = 0;
 	// Ordering for document eviction; higher is more recently opened
 	uint64_t last_used = 0;
+	// Captured for free during folder enumeration (zero extra syscalls)
+	uint64_t file_size = 0;
+	uint64_t modified_time = 0;
 	index_item() = default;
 	index_item(core::file_path p, std::string n, bool folder, document_ptr d = nullptr) :
 		path(p), name(std::move(n)), is_folder(folder), doc(std::move(d))
@@ -98,7 +103,11 @@ namespace invalid
 	constexpr auto files_populate = 1u << 9;
 	constexpr auto search_populate = 1u << 11;
 	constexpr auto index = 1u << 15;
-	constexpr auto output_layout = 1u << 16;
+	constexpr auto changes_populate = 1u << 17;
+	constexpr auto sidebar_overview = 1u << 19;
+	constexpr auto explore_model = 1u << 20;
+	constexpr auto review_model = 1u << 21;
+	constexpr auto projects = 1u << 22;
 }
 
 enum class view_mode
@@ -173,10 +182,11 @@ enum class view_focus
 {
 	text,
 	list,
-	output,
 	address,
 	// The side-by-side changes, in the document pane's place
-	diff
+	diff,
+	// Full-window Code Explore mode (Map / Dependencies / Hotspots + Code Timeline)
+	explore
 };
 enum class spell_check_mode
 {
@@ -203,52 +213,52 @@ public:
 	void invalidate_status() override { invalidate(invalid::windows); }
 };
 
-// view_styles — the app's theme. The fonts, metrics and palette come from
-// ui::view_theme; this adds only the Output pane's own font, which zooms separately.
+// view_styles — the app's theme: the fonts and metrics of ui::view_theme, in the palette's colours.
 struct view_styles : ui::view_theme
 {
-	int output_font_height = 20;
-	render::font_desc output_font{"Consolas", 20};
+	view_styles();
+	[[nodiscard]] core::color32 style_color(ui::text_style s) const override;
 };
 
 enum class zoom_target
 {
 	text,
-	list,
-	output
+	list
 };
 
-// app_events — Full application event interface used by views and panels.
-//
-// It is also the ui::view_context every shared view consults for the things
-// that are the same across views: the message bar, Escape, zoom and the popup menu.
-class app_events : public document_events, public ui::view_context
+// view_events — Narrow policy interface shared by document and diff views:
+// styles, focus, zoom, message bar and command menu items, plus document_events and ui::view_context.
+class view_events : public document_events, public ui::view_context
 {
 public:
 	virtual std::string_view message_bar_text() const = 0;
-	virtual index_item_ptr root_item() const = 0;
-	virtual index_item_ptr active_item() const = 0;
 	virtual const view_styles& styles() const = 0;
 	virtual void set_focus(view_focus) = 0;
-	virtual void set_mode(view_mode) = 0;
-	virtual void path_selected(const index_item_ptr&) = 0;
-	virtual bool is_path_modified(const index_item_ptr&) const = 0;
-	virtual void on_escape() = 0;
-	virtual void open_path_and_select(const index_item_ptr&, int line, int col, int length) = 0;
-	virtual void on_search(const std::string& text) = 0;
 	virtual void on_zoom(int delta, zoom_target target) = 0;
 	virtual ui::command_ptr command_menu_item(command_id id, std::function<void()> action_override = nullptr,
 	                                          std::function<bool()> is_enabled_override = nullptr,
 	                                          std::function<bool()> is_checked_override = nullptr,
 	                                          std::string text_override = {}) const = 0;
+};
+
+// app_events — Workspace and file-browser operations layered over view_events for the file and search panels.
+class app_events : public view_events
+{
+public:
+	virtual index_item_ptr root_item() const = 0;
+	virtual index_item_ptr active_item() const = 0;
+	virtual void path_selected(const index_item_ptr&) = 0;
+	virtual bool is_path_modified(const index_item_ptr&) const = 0;
+	virtual void on_escape() = 0;
+	virtual void open_path_and_select(const index_item_ptr&, int line, int col, int length) = 0;
+	// Remembers where the window is before a panel's choice takes it elsewhere, for Back to return to
+	virtual void record_location() = 0;
+	virtual void on_search(const std::string& text) = 0;
 	virtual core::file_path save_folder() const = 0;
-	virtual void copy_files_to_folder(const std::vector<core::file_path>&, const core::file_path&) = 0;
-	virtual void delete_item(const index_item_ptr&) = 0;
 	virtual void rename_item(const index_item_ptr&, const std::string&) = 0;
 	// Moves files and folders into a folder, as a drag in the browser does; false where nothing moved
 	virtual bool move_items(const std::vector<index_item_ptr>&, const index_item_ptr&) = 0;
 	virtual create_path_result create_new_file(const core::file_path&, std::string) = 0;
-	virtual create_path_result create_new_folder(const core::file_path&) = 0;
 	// A lazy folder about to be opened in the browser lists what it holds
 	virtual void list_folder(const index_item_ptr&) = 0;
 	// What the browser shows at a row's end, in columns: git's lines added and removed and how the file changed, a

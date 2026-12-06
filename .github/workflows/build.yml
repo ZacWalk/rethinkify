@@ -14,15 +14,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      # The vendored dd runtime locates Visual Studio and uses its CMake and Ninja.
-      - name: Check native toolchain
-        shell: pwsh
-        run: ./dd.ps1 doctor --non-interactive
-
       - name: Build and test Debug and Release
         shell: pwsh
-        run: ./dd.ps1 test --label unit --non-interactive
+        run: .\dd.ps1 test -L unit

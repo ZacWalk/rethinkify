@@ -7,8 +7,9 @@
 #include "document.h"
 #include "commands.h"
 #include "view_doc.h"
+#include "view_doc_edit.h"
 #include "view_list.h"
-#include "view_text.h"
+#include "view_list_files.h"
 #include "app_state.h"
 
 namespace
@@ -34,6 +35,7 @@ namespace
 		case cid::edit_paste: return icon_index::paste;
 		case cid::edit_delete: return icon_index::erase;
 		case cid::edit_select_all: return icon_index::select_all;
+		case cid::edit_format_document: return icon_index::format_code;
 		case cid::edit_reformat: return icon_index::reformat;
 		case cid::edit_sort_remove_duplicates: return icon_index::sort;
 		case cid::edit_calc_selection: return icon_index::calculate;
@@ -41,25 +43,36 @@ namespace
 		case cid::edit_search_files: return icon_index::search;
 		case cid::app_about: return icon_index::about;
 		case cid::help_run_tests: return icon_index::test;
+		case cid::help_check_updates:
+		case cid::help_new_version: return icon_index::lightbulb;
 		case cid::view_word_wrap: return icon_index::word_wrap;
+		case cid::view_navigate_mode: return icon_index::navigate;
 		case cid::view_toggle_markdown: return icon_index::markdown;
 		case cid::view_refresh_folder: return icon_index::refresh;
 		case cid::view_next_result: return icon_index::next;
 		case cid::view_prev_result: return icon_index::previous;
-		case cid::view_toggle_output: return icon_index::output;
+		case cid::view_toggle_changes: return icon_index::flag;
+		case cid::view_explore: return icon_index::history;
+		case cid::view_sidebar_overview: return icon_index::reformat;
+		case cid::review_checkpoint: return icon_index::checkpoint;
+		case cid::review_clear_checkpoint: return icon_index::erase;
+		case cid::review_next_finding: return icon_index::next;
+		case cid::review_previous_finding: return icon_index::previous;
+		case cid::review_mark_reviewed: return icon_index::reviewed;
+		case cid::review_add_note: return icon_index::note;
+		case cid::review_copy_prompt: return icon_index::prompt;
+		case cid::review_check_dependencies_online: return icon_index::dependency;
+		case cid::project_run: return icon_index::run;
+		case cid::project_build: return icon_index::build;
+		case cid::project_test: return icon_index::test;
+		case cid::project_console: return icon_index::console;
 		case cid::view_zoom_in: return icon_index::zoom_in;
 		case cid::view_zoom_out: return icon_index::zoom_out;
 		case cid::view_full_screen: return icon_index::full_screen;
-		case cid::dd_build: return icon_index::build;
-		case cid::dd_test: return icon_index::test;
-		case cid::dd_run: return icon_index::run;
-		case cid::dd_stop: return icon_index::stop;
-		case cid::dd_next_diagnostic: return icon_index::next;
-		case cid::dd_prev_diagnostic: return icon_index::previous;
-		case cid::dd_refresh: return icon_index::refresh;
-		case cid::dd_choose_repository: return icon_index::repository;
 		case cid::nav_go_to_definition: return icon_index::code;
+		case cid::nav_find_references: return icon_index::text_search;
 		case cid::nav_switch_header_source: return icon_index::switch_file;
+		case cid::nav_go_to_test: return icon_index::test;
 		case cid::nav_back: return icon_index::back;
 		case cid::nav_forward: return icon_index::forward;
 		case cid::nav_quick_open: return icon_index::document;
@@ -71,6 +84,8 @@ namespace
 		case cid::git_show_changes: return icon_index::changes;
 		case cid::git_next_change: return icon_index::next;
 		case cid::git_previous_change: return icon_index::previous;
+		case cid::git_next_changed_file: return icon_index::next;
+		case cid::git_previous_changed_file: return icon_index::previous;
 		case cid::git_refresh: return icon_index::branch;
 		case cid::file_rename: return icon_index::rename;
 		case cid::file_new_folder: return icon_index::new_folder;
@@ -90,6 +105,19 @@ std::string app_state::disabled_reason(const command_id id) const
 	using cid = command_id;
 	const auto read_only = doc() && doc()->is_read_only();
 	const auto not_editing = inline_edit_has_focus() || !is_edit_text(get_mode());
+	// The text is navigated, not changed, until Edit is chosen
+	if (_navigating && !not_editing && !read_only) switch (id)
+		{
+		case cid::edit_undo:
+		case cid::edit_redo:
+		case cid::edit_cut:
+		case cid::edit_paste:
+		case cid::edit_format_document:
+		case cid::edit_reformat:
+		case cid::edit_sort_remove_duplicates:
+		case cid::edit_calc_selection: return "Navigating: choose Edit in the status bar to change the text";
+		default: break;
+		}
 	switch (id)
 	{
 	case cid::file_save:
@@ -104,16 +132,22 @@ std::string app_state::disabled_reason(const command_id id) const
 		                                                         : "Nothing here takes text";
 	case cid::edit_calc_selection:
 		return not_editing || read_only ? "Only in the text editor" : "Select an expression first";
+	case cid::edit_format_document:
+		return not_editing || read_only ? "Only in the text editor" : "Only in a C or C++ source";
 	case cid::edit_reformat:
 	case cid::edit_sort_remove_duplicates:
 	case cid::edit_spell_check:
 	case cid::view_word_wrap: return read_only ? "The document is read-only" : "Only in the text editor";
+	case cid::view_navigate_mode: return "Only in the text editor";
 	case cid::view_next_result:
 	case cid::view_prev_result: return "Find something first, or search in files";
 	case cid::edit_find: return "Only in the text editor";
 	case cid::git_show_changes: return "Only a saved file in a git repository";
 	case cid::git_next_change:
-	case cid::git_previous_change: return _changes_shown ? "No changes against HEAD" : "Only while changes show";
+	case cid::git_previous_change:
+		return _changes_shown ? "No changes against the baseline" : "Only while changes show";
+	case cid::git_next_changed_file:
+	case cid::git_previous_changed_file: return "Nothing changed since the checkpoint";
 	case cid::git_refresh: return "This folder holds no git repository";
 	case cid::file_rename: return "Only a saved file or a folder";
 	case cid::file_compare_disk: return "Only a text document read from a file";
@@ -121,33 +155,29 @@ std::string app_state::disabled_reason(const command_id id) const
 	case cid::file_reveal:
 	case cid::file_copy_path:
 	case cid::file_copy_relative_path: return "Only a saved file or a folder";
-	case cid::dd_run:
-		if (tools_busy()) return "Wait for the current dd command to finish";
-		if (_dd_reading) return "Reading dd.psd1";
-		if (dd_available()) return "Nothing here can be run on this system";
-		[[fallthrough]];
-	case cid::dd_build:
-	case cid::dd_test:
-	case cid::dd_config_debug:
-	case cid::dd_config_release:
-	case cid::dd_config_both:
-	case cid::dd_format:
-	case cid::dd_clean:
-	case cid::dd_doctor:
-	case cid::dd_targets:
-	case cid::dd_dependencies: return dd_unavailable_reason();
-	case cid::dd_stop: return "Nothing is running";
-	case cid::dd_refresh: return "No repository holds dd";
-	case cid::dd_next_diagnostic:
-	case cid::dd_prev_diagnostic: return "No errors or warnings";
-	case cid::dd_choose_repository: return "This folder holds no repository";
+	case cid::review_checkpoint: return "This folder holds no git repository";
+	case cid::review_clear_checkpoint: return "No checkpoint is set";
+	case cid::review_next_finding:
+	case cid::review_previous_finding: return "The review found nothing to look at";
+	case cid::review_mark_reviewed: return "Only for a changed file";
+	case cid::review_add_note: return "Only in a saved file";
+	case cid::review_copy_prompt: return "No notes or findings to copy";
+	case cid::review_check_dependencies_online: return "Not available now";
+	case cid::project_run:
+	case cid::project_build:
+	case cid::project_test:
+		return document_project() < 0 ? "The document is in no project the folder holds"
+		                              : "The project has no such command";
+	case cid::project_console: return "The document is in no project the folder holds";
 	case cid::nav_go_to_definition:
+	case cid::nav_find_references:
 	case cid::nav_switch_header_source:
 		// With a C or C++ source on screen, what is missing is the keyboard in the editor
 		return _focus != view_focus::text && _active_item && !_active_item->is_folder &&
 		               is_indexable_source(_active_item->path.str())
 		           ? "Only in the text editor"
 		           : "Only in a C or C++ source";
+	case cid::nav_go_to_test: return "Only for a saved file in a workspace";
 	case cid::nav_back: return "Nowhere to go back to";
 	case cid::nav_forward: return "Nowhere to go forward to";
 	case cid::view_zoom_in: return "The text is as large as it goes";
@@ -164,7 +194,26 @@ ui::command_ptr app_state::command_menu_item(const command_id id, std::function<
 	if (!def) return make_ui_separator();
 
 	// A copy, which a menu may change - its text, what it runs - leaving the table's own to its keys and an agent
-	auto command = std::make_shared<ui::command>(*def->command);
+	auto command = std::make_shared<ui::command>();
+	const auto& src = *def->command;
+	command->id = src.id;
+	command->text = src.text;
+	command->toolbar_text = src.toolbar_text;
+	command->tooltip_text = src.tooltip_text;
+	command->accelerator_text = src.accelerator_text;
+	command->disabled_reason = src.disabled_reason;
+	command->chord = src.chord;
+	command->accelerators = src.accelerators;
+	command->visible = src.visible;
+	command->enable = src.enable;
+	command->checkable = src.checkable;
+	command->checked = src.checked;
+	command->caption = src.caption;
+	command->icon = src.icon;
+	command->color = src.color;
+	command->update = src.update;
+	command->menu = src.menu;
+	command->buttons = src.buttons;
 	// Chosen, it runs what the table's runs then, which an agent's session wraps in its tiers once it starts
 	if (action_override) command->invoke = std::move(action_override);
 	else
@@ -205,26 +254,26 @@ std::vector<command_def> app_state::make_commands()
 		// ── File ───────────────────────────────────────────────────────
 		{
 			"Create a new document",
-			"&New File", command_id::file_new, {'N', dde::key_mod::ctrl},
+			"&New File", command_id::file_new, {platform::key::n, rethinkify::key_mod::ctrl},
 			nullptr, nullptr,
 			[this] { on_new(); }
 		},
 		{
 			"Open a file",
-			"&Open File...", command_id::file_open, {'O', dde::key_mod::ctrl},
+			"&Open File...", command_id::file_open, {platform::key::o, rethinkify::key_mod::ctrl},
 			nullptr, nullptr,
 			[this] { on_open(); }
 		},
 		{
 			"Open a folder as the workspace",
-			"Open &Folder...", command_id::file_open_folder, {'O', dde::key_mod::ctrl},
+			"Open &Folder...", command_id::file_open_folder, {platform::key::o, rethinkify::key_mod::ctrl},
 			nullptr, nullptr,
 			[this] { on_open_folder(); },
-			{}, {'K', dde::key_mod::ctrl}
+			{}, {platform::key::k, rethinkify::key_mod::ctrl}
 		},
 		{
 			"Save the current file",
-			"&Save", command_id::file_save, {'S', dde::key_mod::ctrl},
+			"&Save", command_id::file_save, {platform::key::s, rethinkify::key_mod::ctrl},
 			[this] { return doc() && !doc()->is_read_only(); }, nullptr,
 			[this] { on_save(); }
 		},
@@ -237,7 +286,7 @@ std::vector<command_def> app_state::make_commands()
 		{
 			"Save all modified files",
 			"Save A&ll", command_id::file_save_all,
-			{'S', dde::key_mod::ctrl | dde::key_mod::shift},
+			{platform::key::s, rethinkify::key_mod::ctrl | rethinkify::key_mod::shift},
 			nullptr, nullptr,
 			[this] { save_all(); }
 		},
@@ -266,7 +315,10 @@ std::vector<command_def> app_state::make_commands()
 		},
 		{
 			"Show the main menu: settings and more",
-			"Settings and More", command_id::app_menu, {'F', dde::key_mod::alt},
+			"Settings and More", command_id::app_menu,
+			platform::alt_activates_menu_bar
+				? platform::keyboard_accelerator_t{platform::key::f, rethinkify::key_mod::alt}
+				: platform::keyboard_accelerator_t{},
 			nullptr, nullptr,
 			[this] { open_main_menu(); }
 		},
@@ -274,7 +326,7 @@ std::vector<command_def> app_state::make_commands()
 		// ── Edit ───────────────────────────────────────────────────────
 		{
 			"Undo the last edit",
-			"&Undo", command_id::edit_undo, {'Z', dde::key_mod::ctrl},
+			"&Undo", command_id::edit_undo, {platform::key::z, rethinkify::key_mod::ctrl},
 			[this] { return can_edit_document() && doc()->can_undo(); }, nullptr,
 			[this]
 			{
@@ -285,11 +337,11 @@ std::vector<command_def> app_state::make_commands()
 				}
 				doc()->edit_undo();
 			},
-			{platform::keys::BACK, dde::key_mod::alt}
+			{platform::key::backspace, rethinkify::key_mod::alt}
 		},
 		{
 			"Redo the last undone edit",
-			"&Redo", command_id::edit_redo, {'Y', dde::key_mod::ctrl},
+			"&Redo", command_id::edit_redo, {platform::key::y, rethinkify::key_mod::ctrl},
 			[this] { return can_edit_document() && doc()->can_redo(); }, nullptr,
 			[this]
 			{
@@ -303,7 +355,7 @@ std::vector<command_def> app_state::make_commands()
 		},
 		{
 			"Cut selection to clipboard",
-			"Cu&t", command_id::edit_cut, {'X', dde::key_mod::ctrl},
+			"Cu&t", command_id::edit_cut, {platform::key::x, rethinkify::key_mod::ctrl},
 			[this]
 			{
 				const auto view = focused_text_view();
@@ -315,22 +367,22 @@ std::vector<command_def> app_state::make_commands()
 				const auto view = focused_text_view();
 				if (view && view->cut_text_to_clipboard()) invalidate(invalid::doc);
 			},
-			{platform::keys::DEL, dde::key_mod::shift}
+			{platform::key::del, rethinkify::key_mod::shift}
 		},
 		{
 			"Copy selection or selected path to clipboard",
-			"&Copy", command_id::edit_copy, {'C', dde::key_mod::ctrl},
+			"&Copy", command_id::edit_copy, {platform::key::c, rethinkify::key_mod::ctrl},
 			[this]
 			{
 				return can_copy_current_focus();
 			},
 			nullptr,
 			[this] { (void)copy_current_focus_to_clipboard(); },
-			{platform::keys::INSERT, dde::key_mod::ctrl}
+			{platform::key::insert, rethinkify::key_mod::ctrl}
 		},
 		{
 			"Paste from clipboard",
-			"&Paste", command_id::edit_paste, {'V', dde::key_mod::ctrl},
+			"&Paste", command_id::edit_paste, {platform::key::v, rethinkify::key_mod::ctrl},
 			[this]
 			{
 				const auto view = focused_text_view();
@@ -342,11 +394,11 @@ std::vector<command_def> app_state::make_commands()
 				const auto view = focused_text_view();
 				if (view && view->paste_text_from_clipboard()) invalidate(invalid::doc);
 			},
-			{platform::keys::INSERT, dde::key_mod::shift}
+			{platform::key::insert, rethinkify::key_mod::shift}
 		},
 		{
 			"Delete selection or selected file",
-			"&Delete", command_id::edit_delete, {platform::keys::DEL, dde::key_mod::none},
+			"&Delete", command_id::edit_delete, {platform::key::del, rethinkify::key_mod::none},
 			[this]
 			{
 				return can_delete_current_focus();
@@ -361,19 +413,19 @@ std::vector<command_def> app_state::make_commands()
 		{
 			"Search in files",
 			"Find &in Files", command_id::edit_search_files,
-			{'F', dde::key_mod::ctrl | dde::key_mod::shift},
+			{platform::key::f, rethinkify::key_mod::ctrl | rethinkify::key_mod::shift},
 			nullptr, [this] { return is_search(get_mode()); },
 			[this] { toggle_search_mode(); }
 		},
 		{
 			"Find text in the document: each line it is on, in the address box",
-			"&Find...", command_id::edit_find, {'F', dde::key_mod::ctrl},
+			"&Find...", command_id::edit_find, {platform::key::f, rethinkify::key_mod::ctrl},
 			[this] { return can_find_in_document(); }, nullptr,
 			[this] { open_find(); }
 		},
 		{
 			"Select all text",
-			"Select &All", command_id::edit_select_all, {'A', dde::key_mod::ctrl},
+			"Select &All", command_id::edit_select_all, {platform::key::a, rethinkify::key_mod::ctrl},
 			nullptr, nullptr,
 			[this]
 			{
@@ -384,8 +436,20 @@ std::vector<command_def> app_state::make_commands()
 				}
 			}		},
 		{
+			"Format the active C or C++ file with clang-format",
+			"For&mat Document", command_id::edit_format_document,
+			{platform::key::f, rethinkify::key_mod::alt | rethinkify::key_mod::shift},
+			[this]
+			{
+				return can_edit_document() && _active_item && !_active_item->is_folder &&
+				       code::language_of(_active_item->path.str()) == code::source_lang::cpp;
+			},
+			nullptr,
+			[this] { format_active_document(); }
+		},
+		{
 			"Reformat JSON document",
-			"&Reformat JSON", command_id::edit_reformat, {'R', dde::key_mod::ctrl},
+			"&Reformat JSON", command_id::edit_reformat, {platform::key::r, rethinkify::key_mod::ctrl},
 			[this] { return can_edit_document(); }, nullptr,
 			[this] { on_edit_reformat(); }
 		},
@@ -402,7 +466,7 @@ std::vector<command_def> app_state::make_commands()
 		{
 			"Calculate selected expression",
 			"&Calculate Selection", command_id::edit_calc_selection,
-			{'E', dde::key_mod::ctrl},
+			{platform::key::e, rethinkify::key_mod::ctrl},
 			[this]
 			{
 				return can_edit_document() && doc()->has_selection();
@@ -413,7 +477,7 @@ std::vector<command_def> app_state::make_commands()
 		{
 			"Toggle spell check",
 			"&Spell Check", command_id::edit_spell_check,
-			{platform::keys::F7, dde::key_mod::shift},
+			{platform::key::f7, rethinkify::key_mod::shift},
 			[this] { return !inline_edit_has_focus() && is_edit_text(get_mode()); },
 			[this] { return doc()->spell_check(); },
 			[this]
@@ -427,25 +491,33 @@ std::vector<command_def> app_state::make_commands()
 		// ── View ───────────────────────────────────────────────────────
 		{
 			"Toggle word wrap",
-			"&Word Wrap", command_id::view_word_wrap, {'Z', dde::key_mod::alt},
+			"&Word Wrap", command_id::view_word_wrap, {platform::key::z, rethinkify::key_mod::alt},
 			[this] { return is_edit_text(get_mode()); }, [this] { return word_wrap(); },
 			[this] { toggle_word_wrap(); }
 		},
 		{
+			"Navigate the code, its names links that a click follows, or edit it",
+			"&Navigate Mode", command_id::view_navigate_mode,
+			{platform::key::e, rethinkify::key_mod::ctrl | rethinkify::key_mod::shift},
+			[this] { return is_edit_text(get_mode()); }, [this] { return navigating(); },
+			[this] { set_navigating(!navigating()); }
+		},
+		{
 			"Toggle markdown preview",
-			"&Markdown Preview", command_id::view_toggle_markdown, {'M', dde::key_mod::ctrl},
+			"&Markdown Preview", command_id::view_toggle_markdown, {platform::key::m, rethinkify::key_mod::ctrl},
 			nullptr, [this] { return is_markdown(get_mode()); },
 			[this] { toggle_markdown_view(); }
 		},
 		{
 			"Refresh the folder index or the current search",
-			"&Refresh", command_id::view_refresh_folder, {platform::keys::F5, dde::key_mod::none},
+			"&Refresh", command_id::view_refresh_folder,
+			{platform::key::r, rethinkify::key_mod::ctrl | rethinkify::key_mod::shift},
 			nullptr, nullptr,
 			[this] { on_refresh_focused_panel(); }
 		},
 		{
 			"Go to the next match: of the search in files while it shows, else of what Find looked for",
-			"Find &Next", command_id::view_next_result, {platform::keys::F3, dde::key_mod::none},
+			"Find &Next", command_id::view_next_result, {platform::key::f3, rethinkify::key_mod::none},
 			[this] { return is_search(get_mode()) || (!_find_text.empty() && can_find_in_document()); }, nullptr,
 			[this]
 			{
@@ -456,7 +528,7 @@ std::vector<command_def> app_state::make_commands()
 		{
 			"Go to the previous match: of the search in files while it shows, else of what Find looked for",
 			"Find Pre&vious", command_id::view_prev_result,
-			{platform::keys::F3, dde::key_mod::shift},
+			{platform::key::f3, rethinkify::key_mod::shift},
 			[this] { return is_search(get_mode()) || (!_find_text.empty() && can_find_in_document()); }, nullptr,
 			[this]
 			{
@@ -465,11 +537,24 @@ std::vector<command_def> app_state::make_commands()
 			}
 		},
 		{
-			"Show or hide the dd Output pane",
-			"&Output", command_id::view_toggle_output,
-			{'U', dde::key_mod::ctrl | dde::key_mod::shift},
-			nullptr, [this] { return _output_visible; },
-			[this] { toggle_output_panel(); }
+			"Show or hide the Review queue: everything changed since the checkpoint, what needs eyes first",
+			"&Review", command_id::view_toggle_changes,
+			{platform::key::g, rethinkify::key_mod::ctrl | rethinkify::key_mod::shift},
+			nullptr, [this] { return _changes_panel && !is_search(get_mode()); },
+			[this] { toggle_changes_panel(); }
+		},
+		{
+			"Explore the codebase map, the changes, dependencies, hotspots and trends",
+			"&Explore", command_id::view_explore,
+			{platform::key::f4, rethinkify::key_mod::none},
+			nullptr, [this] { return _explore_shown; },
+			[this] { toggle_explore(); }
+		},
+		{
+			"Show or hide the health map and recent activity above the file list",
+			"Sidebar &Overview", command_id::view_sidebar_overview, {},
+			nullptr, [this] { return _sidebar_overview_visible; },
+			[this] { set_sidebar_overview_visible(!_sidebar_overview_visible); }
 		},
 		// The menu's zoom row: the editor's text, as Ctrl++ and Ctrl+- in the editor, which the views keep
 		{
@@ -492,12 +577,24 @@ std::vector<command_def> app_state::make_commands()
 		},
 		{
 			"Fill the screen with the window, or put it back",
-			"Full Screen", command_id::view_full_screen, {platform::keys::F11, dde::key_mod::none},
+			"Full Screen", command_id::view_full_screen, {platform::key::f11, rethinkify::key_mod::none},
 			nullptr, [this] { return _full_screen; },
 			[this] { set_full_screen(!_full_screen); }
 		},
 
 		// ── Help ───────────────────────────────────────────────────────
+		{
+			"Ask GitHub whether a newer stable release is available",
+			"Check for &Updates", command_id::help_check_updates, {},
+			[this] { return !_checking_updates; }, nullptr,
+			[this] { check_updates(true); }
+		},
+		{
+			"Open the latest Rethinkify release downloads",
+			"Open Update Downloads", command_id::help_new_version, {},
+			[this] { return !_available_version.empty(); }, nullptr,
+			[this] { open_update_downloads(); }
+		},
 		{
 			"Run all tests",
 			"Run &Tests", command_id::help_run_tests, {},
@@ -506,161 +603,154 @@ std::vector<command_def> app_state::make_commands()
 		},
 		{
 			"Show about / help",
-			"&About dde", command_id::app_about, {platform::keys::F1, dde::key_mod::none},
+			"&About Rethinkify", command_id::app_about, {platform::key::f1, rethinkify::key_mod::none},
 			nullptr, nullptr,
 			[this] { on_about(); }
 		},
 
-		// ── dd ─────────────────────────────────────────────────────────
+		// ── Review ─────────────────────────────────────────────────────
 		{
-			"Build the chosen configuration with dd",
-			"&Build", command_id::dd_build, {platform::keys::F7, dde::key_mod::none},
-			[this] { return dd_available(); }, nullptr,
-			[this] { run_dd({"build", _dd_config}); },
-			{'B', dde::key_mod::ctrl | dde::key_mod::shift}
+			"Mark everything reviewed and read what changes next against what is on disk now",
+			"Set &Checkpoint", command_id::review_checkpoint, {},
+			[this] { return std::ranges::any_of(_repos, [](const repository& r) { return r.git; }); }, nullptr,
+			[this] { set_checkpoint(); }
 		},
 		{
-			"Build both configurations and run the tests, or only the chosen label's",
-			"&Test", command_id::dd_test, {'T', dde::key_mod::ctrl | dde::key_mod::shift},
-			[this] { return dd_available(); }, nullptr,
+			"Read the changes against HEAD again rather than the checkpoint",
+			"C&lear Checkpoint", command_id::review_clear_checkpoint, {},
+			[this] { return _checkpoint.has_value(); }, nullptr,
+			[this] { clear_checkpoint(); }
+		},
+		{
+			"Go to the next thing the review found, opening its file's changes",
+			"Next &Finding", command_id::review_next_finding, {platform::key::f8, rethinkify::key_mod::none},
+			[this] { return is_search(get_mode()) || has_findings(); }, nullptr,
 			[this]
 			{
-				if (_dd_label.empty())
-					run_dd({"test"});
-				else
-					run_dd({"test", "--label", _dd_label});
+				if (is_search(get_mode())) on_navigate_next(true);
+				else step_finding(true);
 			}
 		},
 		{
-			"Build Release and run the default target until it exits",
-			"&Run", command_id::dd_run, {platform::keys::F5, dde::key_mod::ctrl},
-			[this] { return run_available(); }, nullptr,
-			[this] { run_target(); }
-		},
-		{
-			"Build and clean Debug",
-			"&Debug", command_id::dd_config_debug, {},
-			[this] { return dd_available(); }, [this] { return _dd_config == "debug"; },
-			[this] { _dd_config = "debug"; }
-		},
-		{
-			"Build and clean Release",
-			"&Release", command_id::dd_config_release, {},
-			[this] { return dd_available(); }, [this] { return _dd_config == "release"; },
-			[this] { _dd_config = "release"; }
-		},
-		{
-			"Build and clean Debug and Release",
-			"&Both", command_id::dd_config_both, {},
-			[this] { return dd_available(); }, [this] { return _dd_config == "both"; },
-			[this] { _dd_config = "both"; }
-		},
-		{
-			"Format the project's C and C++ sources",
-			"&Format", command_id::dd_format, {},
-			[this] { return dd_available(); }, nullptr,
-			[this] { run_dd({"fmt"}); }
-		},
-		{
-			"Delete the chosen configuration's build trees, after asking",
-			"&Clean...", command_id::dd_clean, {},
-			[this] { return dd_available(); }, nullptr,
+			"Go to the previous thing the review found, opening its file's changes",
+			"Previous F&inding", command_id::review_previous_finding, {platform::key::f8, rethinkify::key_mod::shift},
+			[this] { return is_search(get_mode()) || has_findings(); }, nullptr,
 			[this]
 			{
-				run_dd({"clean", _dd_config, "--yes"},
-				       std::format("Delete the {} build trees dd made in this project?\n\ndd clean {} --yes",
-				                   _dd_config == "both" ? "Debug and Release" : _dd_config == "release"
-					                                                         ? "Release"
-					                                                         : "Debug", _dd_config));
+				if (is_search(get_mode())) on_navigate_next(false);
+				else step_finding(false);
 			}
 		},
 		{
-			"Report what dd needs on this machine and how to fix it",
-			"&Doctor", command_id::dd_doctor, {},
-			[this] { return dd_available(); }, nullptr,
-			[this] { run_dd({"doctor"}); }
+			"Mark the file whose changes show reviewed, and go to the next one to review",
+			"&Mark Reviewed and Next", command_id::review_mark_reviewed, {},
+			[this] { return review_target() != nullptr; }, nullptr,
+			[this] { mark_reviewed_and_next(); }
 		},
 		{
-			"List the project's targets",
-			"T&argets", command_id::dd_targets, {},
-			[this] { return dd_available(); }, nullptr,
-			[this] { run_dd({"targets"}); }
+			"Write a note on the line for the agent, which Copy as Prompt gathers",
+			"Add &Note...", command_id::review_add_note, {platform::key::n, rethinkify::key_mod::ctrl | rethinkify::key_mod::shift},
+			[this] { return (_changes_shown && _changes_item) || (_active_item && !_active_item->is_folder && _active_item->path.is_save_valid()); },
+			nullptr,
+			[this] { add_note(); }
 		},
 		{
-			"List the project's dependencies",
-			"Dependenc&ies", command_id::dd_dependencies, {},
-			[this] { return dd_available(); }, nullptr,
-			[this] { run_dd({"dep", "list"}); }
+			"Copy the notes and the findings not yet reviewed, as a prompt for the agent that made the changes",
+			"Copy as &Prompt", command_id::review_copy_prompt, {},
+			[this] { return !_notes.empty() || has_findings(); }, nullptr,
+			[this] { copy_prompt(); }
 		},
 		{
-			"Go to the next error or warning, or the next search result while searching",
-			"&Next Diagnostic", command_id::dd_next_diagnostic,
-			{platform::keys::F8, dde::key_mod::none},
-			[this] { return is_search(get_mode()) || !current_diagnostics().empty(); }, nullptr,
-			[this] { on_next(true); }
+			"Ask each new dependency's registry whether the package exists and how new it is",
+			"Check New Dependencies &Online", command_id::review_check_dependencies_online, {},
+			nullptr, [this] { return _check_dependencies_online; },
+			[this] { set_check_dependencies_online(!_check_dependencies_online); }
+		},
+
+		// ── Projects ───────────────────────────────────────────────────
+		{
+			"Run the document's project in a console window",
+			"&Run Project", command_id::project_run, {},
+			[this] { return can_run_project(project_action::run); }, nullptr,
+			[this] { run_project(static_cast<size_t>(document_project()), project_action::run); }
 		},
 		{
-			"Go to the previous error or warning, or the previous search result while searching",
-			"Pre&vious Diagnostic", command_id::dd_prev_diagnostic,
-			{platform::keys::F8, dde::key_mod::shift},
-			[this] { return is_search(get_mode()) || !current_diagnostics().empty(); }, nullptr,
-			[this] { on_next(false); }
+			"Build the document's project in a console window",
+			"&Build Project", command_id::project_build, {},
+			[this] { return can_run_project(project_action::build); }, nullptr,
+			[this] { run_project(static_cast<size_t>(document_project()), project_action::build); }
 		},
 		{
-			"Stop the running dd command and any waiting behind it",
-			"&Stop", command_id::dd_stop, {platform::keys::F5, dde::key_mod::shift},
-			[this] { return tools_busy(); }, nullptr,
-			[this] { stop_dd(); }
+			"Test the document's project in a console window",
+			"&Test Project", command_id::project_test, {},
+			[this] { return can_run_project(project_action::test); }, nullptr,
+			[this] { run_project(static_cast<size_t>(document_project()), project_action::test); }
 		},
 		{
-			"Read dd.psd1 again",
-			"Refres&h dd", command_id::dd_refresh, {},
-			[this] { return !_dd_root.is_empty(); }, nullptr,
-			[this] { discover_dd(true); }
+			"Open a console window in the document's project folder",
+			"Open &Console", command_id::project_console, {},
+			[this] { return document_project() >= 0; }, nullptr,
+			[this] { run_project(static_cast<size_t>(document_project()), project_action::console); }
 		},
 
 		// ── Navigate ───────────────────────────────────────────────────
 		{
 			"Go to where the name at the caret is declared",
 			"Go to &Definition", command_id::nav_go_to_definition,
-			{platform::keys::F12, dde::key_mod::none},
+			{platform::key::f12, rethinkify::key_mod::none},
 			[this] { return can_navigate_cpp(); }, nullptr,
 			[this] { go_to_definition(); }
 		},
 		{
+			"Find lexical references to the C/C++ symbol at the caret across the workspace",
+			"Find &References", command_id::nav_find_references,
+			{platform::key::f12, rethinkify::key_mod::shift},
+			[this] { return can_navigate_cpp(); }, nullptr,
+			[this] { find_references_at_caret(); }
+		},
+		{
 			"Switch between a header and its source file",
 			"Switch &Header/Source", command_id::nav_switch_header_source,
-			{platform::keys::F12, dde::key_mod::ctrl},
+			{platform::key::f12, rethinkify::key_mod::ctrl},
 			[this] { return can_navigate_cpp(); }, nullptr,
 			[this] { switch_header_source(); }
 		},
 		{
+			"Switch between an implementation file and its test file",
+			"Go to &Test", command_id::nav_go_to_test,
+			{platform::key::f12, rethinkify::key_mod::ctrl | rethinkify::key_mod::shift},
+			[this] { return _active_item && !_active_item->is_folder && !_active_item->path.is_empty(); }, nullptr,
+			[this] { go_to_test(); }
+		},
+		{
 			"Go back to where you were",
 			"&Back", command_id::nav_back,
-			{platform::keys::LEFT, dde::key_mod::alt},
+			{platform::key::left, rethinkify::key_mod::alt},
 			[this] { return can_go_back(); }, nullptr,
-			[this] { go_back(); }
+			[this] { go_back(); },
+			{platform::key::browser_back, rethinkify::key_mod::none}
 		},
 		{
 			"Go forward again",
 			"&Forward", command_id::nav_forward,
-			{platform::keys::RIGHT, dde::key_mod::alt},
+			{platform::key::right, rethinkify::key_mod::alt},
 			[this] { return can_go_forward(); }, nullptr,
-			[this] { go_forward(); }
+			[this] { go_forward(); },
+			{platform::key::browser_forward, rethinkify::key_mod::none}
 		},
 
 		// ── git, read alone ────────────────────────────────────────────
 		{
-			"Show the file's changes against HEAD side by side, or go back to the editor",
-			"Show &Changes", command_id::git_show_changes, {'D', dde::key_mod::ctrl},
+			"Show the file's changes since the checkpoint side by side, or go back to the editor",
+			"Show &Changes", command_id::git_show_changes, {platform::key::d, rethinkify::key_mod::ctrl},
 			[this] { return (_changes_shown && !_changes_against_disk) || can_show_changes(); },
 			[this] { return _changes_shown && !_changes_against_disk; },
 			[this] { toggle_changes(); },
-			{}, {'K', dde::key_mod::ctrl}
+			{}, {platform::key::k, rethinkify::key_mod::ctrl}
 		},
 		{
 			"Go to the next change in the file",
-			"&Next Change", command_id::git_next_change, {platform::keys::F5, dde::key_mod::alt},
+			"&Next Change", command_id::git_next_change, {platform::key::f5, rethinkify::key_mod::alt},
 			[this] { return _changes_shown && _diff_view && _diff_view->model() &&
 			                !_diff_view->model()->changes.empty(); }, nullptr,
 			[this] { step_change(true); }
@@ -668,10 +758,23 @@ std::vector<command_def> app_state::make_commands()
 		{
 			"Go to the previous change in the file",
 			"&Previous Change", command_id::git_previous_change,
-			{platform::keys::F5, dde::key_mod::alt | dde::key_mod::shift},
+			{platform::key::f5, rethinkify::key_mod::alt | rethinkify::key_mod::shift},
 			[this] { return _changes_shown && _diff_view && _diff_view->model() &&
 			                !_diff_view->model()->changes.empty(); }, nullptr,
 			[this] { step_change(false); }
+		},
+		{
+			"Go to the next file in the Review queue and open its changes",
+			"Next Changed &File", command_id::git_next_changed_file, {platform::key::f6, rethinkify::key_mod::alt},
+			[this] { return !all_changed_files().empty(); }, nullptr,
+			[this] { step_changed_file(true); }
+		},
+		{
+			"Go to the previous file in the Review queue and open its changes",
+			"Previous Chan&ged File", command_id::git_previous_changed_file,
+			{platform::key::f6, rethinkify::key_mod::alt | rethinkify::key_mod::shift},
+			[this] { return !all_changed_files().empty(); }, nullptr,
+			[this] { step_changed_file(false); }
 		},
 		{
 			"Read git's status of every repository again",
@@ -683,7 +786,7 @@ std::vector<command_def> app_state::make_commands()
 		// ── A file, in the editor or the folder browser ───────────────
 		{
 			"Rename the file or folder, in place in the folder browser",
-			"Re&name...", command_id::file_rename, {platform::keys::F2, dde::key_mod::none},
+			"Re&name...", command_id::file_rename, {platform::key::f2, rethinkify::key_mod::none},
 			[this] { return can_rename_target(); }, nullptr,
 			[this] { rename_target(); }
 		},
@@ -695,20 +798,20 @@ std::vector<command_def> app_state::make_commands()
 		},
 		{
 			"Show the file or folder in the system's file browser",
-			std::string(reveal_menu_text), command_id::file_reveal, {'R', dde::key_mod::alt | dde::key_mod::shift},
+			std::string(reveal_menu_text()), command_id::file_reveal, {platform::key::r, rethinkify::key_mod::alt | rethinkify::key_mod::shift},
 			[this] { return target_item() != nullptr; }, nullptr,
 			[this] { reveal_item(target_item()); }
 		},
 		{
 			"Copy the file's full path",
-			"Copy &Path", command_id::file_copy_path, {'C', dde::key_mod::alt | dde::key_mod::shift},
+			"Copy &Path", command_id::file_copy_path, {platform::key::c, rethinkify::key_mod::alt | rethinkify::key_mod::shift},
 			[this] { return target_item() != nullptr; }, nullptr,
 			[this] { copy_target_path(false); }
 		},
 		{
 			"Copy the file's path from the folder open",
 			"Copy Relati&ve Path", command_id::file_copy_relative_path,
-			{'C', dde::key_mod::ctrl | dde::key_mod::alt | dde::key_mod::shift},
+			{platform::key::c, rethinkify::key_mod::ctrl | rethinkify::key_mod::alt | rethinkify::key_mod::shift},
 			[this] { return target_item() != nullptr; }, nullptr,
 			[this] { copy_target_path(true); }
 		},
@@ -716,34 +819,34 @@ std::vector<command_def> app_state::make_commands()
 		// ── The address box ────────────────────────────────────────────
 		{
 			"Find a file by name; with a prefix, a command, a line or a symbol",
-			"Go to &File...", command_id::nav_quick_open, {'P', dde::key_mod::ctrl},
+			"Go to &File...", command_id::nav_quick_open, {platform::key::p, rethinkify::key_mod::ctrl},
 			nullptr, nullptr,
 			[this] { open_address(nullptr, ""); }
 		},
 		{
 			"Find a command and run it",
 			"&Command Palette...", command_id::nav_command_palette,
-			{'P', dde::key_mod::ctrl | dde::key_mod::shift},
+			{platform::key::p, rethinkify::key_mod::ctrl | rethinkify::key_mod::shift},
 			nullptr, nullptr,
 			[this] { open_address(nullptr, ">"); }
 		},
 		{
 			"Go to a line of the document",
-			"Go to &Line...", command_id::nav_go_to_line, {'G', dde::key_mod::ctrl},
+			"Go to &Line...", command_id::nav_go_to_line, {platform::key::g, rethinkify::key_mod::ctrl},
 			nullptr, nullptr,
 			[this] { open_address(nullptr, ":"); }
 		},
 		{
 			"Go to a declaration in the document, or a heading in Markdown",
 			"Go to &Symbol in File...", command_id::nav_go_to_symbol,
-			{'O', dde::key_mod::ctrl | dde::key_mod::shift},
+			{platform::key::o, rethinkify::key_mod::ctrl | rethinkify::key_mod::shift},
 			nullptr, nullptr,
 			[this] { open_address(nullptr, "@"); }
 		},
 		{
 			"Go to a C or C++ declaration anywhere in the folder",
 			"Go to Symbol in &Workspace...", command_id::nav_go_to_workspace_symbol,
-			{'T', dde::key_mod::ctrl},
+			{platform::key::t, rethinkify::key_mod::ctrl},
 			nullptr, nullptr,
 			[this] { open_address(nullptr, "#"); }
 		},
@@ -752,12 +855,6 @@ std::vector<command_def> app_state::make_commands()
 			"Open &Recent...", command_id::file_open_recent, {},
 			nullptr, nullptr,
 			[this] { open_address(quick_open::recent_folders(*this), ""); }
-		},
-		{
-			"Choose the repository dd commands run in",
-			"Choose &Repository...", command_id::dd_choose_repository, {},
-			[this] { return !_repos.empty(); }, nullptr,
-			[this] { open_address(quick_open::repository_pick(*this), ""); }
 		},
 	};
 	// clang-format on
@@ -885,13 +982,14 @@ std::vector<ui::command_ptr> app_state::build_menu()
 				item(cid::edit_undo), item(cid::edit_redo), sep,
 				item(cid::edit_find), item(cid::view_next_result), item(cid::view_prev_result), sep,
 				item(cid::edit_delete), item(cid::edit_select_all), sep,
-				item(cid::edit_reformat), item(cid::edit_sort_remove_duplicates), item(cid::edit_calc_selection),
-				item(cid::edit_spell_check)};
+				item(cid::edit_format_document), item(cid::edit_reformat), item(cid::edit_sort_remove_duplicates),
+				item(cid::edit_calc_selection), item(cid::edit_spell_check)};
 		}),
-		submenu("&View", icon_index::output, [item]
+		submenu("&View", icon_index::output, [item, sep]
 		{
 			return std::vector<ui::command_ptr>{
-				item(cid::view_toggle_output), item(cid::view_word_wrap), item(cid::view_toggle_markdown)};
+				item(cid::view_explore), item(cid::view_sidebar_overview), sep,
+				item(cid::view_navigate_mode), item(cid::view_word_wrap), item(cid::view_toggle_markdown)};
 		}),
 		submenu("&Go", icon_index::forward, [item, sep]
 		{
@@ -899,20 +997,27 @@ std::vector<ui::command_ptr> app_state::build_menu()
 				item(cid::nav_back), item(cid::nav_forward), sep,
 				item(cid::nav_quick_open), item(cid::nav_go_to_symbol), item(cid::nav_go_to_workspace_symbol),
 				item(cid::nav_go_to_line), sep,
-				item(cid::nav_go_to_definition), item(cid::nav_switch_header_source), sep,
-				item(cid::dd_next_diagnostic), item(cid::dd_prev_diagnostic)};
+				item(cid::nav_go_to_definition), item(cid::nav_find_references),
+				item(cid::nav_switch_header_source), item(cid::nav_go_to_test)};
 		}),
-		submenu("Gi&t", icon_index::branch, [item, sep]
+		submenu("Re&view", icon_index::flag, [item, sep]
 		{
 			return std::vector<ui::command_ptr>{
-				item(cid::git_show_changes), item(cid::git_next_change), item(cid::git_previous_change), sep,
-				item(cid::git_refresh)};
+				item(cid::view_toggle_changes), item(cid::git_show_changes), sep,
+				item(cid::review_next_finding), item(cid::review_previous_finding),
+				item(cid::git_next_changed_file), item(cid::git_previous_changed_file),
+				item(cid::git_next_change), item(cid::git_previous_change), sep,
+				item(cid::review_mark_reviewed), item(cid::review_add_note), item(cid::review_copy_prompt), sep,
+				item(cid::review_checkpoint), item(cid::review_clear_checkpoint), sep,
+				item(cid::review_check_dependencies_online), item(cid::git_refresh)};
 		}),
-		// dd's own menu says on its first line why nothing in it runs
-		submenu("&dd", icon_index::tools, [this] { return build_dd_menu(); }), sep,
-		submenu("&Help", icon_index::help, [item]
+		submenu("&Project", icon_index::console, [this] { return project_submenu(); }), sep,
+		submenu("&Help", icon_index::help, [this, item]
 		{
-			return std::vector<ui::command_ptr>{item(cid::app_about), item(cid::help_run_tests)};
+			std::vector<ui::command_ptr> help{item(cid::app_about), item(cid::help_check_updates)};
+			if (!_available_version.empty()) help.push_back(item(cid::help_new_version));
+			help.push_back(item(cid::help_run_tests));
+			return help;
 		}),
 		item(cid::app_exit),
 	};
@@ -980,15 +1085,9 @@ std::vector<ui::agent_command> app_state::agent_commands()
 		case cid::file_save:
 		case cid::file_save_as:
 		case cid::file_save_all:
-		case cid::dd_format:
-		case cid::dd_clean:
+		case cid::edit_format_document:
 			c.need = ui::agent_tier::write;
 			c.why = "changes files";
-			break;
-		case cid::dd_build:
-		case cid::dd_test:
-			c.need = ui::agent_tier::write;
-			c.why = "builds, writing the build's files";
 			break;
 		case cid::help_run_tests:
 			c.need = ui::agent_tier::write;
@@ -999,8 +1098,21 @@ std::vector<ui::agent_command> app_state::agent_commands()
 		case cid::edit_paste:
 		case cid::file_copy_path:
 		case cid::file_copy_relative_path:
+		case cid::review_copy_prompt:
 			c.need = ui::agent_tier::write;
 			c.why = "uses the clipboard";
+			break;
+		case cid::review_check_dependencies_online:
+			c.need = ui::agent_tier::network;
+			c.why = "asks package registries about new dependencies";
+			break;
+		case cid::help_check_updates:
+			c.need = ui::agent_tier::network;
+			c.why = "asks GitHub about a newer release";
+			break;
+		case cid::help_new_version:
+			c.need = ui::agent_tier::launch;
+			c.why = "opens the update downloads in the system browser";
 			break;
 		case cid::file_rename:
 		case cid::file_new_folder:
@@ -1011,9 +1123,12 @@ std::vector<ui::agent_command> app_state::agent_commands()
 			c.need = ui::agent_tier::launch;
 			c.why = "opens the system's file browser";
 			break;
-		case cid::dd_run:
+		case cid::project_run:
+		case cid::project_build:
+		case cid::project_test:
+		case cid::project_console:
 			c.need = ui::agent_tier::launch;
-			c.why = "starts the program dd built";
+			c.why = "opens a console window that runs the project's command";
 			break;
 		case cid::app_exit:
 			c.need = ui::agent_tier::refused;
@@ -1025,65 +1140,4 @@ std::vector<ui::agent_command> app_state::agent_commands()
 		result.push_back(std::move(c));
 	}
 	return result;
-}
-
-std::vector<std::string> app_state::agent_busy()
-{
-	std::vector<std::string> result;
-	if (_indexing > 0) result.emplace_back("indexing the folder");
-	if (_git && _git->busy()) result.emplace_back("reading git's status");
-	if (_dd_reading) result.emplace_back("reading dd.psd1");
-	if (_changes_pending)
-		result.emplace_back(_changes_against_disk ? "reading the file on disk to compare"
-		                                          : "reading the file's changes against HEAD");
-	if (_disk_listing || disk_changes_pending()) result.emplace_back("following changes on disk");
-	if (tools_busy()) result.emplace_back("running dd");
-	if (_search_due_ms != 0 || _search_shown != _search_generation.load()) result.emplace_back("searching the files");
-	return result;
-}
-
-// What the window shows, for ui_state and the tools that act: the folder, the document and how it shows, the panel
-// beside it, the Output pane and where the keyboard is; the message bar in the text alone, as it changes with every
-// command
-std::string app_state::agent_view(core::json::writer& json, size_t /*listed*/)
-{
-	const auto item = active_item();
-	const auto document = item && !item->path.is_empty() ? item->path.str() : std::string{};
-	const auto modified = doc() && doc()->is_modified();
-	const auto mode = get_mode();
-	const std::string_view view = _changes_shown ? (_changes_against_disk ? "compare with disk" : "changes")
-	                              : is_markdown(mode)                  ? "markdown"
-	                              : is_csv(mode)                       ? "csv"
-	                              : is_hex(mode)                       ? "hex"
-	                                                                   : "text";
-	std::string_view keyboard = "editor";
-	switch (_focus)
-	{
-	case view_focus::text: break;
-	case view_focus::list: keyboard = is_search(mode) ? "search panel" : "folder browser"; break;
-	case view_focus::output: keyboard = "output"; break;
-	case view_focus::address: keyboard = "address box"; break;
-	case view_focus::diff: keyboard = "changes"; break;
-	}
-	const auto* repo = target_repository();
-
-	json.text("folder", root_item() ? root_item()->path.str() : std::string{});
-	if (document.empty()) json.key("document").null();
-	else json.text("document", document);
-	json.boolean("modified", modified);
-	json.text("view", view);
-	json.text("panel", is_search(mode) ? "search" : "files");
-	if (is_search(mode)) json.text("search", _pending_search_text);
-	json.boolean("output", _output_visible);
-	json.text("keyboard", keyboard);
-	if (repo) json.text("repository", repo->name);
-	json.integer("zoom", zoom_percent());
-	json.boolean("full_screen", _full_screen);
-
-	auto text = document.empty() ? std::string("No document from a file") : std::format("{} as {}", document, view);
-	if (modified) text += ", with unsaved edits";
-	text += std::format("; the {}{}; the keyboard in the {}", is_search(mode) ? "search panel" : "folder browser",
-	                    _output_visible ? " and the Output pane" : "", keyboard);
-	if (!_message_bar_text.empty()) text += std::format("\nMessage: {}", _message_bar_text);
-	return text;
 }

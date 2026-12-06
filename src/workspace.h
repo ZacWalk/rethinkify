@@ -1,14 +1,17 @@
-// workspace.h — What a folder opened in dde holds: one repository, or a workspace of them - a folder whose own
+// workspace.h — What a folder opened in Rethinkify holds: one repository, or a workspace of them - a folder whose own
 // subfolders are repositories, as a checkout of several projects side by side is - and each repository's git branch
 // and changes, which git status reports. git runs read-only: no index refresh is written back, no file-system monitor
 // is started, and nothing of the project's own runs.
 
 #pragma once
 
-#include "dd_project.h"
+#include "cmake_project.h"
+#include "spawn.h"
 
 namespace git
 {
+	struct repo_history;
+
 	// What git says of one path in the working tree against HEAD: how it changed, and by how many lines
 	struct file_status
 	{
@@ -33,6 +36,8 @@ namespace git
 	{
 		// The branch checked out; "(detached)" when HEAD names a commit rather than a branch.
 		std::string branch;
+		// The commit HEAD names, empty before the first commit
+		std::string head_oid;
 		std::string upstream;
 		int ahead = 0;
 		int behind = 0;
@@ -43,7 +48,7 @@ namespace git
 		std::vector<file_status> files;
 		// The totals of each folder holding a change, by its path from the repository's top with no trailing '/':
 		// the repository's own under ""
-		std::unordered_map<std::string, folder_status> folders;
+		std::unordered_map<std::string, folder_status, core::hash, core::eq> folders;
 
 		[[nodiscard]] int changes() const { return changed + untracked; }
 		// A path's status: its own, or that of an untracked folder holding it
@@ -96,8 +101,10 @@ namespace git
 	// configures: no external diff and no text conversion
 	[[nodiscard]] std::vector<std::string> numstat_arguments(const core::file_path& repo);
 
-	// A file's text as HEAD has it, path from the repository's top: the blob itself, with no filter or conversion
-	[[nodiscard]] std::vector<std::string> show_arguments(const core::file_path& repo, std::string_view path);
+	// A file's text as a commit has it - HEAD, or the checkpoint's - path from the repository's top: the blob itself,
+	// with no filter or conversion
+	[[nodiscard]] std::vector<std::string> show_arguments(const core::file_path& repo, std::string_view path,
+	                                                      std::string_view rev = "HEAD");
 
 	// Runs git status for repositories, a few at a time, and then git diff --numstat for the line counts. The
 	// platform's reader threads take their output and hand back whole lines, so the UI thread only parses a line.
@@ -107,7 +114,7 @@ namespace git
 		static constexpr size_t parallel = 3;
 
 		// Injectable, so unit tests never start git.
-		tools::runner::spawn_function spawn = platform::spawn_child_process;
+		tools::spawn_function spawn = platform::spawn_child_process;
 		core::file_path git;
 		// What git said of a repository; nullopt when it could not say - not a repository, or git failed.
 		std::function<void(const core::file_path& repo, std::optional<status> result)> on_status;
@@ -147,40 +154,51 @@ namespace git
 	};
 }
 
-// A repository in the folder dde has open, what dd and git say of it, and the dd.psd1 it last read there.
+// A repository in the folder Rethinkify has open, its git status, and what its CMake files say of where it includes from
 struct repository
 {
 	core::file_path path;
 	std::string name;
 	// .git is beside it: a folder, or for a worktree or submodule a file.
 	bool git = false;
-	// dd.ps1 is beside it: dd, vendored with its .dd folder, or else a project's own script of that name, which dde
-	// does not run.
-	bool dd_script = false;
-	bool dd = false;
+	// CMakePresets.json, CMakeUserPresets.json or CMakeLists.txt is beside it.
+	bool cmake = false;
 
 	git::status status;
 	bool status_known = false;
+	std::shared_ptr<const git::repo_history> history;
+	bool history_known = false;
 
-	// dd.psd1 as it was last read here, so coming back to the repository needs no probe.
-	bool manifest_read = false;
-	uint64_t manifest_time = 0;
-	dd::project project;
+	// The CMake presets and File API state, read when the include folders are first asked for
+	bool cmake_loaded = false;
+	uint64_t presets_time = 0;
+	cmake::project cmake_project;
 };
 
 namespace workspace
 {
-	// Whether a folder is a repository of its own: git's, or dd's.
+	// Universal generated-artifact / cache / VCS directories skipped during tree walks even without .gitignore.
+	[[nodiscard]] bool is_artifact_folder(std::string_view name);
+
+	// Whether a folder is a repository or project of its own (.git, CMake, Cargo, .sln, package.json).
 	[[nodiscard]] bool is_repository(const core::file_path& folder);
 
-	// The repositories a folder holds: itself when it is one, else each of its subfolders that is one, in name order.
+	// Whether a folder is a grouping folder containing child repositories (e.g. C:\code\apps or C:\code\apps-rust).
+	[[nodiscard]] bool is_repository_group(const core::file_path& folder);
+
+	// The repositories a folder holds: itself when it is one, else direct child repositories and repositories inside
+	// depth-1 grouping folders, in name order.
 	[[nodiscard]] std::vector<repository> find_repositories(const core::file_path& root);
 
 	// Whether the folder is a workspace: not a repository itself, but holding some.
 	[[nodiscard]] bool is_workspace(const core::file_path& root);
 
-	// Reads what dd.ps1 is: dd's, its own .dd beside it, or a project's own script.
-	void read_dd(repository& r);
+	// Checks whether CMake files exist in the repository.
+	void read_cmake(repository& r);
+
+	// Reads the repository's CMake presets, File API targets and compile_commands.json include folders, as data, when
+	// they are not read yet or the presets changed since
+	void load_cmake(repository& r);
 
 	// Whether path is folder or inside it.
 	[[nodiscard]] bool contains(const core::file_path& folder, const core::file_path& path);

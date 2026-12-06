@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # subset_icons.py - Makes src/res/icons.ttf: the glyphs of Fluent UI System Icons that src/icons.h names.
 #
-# dde draws its bars' and address box's icons from the font Diffractor, ImageWalker and Potato embed whole,
+# Rethinkify draws its bars' and address box's icons from the font Diffractor, ImageWalker and Potato embed whole,
 # FluentSystemIcons-Resizable.ttf (Microsoft's, MIT licensed), but keeps only the code points it uses, so the
 # executable grows by kilobytes rather than a megabyte and a half and draws the same glyphs as its siblings on every
 # system. The standard library is sufficient: the font is TrueType outlines, and keeping some of its glyphs is a

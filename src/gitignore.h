@@ -111,7 +111,7 @@ private:
 			r.anchored = true;
 			line.remove_prefix(1);
 		}
-		else if (line.find('/') != std::string_view::npos)
+		else if (line.contains('/'))
 		{
 			r.anchored = true;
 		}

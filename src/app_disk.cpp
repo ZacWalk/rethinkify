@@ -1,12 +1,13 @@
-// app_disk.cpp — Following the disk. The folder watcher reports which folders changed; dde gathers them until a burst
+// app_disk.cpp — Following the disk. The folder watcher reports which folders changed; Rethinkify gathers them until a burst
 // of changes settles, then compares each open document with its file - one unedited is read again where it was, one
 // edited keeps its edits and says its file changed, one whose file went is kept or let go - asks git again where a
 // repository changed, and lists the changed folders again, off the UI thread, putting what came and went in the tree
-// and building the C/C++ index again for a source changed outside dde
+// and building the code index again for a source changed outside Rethinkify
 
 #include "pch.h"
 
 #include "app_state.h"
+#include "diff.h"
 
 namespace
 {
@@ -100,12 +101,11 @@ void app_state::apply_disk_changes()
 
 	check_open_documents();
 
-	// What git says of each repository a change was in, and dd.psd1 read again where it may have changed
+	// What git says of each repository a change was in, which brings the review up to date
 	for (const auto& folder : folders)
 		if (const auto i = workspace::repository_of(_repos, folder); i >= 0 && _repos[static_cast<size_t>(i)].git)
 			repos.insert(_repos[static_cast<size_t>(i)].path);
 	for (const auto& repo : repos) refresh_git(repo);
-	if (!_dd_root.is_empty() && folders.contains(_dd_root)) discover_dd();
 
 	// Each changed folder's names as the tree has them: those the disk holds, so not a document never saved, one kept
 	// after its file went, or a file from outside the folder shown at the top
@@ -131,18 +131,20 @@ void app_state::apply_disk_changes()
 
 	// Listed again off the UI thread under the .gitignore rules that apply there, as the index was: a new folder's tree
 	// is listed with it, and a C/C++ source whose time moved is one the index read before it changed
-	_disk_listing = true;
-	_executor.background([weak = weak_from_this(), root_path = root->path, listings = std::move(listings),
-	                      times = _source_times, indexed_at = _indexed_at]() mutable
+	auto list = [root_path = root->path, listings = std::move(listings), times = _source_times,
+	             indexed_at = _indexed_at]() mutable
 	{
 		disk_findings found;
 		for (auto& listing : listings)
 		{
-			const auto contents = platform::iterate_file_items(core::folder_path{listing.path.str()}, false);
+			const core::folder_path folder{listing.path.str()};
+			const auto contents = platform::iterate_file_items(folder, false);
 			// One gone is said by the folder holding it, which changed too
 			if (!contents.success) continue;
 			listing.listed = true;
 
+			if (!listing.opened_lazily && platform::file_attributes(folder.combine_file(".gitignore")).modified > indexed_at)
+				found.rules_changed = true;
 			auto rules = listing.opened_lazily ? gitignore_rules{} : ignore_rules_for(root_path, listing.relative);
 			const auto relative = [&](const std::string_view name)
 			{
@@ -177,13 +179,14 @@ void app_state::apply_disk_changes()
 			for (const auto& f : contents.files)
 			{
 				auto name = std::string(f.name.sv());
-				if (!listing.opened_lazily && core::icmp(name, ".gitignore") == 0 && f.attributes.modified > indexed_at)
-					found.rules_changed = true;
 				if (!listing.opened_lazily && rules.is_ignored(relative(name), false)) continue;
 				const auto path = core::file_path{f.folder, f.name};
 				if (!shown(name))
 				{
-					listing.added.push_back(std::make_shared<index_item>(path, name, false));
+					auto item = std::make_shared<index_item>(path, name, false);
+					item->file_size = f.attributes.size;
+					item->modified_time = f.attributes.modified;
+					listing.added.push_back(std::move(item));
 					found.sources_moved |= is_indexable_source(name);
 				}
 				else if (times && is_indexable_source(name))
@@ -197,17 +200,16 @@ void app_state::apply_disk_changes()
 			std::ranges::sort(names);
 			std::ranges::set_difference(listing.shown, names, std::back_inserter(listing.removed));
 		}
-
-		if (const auto self = weak.lock())
-			self->_executor.foreground([weak, root_path, listings = std::move(listings), found = std::move(found)]
-			{
-				const auto app = weak.lock();
-				if (!app) return;
-				app->_disk_listing = false;
-				// Another folder opened since: what this one did is moot
-				if (!app->root_item() || !(app->root_item()->path == root_path)) return;
-				app->apply_listings(listings, found);
-			});
+		return std::pair{std::move(listings), std::move(found)};
+	};
+	_disk_listing = true;
+	in_background(std::move(list),
+	              [this, root_path = root->path](const std::pair<std::vector<disk_listing>, disk_findings>& listed)
+	{
+		_disk_listing = false;
+		// Another folder opened since: what this one did is moot
+		if (!root_item() || !(root_item()->path == root_path)) return;
+		apply_listings(listed.first, listed.second);
 	});
 }
 
@@ -280,12 +282,14 @@ void app_state::apply_listings(const std::vector<disk_listing>& listings, const 
 	}
 	if (reshaped)
 	{
-		invalidate(invalid::files_populate);
+		// A manifest come or gone is a project found or lost
+		invalidate(invalid::files_populate | invalid::sidebar_overview | invalid::explore_model | invalid::projects |
+		           invalid::review_model);
 		// The search shown has no results in what came, and some in what went
 		if (!_pending_search_text.empty()) run_pending_search();
 	}
 
-	// A C/C++ source the index read before it changed outside dde has the index built again; one dde saved is the
+	// A source file the index read before it changed outside Rethinkify has the index built again; one Rethinkify saved is the
 	// document open, which the index reads as it is wanted
 	std::shared_ptr<source_times> saved;
 	for (const auto& [path, time] : found.changed_sources)
@@ -366,25 +370,71 @@ void app_state::reload_document(const index_item_ptr& item, const bool discard)
 	if (!item || !item->doc || (!discard && item->doc->is_modified())) return;
 	const auto generation = ++item->load_generation;
 	const auto path = item->path;
-	_executor.background([t = shared_from_this(), item, path, generation, discard]() mutable
+	auto previous = !discard ? snapshot_document_lines(*item->doc) : std::vector<std::string>{};
+
+	struct reload_result
 	{
-		auto data = load_lines(path);
-		t->_executor.foreground([t, item, path, generation, discard, data = std::move(data)]() mutable
+		loaded_file_data data;
+		std::set<int> changed_lines;
+		int added = 0;
+		int removed = 0;
+	};
+
+	in_background(
+		[path, previous = std::move(previous), discard]() mutable
+	{
+		reload_result res;
+		res.data = load_lines(path);
+		if (!discard && res.data.disk_modified_time != 0 && !previous.empty())
 		{
-			// A newer read, or an edit since, wins; a file gone meanwhile is the next check's to say
-			if (item->load_generation != generation || !item->doc || (!discard && item->doc->is_modified())) return;
-			if (data.disk_modified_time == 0) return;
-			const auto place = t->place_of(item);
-			item->doc->apply_loaded_data(path, std::move(data));
-			item->disk_conflict = 0;
-			item->missing_on_disk = false;
-			t->note_content_changed();
-			t->apply_spell_check_mode(item->doc);
-			t->restore_place(item, place);
-			if (place.active) t->set_message(std::format("{} changed on disk and was read again.", item->name));
-			if (t->_changes_shown && t->_changes_item == item) t->refresh_changes();
-			t->invalidate(invalid::doc | invalid::app_title | invalid::files_populate);
-		});
+			std::vector<std::string> next;
+			next.reserve(res.data.lines.size());
+			for (const auto& l : res.data.lines) next.emplace_back(l.view());
+			const auto rows = diff::side_by_side(previous, next);
+			for (const auto& r : rows)
+			{
+				if (r.kind == diff::row_kind::added || r.kind == diff::row_kind::changed)
+				{
+					if (r.right >= 0) res.changed_lines.insert(r.right);
+					++res.added;
+				}
+				if (r.kind == diff::row_kind::removed || r.kind == diff::row_kind::changed) ++res.removed;
+			}
+		}
+		return res;
+	}, [this, item, path, generation, discard](reload_result res)
+	{
+		// A newer read, or an edit since, wins; a file gone meanwhile is the next check's to say
+		if (item->load_generation != generation || !item->doc || (!discard && item->doc->is_modified())) return;
+		if (res.data.disk_modified_time == 0) return;
+		const auto place = place_of(item);
+		item->doc->apply_loaded_data(path, std::move(res.data));
+		item->disk_conflict = 0;
+		item->missing_on_disk = false;
+		if (res.changed_lines.empty()) _reloaded_lines.erase(path.str());
+		else
+		{
+			std::vector<int> cl(res.changed_lines.begin(), res.changed_lines.end());
+			_reloaded_lines[path.str()] = std::move(res.changed_lines);
+			update_changed_symbols_for(path, cl);
+		}
+		if (projects::is_manifest_name(path.name().sv())) invalidate(invalid::projects);
+		invalidate(invalid::review_model);
+		item->file_size = platform::file_attributes(path).size;
+		item->modified_time = item->doc->disk_modified_time();
+		note_content_changed();
+		apply_spell_check_mode(item->doc);
+		restore_place(item, place);
+		if (place.active)
+		{
+			if (res.added + res.removed > 0)
+				set_message(std::format("{} changed on disk and was read again (+{} / -{} lines).", item->name,
+				                        res.added, res.removed));
+			else set_message(std::format("{} changed on disk and was read again.", item->name));
+		}
+		if (_changes_shown && _changes_item == item) refresh_changes();
+		refresh_minimap_markers();
+		invalidate(invalid::doc | invalid::app_title | invalid::files_populate | invalid::sidebar_overview);
 	});
 }
 

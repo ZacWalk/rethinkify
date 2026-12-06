@@ -1,4 +1,4 @@
-// icons.h — The symbols dde draws: code points of the Fluent UI System Icons font, of which src/res/icons.ttf holds
+// icons.h — The symbols Rethinkify draws: code points of the Fluent UI System Icons font, of which src/res/icons.ttf holds
 // only these (tools/subset_icons.py), so they are the glyphs Diffractor, ImageWalker and Potato draw, the same on every
 // system. Each is the 20-pixel outline icon its comment names; a new one is added here, then the font made again.
 
@@ -29,6 +29,7 @@ enum class icon_index
 	go_to_line = 0xE0E3,    // arrow_enter
 	text_search = 0xE79D,   // document_search
 	help = 0xEF05,          // question
+	lightbulb = 0xEB3A,     // lightbulb
 	history = 0xEA2E,       // history
 	refresh = 0xE0BF,       // arrow_clockwise
 	chevron_right = 0xE48E, // chevron_right
@@ -79,6 +80,26 @@ enum class icon_index
 	new_folder = 0xE8ED,    // folder_add
 	reveal = 0xE8F1,        // folder_arrow_right
 	copy_path = 0xEB68,     // link
+	navigate = 0xEB68,      // link
+	edit = 0xEF5D,          // rename
 	find = 0xE79D,          // document_search
+	debug = 0xE2F0,         // bug
+	pause = 0xED5B,         // pause
+	step_over = 0xE16D,     // arrow_step_over
+	step_into = 0xE163,     // arrow_step_in
+	step_out = 0xE16B,      // arrow_step_out
+	breakpoint = 0xEF3C,    // record (filled)
+	settings = 0xF00F,      // settings
+	target = 0xF2A2,        // target
+	clean = 0xE2EA,         // broom
+	format_code = 0xE550,   // code_block
+	console = 0xF5CD,       // window_console
+	flag = 0xE8B7,          // flag
+	checkpoint = 0xE272,    // bookmark
+	note = 0xE583,          // comment_add
+	reviewed = 0xE462,      // checkmark_circle
+	trends = 0xE63B,        // data_trending
+	prompt = 0xE504,        // clipboard_text_ltr
+	dependency = 0xF047,    // shield_error
 };
 // clang-format on

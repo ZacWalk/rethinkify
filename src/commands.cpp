@@ -21,37 +21,42 @@ std::string_view command_name(const command_id id)
 	case cid::edit_paste: return "edit_paste";
 	case cid::edit_delete: return "edit_delete";
 	case cid::edit_select_all: return "edit_select_all";
+	case cid::edit_format_document: return "edit_format_document";
 	case cid::edit_reformat: return "edit_reformat";
 	case cid::edit_sort_remove_duplicates: return "edit_sort_remove_duplicates";
 	case cid::edit_calc_selection: return "edit_calc_selection";
 	case cid::app_about: return "app_about";
 	case cid::app_exit: return "app_exit";
 	case cid::help_run_tests: return "help_run_tests";
+	case cid::help_check_updates: return "help_check_updates";
+	case cid::help_new_version: return "help_new_version";
 	case cid::edit_spell_check: return "edit_spell_check";
 	case cid::edit_search_files: return "edit_search_files";
 	case cid::view_word_wrap: return "view_word_wrap";
+	case cid::view_navigate_mode: return "view_navigate_mode";
 	case cid::view_toggle_markdown: return "view_toggle_markdown";
 	case cid::view_refresh_folder: return "view_refresh_folder";
 	case cid::view_next_result: return "view_next_result";
 	case cid::view_prev_result: return "view_prev_result";
-	case cid::view_toggle_output: return "view_toggle_output";
-	case cid::dd_build: return "dd_build";
-	case cid::dd_test: return "dd_test";
-	case cid::dd_run: return "dd_run";
-	case cid::dd_config_debug: return "dd_config_debug";
-	case cid::dd_config_release: return "dd_config_release";
-	case cid::dd_config_both: return "dd_config_both";
-	case cid::dd_format: return "dd_format";
-	case cid::dd_clean: return "dd_clean";
-	case cid::dd_doctor: return "dd_doctor";
-	case cid::dd_targets: return "dd_targets";
-	case cid::dd_dependencies: return "dd_dependencies";
-	case cid::dd_next_diagnostic: return "dd_next_diagnostic";
-	case cid::dd_prev_diagnostic: return "dd_prev_diagnostic";
-	case cid::dd_stop: return "dd_stop";
-	case cid::dd_refresh: return "dd_refresh";
+	case cid::view_toggle_changes: return "view_toggle_changes";
+	case cid::view_explore: return "view_explore";
+	case cid::view_sidebar_overview: return "view_sidebar_overview";
+	case cid::review_checkpoint: return "review_checkpoint";
+	case cid::review_clear_checkpoint: return "review_clear_checkpoint";
+	case cid::review_next_finding: return "review_next_finding";
+	case cid::review_previous_finding: return "review_previous_finding";
+	case cid::review_mark_reviewed: return "review_mark_reviewed";
+	case cid::review_add_note: return "review_add_note";
+	case cid::review_copy_prompt: return "review_copy_prompt";
+	case cid::review_check_dependencies_online: return "review_check_dependencies_online";
+	case cid::project_run: return "project_run";
+	case cid::project_build: return "project_build";
+	case cid::project_test: return "project_test";
+	case cid::project_console: return "project_console";
 	case cid::nav_go_to_definition: return "nav_go_to_definition";
+	case cid::nav_find_references: return "nav_find_references";
 	case cid::nav_switch_header_source: return "nav_switch_header_source";
+	case cid::nav_go_to_test: return "nav_go_to_test";
 	case cid::nav_back: return "nav_back";
 	case cid::nav_forward: return "nav_forward";
 	case cid::nav_quick_open: return "nav_quick_open";
@@ -60,7 +65,6 @@ std::string_view command_name(const command_id id)
 	case cid::nav_go_to_symbol: return "nav_go_to_symbol";
 	case cid::nav_go_to_workspace_symbol: return "nav_go_to_workspace_symbol";
 	case cid::file_open_recent: return "file_open_recent";
-	case cid::dd_choose_repository: return "dd_choose_repository";
 	case cid::file_open_folder: return "file_open_folder";
 	case cid::view_zoom_in: return "view_zoom_in";
 	case cid::view_zoom_out: return "view_zoom_out";
@@ -70,6 +74,8 @@ std::string_view command_name(const command_id id)
 	case cid::git_show_changes: return "git_show_changes";
 	case cid::git_next_change: return "git_next_change";
 	case cid::git_previous_change: return "git_previous_change";
+	case cid::git_next_changed_file: return "git_next_changed_file";
+	case cid::git_previous_changed_file: return "git_previous_changed_file";
 	case cid::git_refresh: return "git_refresh";
 	case cid::file_rename: return "file_rename";
 	case cid::file_new_folder: return "file_new_folder";
@@ -96,7 +102,7 @@ command_def::command_def(std::string description, std::string menu_text, const c
 	                 .checkable = static_cast<bool>(is_checked),
 	                 .invoke = std::move(execute)};
 	for (const auto& key : {accel, accel_alt})
-		if (key.key != 0) made.accelerators.push_back(key);
+		if (key.key != platform::key::none) made.accelerators.push_back(key);
 	command = std::make_shared<ui::command>(std::move(made));
 }
 

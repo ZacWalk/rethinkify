@@ -1,133 +1,184 @@
-# The C/C++ index
+# Rethinkify — Polyglot Code Analysis, Compact CSR & Reverse Index
 
-Go to Definition, Switch Header/Source and Back/Forward run on dde's own index
-of the folder's C and C++ sources: a lexer (`cpp_lex`) and a declaration-level
-parser and symbol table (`cpp_index`). Nothing else is linked or run for it —
-no compiler, language server, libclang or tree-sitter. Diagnostics come from
-the project's own compiler, through dd ([design.md](design.md#dd-integration)).
+Go to Definition (`F12`), Find References (`Shift+F12`), Switch Header/Source (`Ctrl+F12`),
+Go to Test (`Ctrl+Shift+F12`), Sticky Enclosing Scope, Symbol-Level Diff Outlines,
+`#include`/import dependency graphs and trigram-accelerated workspace search all run on
+Rethinkify's own in-process polyglot analysis engine: a table-driven C/C++ lexer (`cpp_lex`),
+single-pass declaration & import parsers for **C/C++** (`cpp_index`) plus **Rust**, **C#**,
+**TypeScript/JS** and **Python** (`lang_parsers`), a compact immutable CSR symbol store, a
+compressed identifier & trigram reverse index (`reverse_index`), and a two-stage lexical
+reference engine (`cpp_refs`). Nothing else is linked or run — no compiler front end,
+language server, libclang, tree-sitter, or persistent disk index cache.
+When an active CMake build directory contains `compile_commands.json`, Rethinkify extracts
+its `-I`, `/I` and `-isystem` include paths so `F12` on `#include` opens external headers
+directly and symbol lookups lazily index `#include`d external headers on demand.
 
 ## What it can and cannot do
 
-Names resolve lexically. The index is not a compiler front end, and every
-limitation follows from that:
+Names resolve lexically with scope heuristics rather than full semantic type checking:
 
-- a name resolves to every declaration of that name in the folder, unless it is
-  written qualified — `ui::style`, `std::string` — or reached as a member, so
-  an overload set is a set of candidates, not one symbol;
-- names reached through a template parameter (`T::`) or a dependent base,
-  argument-dependent lookup, `using` declarations and namespace aliases are not
-  resolved, and the standard library, outside the folder, is not indexed;
-- a declaration produced by a macro expansion has no symbol;
-- a file the folder index leaves out — gitignored build output, a fetched
-  dependency — is not indexed, and nor is a file over 4 MB.
+- a name resolves to every declaration of that name in the workspace unless qualified
+  (`ui::style`, `std::string`) or accessed as a member (`.` / `->`), so an overload set is a
+  ranked set of candidates;
+- names reached through a template parameter (`T::`) or dependent base, ADL, `using`
+  declarations and namespace aliases are not resolved, and the standard library outside the
+  workspace is not indexed;
+- declarations synthesized solely by macro expansion have no symbol;
+- gitignored build output, unopened lazy folders and files over 4 MB are skipped.
 
-What that buys: code that does not compile, does not configure or is half-typed
-still indexes; there is no server to start; and the index costs memory in
-proportion to its symbols, in dde's own process. Where a name has several
-candidates the message bar says so and `F12` steps through them.
+What that buys: code that does not compile, has not been configured or is half-typed still
+indexes immediately; there is no background server to warm up; and indexing runs in a single
+multi-core pass at hundreds of MB/s directly inside Rethinkify's own process.
 
-## Lexer
+## High-speed lexer (`cpp_lex`)
 
-`cpp_lex` scans a whole buffer into tokens: identifiers (bytes at or above 0x80
-are identifier bytes), preprocessing numbers with digit separators, character
-and string literals with every prefix, raw strings, comments and punctuation. It
-records each token's line and byte column, marks the first token on each line,
-and marks tokens inside a preprocessor directive, including its backslash
-continuations. A `//` comment ending in a backslash swallows the next line, as
-it does in C++.
+`cpp_lex` scans a flat UTF-8 buffer into slices with zero text copying:
 
-Tokens are slices of the buffer, so no text is copied and a token never spans a
-line splice; an identifier broken by one is not recognised.
+- **256-byte character-class table** (`char_table`) for single-load identifier, digit and
+  whitespace classification.
+- **26-letter bucketed keyword lookup** (`keyword_buckets`) rejecting >90% of identifiers
+  in two instructions without scanning the 92-keyword table.
+- **O(1) punctuator switch** replacing linear multi-char operator probing on `;`, `(`, `)`,
+  `{`, `}`, `,`.
+- **SIMD `std::memchr` comment scanning** for `//` (with spliced-newline check) and
+  `/* ... */` blocks.
+- **Raw-byte `skip_brace_block()`**: ~85% of bytes in C/C++ codebases sit inside function
+  bodies. `skip_brace_block` scans balanced `{ ... }` directly at raw byte speed (honouring
+  comments, strings, raw strings `R"(...)"` and embedded `#` directives) while keeping exact
+  0-based line numbers for declaration `end_line` spans and simultaneously emitting every
+  non-keyword identifier token inside the body straight into the reverse index.
 
-The lexer is deliberately not libdesktop's per-line syntax highlighter. That
-scanner's single carry cookie is what keeps typing cheap, and it cannot
-represent a raw string, a spliced line or a continued directive. Keep the two
-apart.
+The lexer is deliberately separate from libdesktop's per-line syntax highlighter, whose
+single 32-bit carry cookie keeps typing O(edited lines) without raw-string or splice state.
 
-## Declaration parser
+## Declaration & `#include` parser (`cpp_index`)
 
-`cpp::parse_declarations` is a brace, paren and bracket matcher with a scope
-stack — namespace, class, struct, union, enum, function. It emits a symbol for
-each declaration at scope level and **skips function bodies whole**. There is no
-syntax tree and no type analysis: one pass, linear in the bytes. Almost all of
-C++'s difficulty lives inside function bodies, and almost no navigation target
-does.
+`cpp::parse_declarations` maintains a lightweight scope stack (`namespace`, `class`,
+`struct`, `union`, `enum`) and emits every scope-level declaration in a single linear pass
+while skipping function bodies via `skip_brace_block()`.
 
-It indexes namespaces, classes, structs, unions, enums and their enumerators,
-functions (free and member alike; the scope tells them apart), variables, type
-aliases, concepts and macros.
+It indexes namespaces, classes, structs, unions, enums, enumerators, functions/methods,
+variables, type aliases, concepts, macros and `#include "..."` / `#include <...>` directives,
+recording both opening `line` and closing-brace `end_line` on each `cpp::symbol` (packed in
+**28 bytes**, `<= 32` bytes per symbol).
 
-A qualifier belongs to the name directly after `::` and to nothing else:
-`std::vector<T> tokenize(...)` declares `cpp::tokenize`, not
-`cpp::std::tokenize`. That one rule keeps out-of-line definitions
-(`void app_state::open()`) and qualified return types apart.
+### Real-world open-source C/C++ idioms handled
 
-### The preprocessor
+- **Export & visibility macros / attributes before tags**: `class JXL_EXPORT [[nodiscard]] Decoder final : public Base`, `struct __declspec(dllexport) alignas(64) CacheNode` — a bounded lookahead distinguishes export/attribute macros from C-style `struct Foo create() {}` function return types.
+- **Out-of-line nested definitions**: `struct Outer::Inner { void nested_fn(); };` splits `Outer` into `scope` and `Inner` into `name` while ignoring `::` inside base clauses (`: public ui::frame_host`).
+- **C `typedef struct` / `typedef enum` idioms**: `typedef struct { ... } AVSize;` indexes `AVSize` as a type alias; `typedef struct AVPacket { ... } AVPacket;` indexes `AVPacket` once without duplication.
+- **Un-semicoloned macro calls**: statement-like macros (`HWY_BEFORE_NAMESPACE()`, `JXL_FIELDS_NAME(ColorEncoding)`, `UCLASS()`) automatically reset when a declaration-starting keyword (`namespace`, `class`, `struct`, `static`, `virtual`, `inline`, `constexpr`, `template`, `friend`, etc.) follows.
+- **C++20 `requires`-expressions**: `template<class T> void f(T t) requires requires(T x) { x.foo(); } { ... }` skips the requires-expression block cleanly before matching the real function body.
+- **Every `#if` / `#else` / `#elif` branch** is indexed; symbols in alternative branches are
+  flagged (`symbol_flag::alternative_branch`) and ranked below primary-branch siblings.
 
-Every branch of every `#if` is indexed and macros are opaque: evaluating
-conditionals needs include resolution and macro expansion, which is a compiler.
-A declaration in the branch you are not building is still one you want to
-reach, so a symbol inside an `#else` or `#elif` is flagged rather than hidden,
-and ranks below its sibling. A `#define` indexes the macro's name only.
+### Enclosing scopes & symbol-level diff intersection
 
-## Symbol table
+Because every braced declaration records `[line .. end_line]` in source order:
 
-A `cpp::symbol` is an interned name and fully qualified scope, a file, the
-name's byte offset, line and byte column, a kind and flags (definition,
-alternative branch), in at most 32 bytes. Interned strings never move. Symbols
-are kept per file, so a changed file is reparsed and its symbols replaced
-without touching the rest, and a name-to-symbols map answers a lookup without
-scanning.
+- `cpp::index::enclosing_symbols(file, line)` returns the outer-to-inner scope chain (e.g.
+  `item_pointer_controller › open_item (line 104)`), powering the editor's **Sticky Scope**
+  header and annotating every `Shift+F12` reference hit with its enclosing function.
+- `cpp::index::changed_symbols(file, changed_lines)` intersects sorted git diff / live-reload
+  line numbers with declaration ranges in O(symbols + log changed), listing the exact
+  functions and types modified beneath each file in the **Changed Files** panel.
 
-The index is rebuilt off the UI thread after every folder refresh, from paths
-taken on the UI thread, for `.h`, `.hpp`, `.hh`, `.hxx`, `.inl`, `.c`, `.cpp`,
-`.cc`, `.cxx` and `.ixx` files. Sources are decoded to UTF-8, UTF-16 included,
-so positions match document byte offsets. A generation number discards a
-rebuild that a newer refresh or another root folder has overtaken. Only the UI
-thread reads the published index. Every open source document is reparsed into
-it when it is published and before every lookup, so a lookup sees unsaved edits,
-and undo back to the saved text, rather than the file on disk.
+## Polyglot parsers (`lang_parsers`)
 
-## Navigation
+Alongside the C/C++ lexer and declaration parser, `lang_parsers.cpp` runs disk-speed
+single-pass lexical parsers and comment/string-aware identifier scanners for:
 
-`F12` takes the name at the caret and what is written before it
-(`app_state::name_at_caret`, `cpp::qualifier_before`): a qualifier, `ui::style::`
-of `ui::style::colors` and template arguments within it skipped, or a member's
-`.` or `->`. A qualified name is looked for only in its qualifier's scope —
-the scope itself, one that ends in it, or for a name written `::name` the global
-one (`cpp::scope_matches`) — so `std::string` never lands on a `string` of the
-folder's own. A name in `std::` the folder does not declare is the standard
-library's, which is not indexed, and the message bar says so rather than jumping
-to a namesake. A member is looked for among classes' members first.
+- **Rust (`.rs`)**: `mod`, `struct`, `enum`, `trait`, `type`, `fn`, `const`, `static`,
+  `macro_rules!`, `impl [Trait for] Type` scopes, `use`/`mod` imports, nested `/* /* */ */`
+  block comments, raw strings `r#"..."#`, and lifetime `'a` vs char-literal distinction.
+- **C# (`.cs`)**: block and file-scoped `namespace Foo.Bar;`, `class`, `struct`, `record`,
+  `interface`, `enum`, `delegate`, methods, constructors, properties, `using` directives,
+  verbatim `@"..."` / interpolated `$@"..."` / raw `"""..."""` strings, and brace-tracked
+  `end_line` spans.
+- **TypeScript / JavaScript (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`)**: `class`,
+  `interface`, `type`, `enum`, `namespace`, `function`, arrow/const bindings, methods,
+  `import ... from` / `require(...)` edges, template literals, and regex safety.
+- **Python (`.py`, `.pyw`)**: `class`, `def`, `async def`, indentation-based scope nesting
+  and `end_line` spans, `import` / `from ... import`, and triple-quoted strings.
 
-What is left is ranked: definitions before declarations, then the file the
-lookup started from, then code outside an `#else` or `#elif`, with variables
-last; ties go by path and position. It jumps to the best. Pressing `F12` again
-at the destination offers the next candidate, and the message bar says which one
-of how many and names the key — `1 of 3: … — press F12 for the next` — a picker
-without a popup, which also tells someone who ran Go to Definition from a menu
-what to press. The starting file keeps its preference until the caret moves, so
-jumping into another file cannot reorder the rest.
+`F12` and `Shift+F12` rank candidates by **same language** and **same repository** first so
+polyglot workspaces keep Rust, C#, C++, TypeScript and Python lookups isolated and exact.
 
-`Ctrl+F12` switches between a header and its source, preferring the
-counterpart in the same folder. `Alt+Left` and `Alt+Right` walk back and forward
-through up to 64 visited locations, skipping deleted files and clamping
-positions a file no longer has; both stacks reset when the root folder changes.
-A jump into a document that is still loading is applied once it has loaded.
+## Compact zero-disk-cache memory architecture
 
-Right-clicking C/C++ text offers **Go to Definition** and **Switch
-Header/Source** after the editing commands. Definition uses the clicked name,
-even inside a selection, which Copy still keeps; a menu opened from the keyboard
-uses the caret. These commands work only in the focused C/C++ text view,
-read-only source included — not in the previews, the file list or the Output
-pane.
+Rethinkify avoids a persistent disk index cache entirely — instead it rebuilds from disk at
+130–220 MB/s and packs the live index into flat, cache-friendly structures with minimal RAM:
+
+- **Contiguous string arena (`cpp::name_table`)**: one flat `std::string` blob + 4-byte
+  offsets + open-addressed `uint32_t` slot table (zero per-string heap allocations; ~5×
+  smaller than `std::unordered_map<std::string, ...>`).
+- **Immutable CSR symbol snapshot (`cpp::frozen_data`)**: one flat `symbols` array sorted
+  by `(file, line)`, 4-byte `file_offsets`, and 4-byte `name_offsets` + `name_indices` CSR
+  built in two O(N) counting-sort passes (zero duplicate `symbol` structs). Live edits on
+  open files write into a tiny bit-31-tagged mutable overlay (`overlay_bit = 0x80000000u`),
+  leaving the frozen snapshot strictly immutable and lock-free.
+- **Zero-copy `#` symbol catalog**: `quick_open::symbol_catalog` reads `frozen_data`
+  directly (0.00 ms build, 0 bytes copied) and fuzzy-scores each distinct symbol name once
+  via the CSR table.
+- **Parallel flat-array reverse index (`idx::reverse_index`)**: inspired by Diffractor's
+  compressed posting lists (`model_postings.h`), built in the **same single pass** as
+  declaration parsing via a balanced 64-bucket parallel MSB radix sort with exact bucket
+  pre-counting (zero bucket reallocations):
+  1. **Exact Identifier Postings** (`uint64_t` FNV-1a hash → delta-varint `file_id` list):
+     **12 bytes/term** (`_ident_keys` + `_ident_offsets`) plus compressed VByte postings in
+     `_arena`. `Shift+F12` (`find_references_fast`) reads only the matching files + open
+     buffers in **O(hits)** time (~1 ms even across 34,554 sources).
+  2. **Case-Folded 24-Bit Trigram Postings** (`uint32_t` trigram → delta-varint `file_id`
+     list): **10 bytes/term** (`_trigram_keys` + `_trigram_offsets` + `uint16_t` counts)
+     pruning non-matching files off the UI thread in **< 0.25 ms** before `Ctrl+Shift+F`.
+  3. **Zero duplicate path strings**: `contains_file()` binary-searches a 4-byte sorted index
+     over `files` instead of maintaining a separate string hash set.
+
+## Parallel multi-core indexing & real-world benchmarks
+
+`cpp::index::build_parallel` claims small batches of files across up to 12 worker threads,
+opening each with `platform::file_open_mode::sequential_scan` into one reusable flat buffer
+per thread (zero per-line `std::string` allocations, parallelising Windows NTFS `CreateFileW`
+opens alongside lexing and reverse-index token extraction). Multi-repo workspaces walk
+repositories in parallel, skip build/package artifact directories (`node_modules`, `target`,
+`obj`, `.venv`, `.corext`, `.NET bin/`), and cap mega-workspaces (> 20 repos) via BFS with
+on-demand lazy subtrees and active-repo git status.
+
+Measured with Release `rethinkify-64.exe /index:<folder>` on Windows x64 (full declarations +
+import graph + CSR + VByte reverse index + zero-copy `#` catalog + Explore model):
+
+| Codebase | Files (Sources) | Source MB | Declarations | Total index | IO + Parse | Working Set | `Shift+F12` | Trigram narrow |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **m365-rust-libs** (Rust + C#) | 631 (298) | 3.6 MB | 6,309 | **31 ms** | 18 ms (200 MB/s) | **19 MB** | 0.64 ms | 0.018 ms |
+| **apps workspace** (17 C/C++ repos) | 3,158 (2,104) | 39.8 MB | 135,906 | **476 ms** | 308 ms (129 MB/s) | **61 MB** | 8.25 ms (253 hits) | 0.029 ms |
+| **PlatformClients** (C# + Rust) | 4,297 (3,647) | 31.6 MB | 44,372 | **339 ms** | 249 ms (127 MB/s) | **55 MB** | 1.27 ms | 0.033 ms |
+| **FFmpeg** (C) | 11,463 (4,852) | 69.6 MB | 131,041 | **553 ms** | 328 ms (212 MB/s) | **98 MB** | 10.5 ms | 0.064 ms |
+| **libaom** (C/C++) | 1,519 (1,292) | 32.5 MB | 59,402 | **242 ms** | 176 ms (185 MB/s) | — | 2.4 ms | 0.030 ms |
+| **`C:\code`** (57 polyglot repos) | 62,412 (34,554) | **488.8 MB** | **1,286,884** | **4.23 s** | 2.70 s (181 MB/s) | **204 MB** | **1.00 ms** | 0.213 ms |
+
+## Navigation commands
+
+- **`F12` — Go to Definition (or `#include`)**: resolves qualified names (`ui::style::colors`,
+  `::std`), member accesses (`.` / `->`) and `#include` lines (including external headers
+  via `compile_commands.json`). Pressing `F12` repeatedly at the destination cycles ranked
+  candidates without a popup.
+- **A click on a link, navigating**: the same resolution, to the most relevant place - a use to
+  its definition, a definition to its declaration and back, a name declared once to its
+  references ([design.md](design.md#navigation)).
+- **`Shift+F12` — Find References**: uses the identifier reverse index + parallel lexical
+  scanner (skipping comments and strings), grouping results by file ranked by active file and
+  repository and prefixing each match with `[enclosing_symbol]`.
+- **`Ctrl+F12` — Switch Header/Source**: jumps between matching header and source files,
+  preferring the same folder.
+- **`Ctrl+Shift+F12` — Go to Test**: switches between an implementation file and its
+  corresponding test file (`foo.cpp` ↔ `test_foo.cpp` / `foo_tests.cpp` / `tests_cpp.cpp`).
+- **`Alt+Left` / `Alt+Right` — Back / Forward**: walks up to 64 places - every file, finding and result
+  the sidebar chose and every jump a link or a command made - skipping deleted files and clamping
+  out-of-range positions ([design.md](design.md#navigation)).
 
 ## Tests
 
-`tests_cpp.cpp` holds the lexer and parser suites. `should index this
-repository` indexes dde's own `src/` and asserts that a fixed set of real
-declarations — a class, an out-of-line member definition, a free function in a
-namespace, a method declared in a class body, a struct — resolve to the right
-scope. The runner reports elapsed time for information, not as a pass/fail
-threshold: correctness must not depend on build configuration or machine load.
-It is what keeps the parser honest; keep it passing.
+`tests_cpp.cpp` tests the lexer, declaration parser (including `end_line`, `#include`,
+real-world OSS idioms and indexing this repository), compressed reverse index, lexical
+references, test-counterpart lookup, read-only git history parsing, and large-scale Explore
+treemap culling. Run with `.\dd.ps1 test -L unit`.
