@@ -17,13 +17,20 @@ std::vector<ui::command_ptr> app_state::popup_menu_items(ui::doc_view& view, con
 {
 	std::vector<ui::command_ptr> items;
 	const auto& doc = view.buffer();
-	// A read-only pane can copy and select, and that is all it can do.
+	// A read-only pane can copy and select, and that is all it can do; a preview, navigating, can be edited as text
 	if (!view.is_editable() || !doc)
 	{
 		items.push_back(command_menu_item(command_id::edit_copy));
 		// separator
 		items.push_back(make_ui_separator());
 		items.push_back(command_menu_item(command_id::edit_select_all));
+		if (_navigating && (is_markdown(get_mode()) || is_csv(get_mode())))
+		{
+			items.push_back(make_ui_separator());
+			auto edit = make_ui_command("&Edit the Text", [this] { set_navigating(false); });
+			edit->icon = icon_index::edit;
+			items.push_back(std::move(edit));
+		}
 		return items;
 	}
 	const auto active = active_item();

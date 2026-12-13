@@ -6,6 +6,7 @@
 #include "app_state.h"
 #include "view_doc.h"
 #include "view_doc_edit.h"
+#include "view_doc_markdown.h"
 #include "view_list_files.h"
 #include "view_list_search.h"
 #include "view_list_changes.h"
@@ -1365,40 +1366,83 @@ static void should_create_new_file_with_unique_name()
 	should::is_equal(2, static_cast<int>(root->children.size()), "unique file added to tree");
 }
 
-static void should_restore_per_document_view_mode()
+// The mode decides how a document shows: navigating, Markdown and CSV read as they render; editing, as their text; and
+// plain text is the code view either way. Escape leaves the mode alone
+static void should_show_previews_while_navigating_and_text_while_editing()
 {
 	const auto state = create_test_app();
 	const auto root = std::make_shared<index_item>(core::file_path{"c:\\folder"}, "folder", true);
-
-	const auto markdown_path = core::file_path{"c:\\folder\\notes.md"};
-	const auto text_path = core::file_path{"c:\\folder\\other.txt"};
-
-	const auto markdown_doc = std::make_shared<document>(null_ev, "# Notes");
-	markdown_doc->path(markdown_path);
-	const auto text_doc = std::make_shared<document>(null_ev, "plain text");
-	text_doc->path(text_path);
-
-	const auto markdown_item = std::make_shared<index_item>(markdown_path, "notes.md", false, markdown_doc);
-	const auto text_item = std::make_shared<index_item>(text_path, "other.txt", false, text_doc);
-	root->children.push_back(markdown_item);
-	root->children.push_back(text_item);
+	const auto add = [&](const std::string_view name, const std::string_view text)
+	{
+		const auto path = core::folder_path{"c:\\folder"}.combine_file(name);
+		const auto d = std::make_shared<document>(null_ev, text);
+		d->path(path);
+		auto item = std::make_shared<index_item>(path, std::string(name), false, d);
+		root->children.push_back(item);
+		return item;
+	};
+	const auto markdown_item = add("notes.md", "# Notes");
+	const auto csv_item = add("table.csv", "a,b\n1,2");
+	const auto text_item = add("other.txt", "plain text");
 	state->set_root(root);
+	const auto mode = [&]
+	{
+		return static_cast<int>(state->get_mode());
+	};
 
+	state->set_navigating(true);
 	state->set_active_item(markdown_item);
-	should::is_equal(static_cast<int>(view_mode::markdown_files), static_cast<int>(state->get_mode()),
-	                 "markdown file opens in preview");
-
+	should::is_equal(static_cast<int>(view_mode::markdown_files), mode(), "navigating, Markdown reads as it renders");
 	state->on_escape();
-	should::is_equal(static_cast<int>(view_mode::edit_text_files), static_cast<int>(state->get_mode()),
-	                 "escape switches markdown file to edit");
+	should::is_equal(static_cast<int>(view_mode::markdown_files), mode(), "Escape leaves the mode alone");
 
+	state->set_navigating(false);
+	should::is_equal(static_cast<int>(view_mode::edit_text_files), mode(), "editing shows its text");
+	state->set_active_item(csv_item);
+	should::is_equal(static_cast<int>(view_mode::edit_text_files), mode(), "and a CSV's text");
+	state->set_navigating(true);
+	should::is_equal(static_cast<int>(view_mode::csv_files), mode(), "which navigating reads as a table");
 	state->set_active_item(text_item);
-	should::is_equal(static_cast<int>(view_mode::edit_text_files), static_cast<int>(state->get_mode()),
-	                 "text file stays in edit");
-
+	should::is_equal(static_cast<int>(view_mode::edit_text_files), mode(), "plain text is the code view either way");
 	state->set_active_item(markdown_item);
-	should::is_equal(static_cast<int>(view_mode::edit_text_files), static_cast<int>(state->get_mode()),
-	                 "markdown file restores its last view mode");
+	should::is_equal(static_cast<int>(view_mode::markdown_files), mode(), "and the mode holds across documents");
+}
+
+// A link pressed in a Markdown preview opens what it names: a file beside it, a heading by its anchor, and Back returns
+static void should_follow_links_in_a_markdown_preview()
+{
+	const auto root_path = create_temp_test_root();
+	const auto folder = core::folder_path{root_path.str()};
+	platform::create_folder(core::folder_path{folder.combine_file("docs").str()});
+	const auto readme = folder.combine_file("README.md");
+	const auto design = core::folder_path{folder.combine_file("docs").str()}.combine_file("design.md");
+	write_test_text_file(readme, "# Read me\n\nSee [the design](docs/design.md#how-it-works-today).\n");
+	write_test_text_file(design, "# Design\n\nIntro.\n\n## How it works, today\n\nDetail.\n");
+
+	const auto state = create_test_app();
+	const auto root = std::make_shared<index_item>(root_path, std::string(root_path.name().sv()), true);
+	state->set_root(root);
+	state->set_navigating(true);
+	state->load_doc(readme);
+	should::is_equal_true(state->active_item()->path == readme && is_markdown(state->get_mode()),
+	                      "the README reads as it renders");
+
+	should::is_equal("how-it-works-today", app_state::heading_anchor("How it works, today"),
+	                 "a heading's anchor is GitHub's");
+	state->follow_markdown_link("docs/design.md#how-it-works-today");
+	should::is_equal_true(state->active_item()->path == design, "a link opens the file it names");
+	should::is_equal(4, state->doc()->cursor_pos().y, "at the heading its anchor names");
+
+	state->follow_markdown_link("#design");
+	should::is_equal(0, state->doc()->cursor_pos().y, "an anchor alone is a heading in the same document");
+
+	state->follow_markdown_link("missing.md");
+	should::is_equal_true(state->message_bar_text().contains("was not found"), "a file that is not there says so");
+
+	state->go_back();
+	state->go_back();
+	should::is_equal_true(state->active_item()->path == readme, "Back returns to the README");
+	remove_test_root(root_path);
 }
 
 static void should_create_multiple_new_files()
@@ -1534,6 +1578,7 @@ static void should_read_the_settings_it_wrote()
 	should::is_equal(72, state->_styles.list_font_height, "kept within its range");
 	should::is_equal_true(state->_panel_splitter._ratio == 0.3, "a ratio");
 	should::is_equal_true(state->_check_dependencies_online, "a flag set");
+	should::is_equal_true(state->_send_crash_reports, "crash reports sent until the user turns them off");
 	should::is_equal(false, state->word_wrap(), "and one cleared");
 	should::is_equal_true(state->_spell_check_mode == spell_check_mode::enabled, "the spell check mode");
 	const auto run = state->_run_overrides.find(R"(C:\work\demo)");
@@ -1543,6 +1588,7 @@ static void should_read_the_settings_it_wrote()
 	state->_panel_splitter._ratio = 0.25;
 	state->_review_splitter._ratio = 0.4;
 	state->_check_dependencies_online = false;
+	state->_send_crash_reports = false;
 	state->_run_overrides[R"(C:\work\demo)"] = "cargo run";
 	state->save_config();
 	const auto next = create_test_app();
@@ -1551,12 +1597,31 @@ static void should_read_the_settings_it_wrote()
 	should::is_equal_true(next->_panel_splitter._ratio == 0.25, "a ratio");
 	should::is_equal_true(next->_review_splitter._ratio == 0.4, "the Review queue's own");
 	should::is_equal(false, next->_check_dependencies_online, "a flag");
+	should::is_equal(false, next->_send_crash_reports, "the choice not to send crash reports");
 	should::is_equal(false, next->word_wrap(), "another");
 	const auto next_run = next->_run_overrides.find(R"(C:\work\demo)");
 	should::is_equal_true(next_run != next->_run_overrides.end() && next_run->second == "cargo run",
 	                      "and the run command round-trips");
 
 	remove_test_root(root);
+}
+
+static void should_say_what_a_crash_report_tells_of_the_run()
+{
+	const auto state = create_test_app();
+	const auto text = state->crash_report_text();
+	const auto run = platform::read_crashed_run(text);
+	should::is_equal(std::string(RETHINKIFY_VERSION), run.release, "a report names the release that crashed");
+	should::is_equal_true(run.build.empty() && run.reports, "and that a run of the user's sends reports");
+	should::is_equal_true(text.size() < platform::max_crash_report_text, "in the room a report has for it");
+
+	(void)state->parse_command_line("/test");
+	should::is_equal(false, platform::read_crashed_run(state->crash_report_text()).reports,
+	                 "a self-test reports nothing, its crashes being the developer's to see");
+	(void)state->parse_command_line("-mcp");
+	should::is_equal(false, state->reports_crashes(), "nor does an agent's session that may not reach the network");
+	(void)state->parse_command_line("-mcp -mcp-allow:network");
+	should::is_equal_true(state->reports_crashes(), "while one that may reports as any run does");
 }
 
 static void should_select_word_containing_non_ascii()
@@ -3001,8 +3066,9 @@ static index_item_ptr add_navigation_document(app_state& state, const std::strin
                                               const std::string_view text)
 {
 	const auto path = core::folder_path{state.root_item()->path.str()}.combine_file(name);
-	const auto item = std::make_shared<index_item>(path, std::string(path.name().sv()), false,
-	                                               std::make_shared<document>(null_ev, text));
+	const auto d = std::make_shared<document>(null_ev, text);
+	d->path(path);
+	const auto item = std::make_shared<index_item>(path, std::string(path.name().sv()), false, d);
 	state.root_item()->children.push_back(item);
 	return item;
 }
@@ -3148,28 +3214,30 @@ static void should_cycle_definitions_without_reranking_the_destination_first()
 	const auto state = create_navigation_app();
 	const auto a = add_navigation_document(*state, "a.cpp", "void f() {}");
 	const auto b = add_navigation_document(*state, "b.cpp", "void f() {}");
-	const auto c = add_navigation_document(*state, "c.cpp", "void f() {}");
+	const auto c = add_navigation_document(*state, "c.cpp", "void f() {}\nvoid g() { f(); }");
 	state->set_active_item(c);
-	c->doc->select(text_location{5, 0});
+	c->doc->select(text_location{11, 1});
 	state->_cpp_index = std::make_shared<cpp::index>();
 	state->go_to_definition();
-	should::is_equal_true(state->active_item() == c, "current file wins first");
+	should::is_equal_true(state->active_item() == c && state->doc()->cursor_pos().y == 0, "current file wins first");
 	state->go_to_definition();
 	should::is_equal_true(state->active_item() == a, "next candidate");
 	state->go_to_definition();
 	should::is_equal_true(state->active_item() == b, "third candidate does not repeat the current file");
 	state->go_to_definition();
 	should::is_equal_true(state->active_item() == c, "cycle wraps");
-	c->doc->select(text_location{5, 0});
+	c->doc->select(text_location{11, 1});
 	state->go_to_definition();
-	should::is_equal_true(state->active_item() == c, "moving the caret starts a fresh lookup");
+	should::is_equal_true(state->active_item() == c && state->doc()->cursor_pos().y == 0,
+	                      "moving the caret starts a fresh lookup");
 	should::is_equal_true(state->message_bar_text().contains("1 of 3") &&
 	                          state->message_bar_text().contains("press F12 for the next"),
 	                      "the message names the key for the next, however Go to Definition was reached");
 }
 
 // A qualified name means what its qualifier's scope declares, so std::string never lands on some other string in the
-// folder, and after . or -> a class's member is meant rather than a free function of the same name
+// folder, and after . or -> a member of what it is reached through is meant rather than a free function of the same
+// name
 static void should_follow_a_qualified_name_to_its_scope()
 {
 	const auto state = create_navigation_app();
@@ -3177,24 +3245,25 @@ static void should_follow_a_qualified_name_to_its_scope()
 		*state, "json.h",
 		"namespace json\n{\n\tstruct value\n\t{\n\t\tstd::string string() const;\n\t\tint size() const;\n\t};\n}\n"
 		"int size(int n);\n");
-	const auto caller = add_navigation_document(
-		*state, "caller.cpp", "std::string s = text();\nauto n = v.size();\nauto t = &json::value::string;\n");
+	const auto caller = add_navigation_document(*state, "caller.cpp",
+	                                            "#include \"json.h\"\nstd::string s = text();\njson::value v;\n"
+	                                            "auto n = v.size();\nauto t = &json::value::string;\n");
 	state->set_active_item(caller);
 	state->_cpp_index = std::make_shared<cpp::index>();
 
-	caller->doc->select(text_location{7, 0});
+	caller->doc->select(text_location{7, 1});
 	state->go_to_definition();
 	should::is_equal_true(state->active_item() == caller, "std::string does not go to json's string");
 	should::is_equal("std::string is in the C++ standard library, outside this folder.",
 	                 std::string(state->message_bar_text()), "and says where std::string is");
 
-	caller->doc->select(text_location{24, 2});
+	caller->doc->select(text_location{24, 4});
 	state->go_to_definition();
 	should::is_equal_true(state->active_item() == header, "json::value::string goes to json's string");
 	should::is_equal(4, header->doc->cursor_pos().y, "on the line declaring it");
 
 	state->set_active_item(caller);
-	caller->doc->select(text_location{12, 1});
+	caller->doc->select(text_location{12, 3});
 	state->go_to_definition();
 	should::is_equal_true(state->active_item() == header, "v.size() goes to the member");
 	should::is_equal(5, header->doc->cursor_pos().y, "rather than the free function of the same name");
@@ -4202,7 +4271,7 @@ static void should_follow_links_and_refuse_edits_while_navigating()
 	const auto header = add_navigation_document(*state, "shape.h", "struct shape\n{\n\tint area() const;\n};\n");
 	const auto source = add_navigation_document(
 		*state, "shape.cpp",
-		"int shape::area() const\n{\n\treturn 1;\n}\nint use(const shape& s) { return s.area(); }\n");
+		"int shape::area() const\n{\n\treturn 1;\n}\nint use(const shape& s) { return s.area(); }\n// the area\n");
 	state->set_active_item(source);
 	state->_cpp_index = std::make_shared<cpp::index>();
 	state->reindex_open_documents();
@@ -4217,6 +4286,7 @@ static void should_follow_links_and_refuse_edits_while_navigating()
 	should::is_equal_true(state->link_at({36, 4}) == std::optional(text_selection{35, 4, 39, 4}),
 	                      "a name the index declares is a link");
 	should::is_equal(false, state->link_at({28, 4}).has_value(), "a keyword is not");
+	should::is_equal(false, state->link_at({8, 5}).has_value(), "nor is a name in a comment");
 
 	view()->layout();
 	view()->recalc_vert_scrollbar();
@@ -4225,6 +4295,8 @@ static void should_follow_links_and_refuse_edits_while_navigating()
 	(void)view()->send_event(ui::pointer_move_event{{.loc = over}});
 	should::is_equal_true(view()->hovered_link() == std::optional(text_selection{35, 4, 39, 4}),
 	                      "the pointer over a link underlines it");
+	should::is_equal("Go to function shape::area \xC2\xB7 shape.cpp:1 (1 of 2)", state->_status_bar->text(),
+	                 "and the status bar says where a click goes");
 	(void)view()->send_event(ui::pointer_down_event{{.loc = over}});
 	(void)view()->send_event(ui::pointer_up_event{{.loc = over}});
 	should::is_equal_true(state->active_item() == source && state->doc()->cursor_pos().y == 0,
@@ -4248,6 +4320,82 @@ static void should_follow_links_and_refuse_edits_while_navigating()
 	(void)view()->send_event(ui::text_event{"x"});
 	should::is_equal_true(state->doc()->str() != before, "Edit gives the text back");
 	should::is_equal(false, state->link_at({36, 4}).has_value(), "and its names are names again");
+}
+
+// The status bar shows what applies and nothing dimmed: the caret's place and Word Wrap in the code view, the zoom once
+// it is not 100%, the file's changes where it has some, and Navigate and Edit - the one in use checked - at its end,
+// for any document
+static void should_show_in_the_status_bar_only_what_applies()
+{
+	const auto state = create_navigation_app();
+	(void)attach_recording_frame(*state);
+	(void)state->refresh_bar_states();
+	should::is_equal(false, state->_cursor_command->visible || state->_wrap_command->visible,
+	                 "with nothing open there is no caret to report and nothing to wrap");
+	{
+		undo_group ug(state->doc());
+		state->doc()->insert_text(ug, {0, 0}, "draft");
+	}
+	(void)state->refresh_bar_states();
+	should::is_equal_true(state->_cursor_command->visible && state->_wrap_command->visible,
+	                      "until the blank document is typed in");
+
+	const auto code = add_navigation_document(*state, "a.cpp", "int a;\n");
+	const auto notes = add_navigation_document(*state, "notes.md", "# Notes\n");
+	notes->doc->path(notes->path);
+	state->set_active_item(code);
+	(void)state->refresh_bar_states();
+	should::is_equal_true(state->_cursor_command->visible && state->_wrap_command->visible,
+	                      "the code view has a caret and wraps");
+	should::is_equal(false, state->_zoom_command->visible, "the zoom shows only once it is not 100%");
+	should::is_equal(false, state->_diff_toggle_command->visible, "a file with no changes has none to show");
+	should::is_equal_true(state->_edit_command->checked && !state->_navigate_command->checked,
+	                      "a test edits, and the bar says so");
+
+	state->set_navigating(true);
+	state->set_active_item(notes);
+	(void)state->refresh_bar_states();
+	should::is_equal(false, state->_cursor_command->visible || state->_wrap_command->visible,
+	                 "a preview has neither a caret nor a wrap to choose");
+	should::is_equal_true(state->_navigate_command->checked && state->_navigate_command->enable,
+	                      "and the mode is still there to choose");
+
+	state->on_zoom(app_state::zoom_step, zoom_target::text);
+	(void)state->refresh_bar_states();
+	should::is_equal_true(state->_zoom_command->visible, "a zoom away from 100% shows");
+	const auto shown = state->_status_bar->shown();
+	should::is_equal_true(!shown.empty() && shown.back() == state->_mode_bar.get(), "the modes keep the bar's end");
+}
+
+// Navigate and Edit keep the line at the top between a preview and its text, though a Markdown preview's headings and
+// wrapped paragraphs are taller than the text's rows
+static void should_keep_the_place_between_a_preview_and_its_text()
+{
+	const auto state = create_navigation_app();
+	(void)attach_recording_frame(*state);
+	std::string text;
+	for (int i = 0; i < 160; ++i)
+		text += i % 8 == 0 ? std::format("## Part {}\n", i / 8)
+		                   : std::format("Line {} {}\n", i, std::string(240, i % 2 ? 'w' : 'm'));
+	const auto notes = add_navigation_document(*state, "notes.md", text);
+	notes->doc->path(notes->path);
+	state->set_navigating(true);
+	state->set_active_item(notes);
+	auto* preview = dynamic_cast<markdown_doc_view*>(state->_doc_view.get());
+	should::is_equal_true(preview != nullptr, "navigating, the Markdown reads as it renders");
+	preview->set_scroll_pixel(preview->line_offset(90));
+	should::is_equal(90, preview->client_to_line({0, preview->text_top()}), "scrolled to line 90");
+
+	state->set_navigating(false);
+	auto* editor = dynamic_cast<code_edit_view*>(state->_doc_view.get());
+	should::is_equal_true(editor != nullptr, "editing, its text");
+	should::is_equal(90, editor->first_visible_line(), "with the same line at the top");
+
+	editor->scroll_line_to_top(40);
+	state->set_navigating(true);
+	preview = dynamic_cast<markdown_doc_view*>(state->_doc_view.get());
+	should::is_equal(40, preview ? preview->client_to_line({0, preview->text_top()}) : -1,
+	                 "and back again, the preview at the line the text showed");
 }
 
 static void should_name_the_folder_in_the_status_bar()
@@ -4321,7 +4469,7 @@ static void should_lay_the_main_menu_out_as_chrome_does()
 	                             "Reload from Disk, |, Refresh",
 	                             plain_menu_text(reveal_menu_text())),
 	                 describe_menu(*state, submenu("File")), "what the browser does to a file, in File");
-	should::is_equal(std::string("Explore, Sidebar Overview, |, Navigate Mode, Word Wrap, Markdown Preview"),
+	should::is_equal(std::string("Explore, Sidebar Overview, |, Navigate Mode, Word Wrap"),
 	                 describe_menu(*state, submenu("View")), "what the window shows, in View");
 	should::is_equal(std::string("Review, Show Changes, |, Next Finding, Previous Finding, Next Changed File, "
 	                             "Previous Changed File, Next Change, Previous Change, |, Mark Reviewed and Next, "
@@ -4331,8 +4479,8 @@ static void should_lay_the_main_menu_out_as_chrome_does()
 	should::is_equal(std::string("Run Project, Build Project, Test Project, Open Console, |, "
 	                             "(No project found in this folder)"),
 	                 describe_menu(*state, submenu("Project")), "and the document's project, in Project");
-	should::is_equal(std::string("About Rethinkify, Check for Updates, Run Tests"), describe_menu(*state, submenu("Help")),
-	                 "and Help");
+	should::is_equal(std::string("About Rethinkify, Check for Updates, Send Crash Reports, Run Tests"),
+	                 describe_menu(*state, submenu("Help")), "and Help");
 
 	// Each command in one place: the menu, its submenus and their rows of buttons hold none twice
 	std::map<std::string, int> placed;
@@ -5291,6 +5439,8 @@ static void should_name_its_commands_for_an_agent()
 	should::is_equal_true(need("review_copy_prompt") == ui::agent_tier::write, "the prompt goes on the clipboard");
 	should::is_equal_true(need("review_check_dependencies_online") == ui::agent_tier::network,
 	                      "and asking registries needs the network");
+	should::is_equal_true(need("help_send_crash_reports") == ui::agent_tier::network,
+	                      "as does deciding whether crash reports go out");
 	should::is_equal_true(need("review_checkpoint") == ui::agent_tier::read, "a checkpoint is the window's own");
 	const auto exit = std::ranges::find_if(commands, [](const ui::agent_command& c) { return c.name == "app_exit"; });
 	should::is_equal_true(exit != commands.end() && exit->need == ui::agent_tier::refused && exit->user_may_run,
@@ -5360,6 +5510,10 @@ static void should_say_what_the_window_shows_to_an_agent()
 	should::is_equal_true(has(shown, R"("view":"text")") && has(shown, R"("panel":"files")") &&
 	                          has(shown, R"("modified":false)") && has(shown, R"("repository":"alpha")"),
 	                      "in the folder browser's company, in alpha");
+	should::is_equal_true(has(shown, R"("mode":"edit")"), "and the mode it is in");
+	state->set_navigating(true);
+	should::is_equal_true(has(view().first, R"("mode":"navigate")"), "which a switch changes");
+	state->set_navigating(false);
 
 	state->toggle_search_mode();
 	const auto searching = view().first;
@@ -5448,6 +5602,66 @@ static void should_toggle_explore_and_sidebar_overview()
 	                 "switches to hotspots lens");
 	(void)state->_explore_view->send_event(ui::key_event{platform::key::escape, {}});
 	should::is_equal(false, state->explore_shown(), "Escape closes Explore");
+}
+
+// Back and Forward go through Explore as through documents: to the folder it was zoomed into when a file opened from
+// it, to where it was before drilling down, and to the document it was opened over
+static void should_go_back_and_forward_through_explore()
+{
+	workspace_fixture w;
+	const auto& state = w.state;
+	(void)attach_recording_frame(*state);
+	w.choose("app_state.cpp");
+	const auto document = state->active_item();
+
+	run_enabled_command(*state, command_id::view_explore, "Explore");
+	const auto& view = state->_explore_view;
+	uint32_t src = 0;
+	for (uint32_t i = 1; i < view->model()->tree.size(); ++i)
+		if (view->model()->tree[i].file_id < 0 && view->model()->tree[i].rel_path == "alpha/src") src = i;
+	should::is_equal_true(src != 0, "the map has a folder to drill into");
+
+	// As a click on the folder's tile does, and then on a file's tile in it
+	view->on_navigate();
+	view->zoom_to_node(src);
+	view->set_lens(explore::lens::hotspots);
+	const auto header = core::folder_path{w.alpha.str()}.combine("src").combine_file("app_state.h");
+	view->on_open_file(header, 0);
+	should::is_equal(false, state->explore_shown(), "a file opened from Explore leaves it");
+	should::is_equal_true(state->active_item()->path == header, "for the file");
+
+	state->go_back();
+	should::is_equal_true(state->explore_shown(), "Back returns to Explore");
+	should::is_equal("alpha/src", view->zoom_folder(), "in the folder it was left from");
+	should::is_equal(static_cast<int>(explore::lens::hotspots), static_cast<int>(view->active_lens()),
+	                 "showing the lens it was left showing");
+
+	state->go_back();
+	should::is_equal_true(state->explore_shown(), "Back again stays in Explore");
+	should::is_equal("", view->zoom_folder(), "as it was before drilling down");
+
+	state->go_back();
+	should::is_equal(false, state->explore_shown(), "and once more, Explore closes");
+	should::is_equal_true(state->active_item() == document, "for the document it was opened over");
+
+	state->go_forward();
+	state->go_forward();
+	should::is_equal_true(state->explore_shown() && view->zoom_folder() == "alpha/src",
+	                      "Forward retraces the drill-down");
+
+	// Backspace climbs out of the folder, which Back undoes
+	view->set_lens(explore::lens::map);
+	(void)view->send_event(ui::key_event{platform::key::backspace, {}});
+	should::is_equal("alpha", view->zoom_folder(), "Backspace climbs to the parent folder");
+	should::is_equal(false, state->can_go_forward(), "a move of its own, which drops what was ahead");
+	state->go_back();
+	should::is_equal("alpha/src", view->zoom_folder(), "and Back returns into the folder");
+
+	// Closing Explore is a move too: Back opens it again where it was
+	(void)view->send_event(ui::key_event{platform::key::escape, {}});
+	should::is_equal(false, state->explore_shown(), "Escape closes Explore");
+	state->go_back();
+	should::is_equal_true(state->explore_shown() && view->zoom_folder() == "alpha/src", "Back opens it again");
 }
 
 static void should_find_references_and_mark_the_minimap()
@@ -5547,6 +5761,10 @@ tests::run_result run_all_tests_result()
 	tests.register_test("should follow links and refuse edits while navigating",
 	                    should_follow_links_and_refuse_edits_while_navigating);
 	tests.register_test("should name the folder in the status bar", should_name_the_folder_in_the_status_bar);
+	tests.register_test("should show in the status bar only what applies",
+	                    should_show_in_the_status_bar_only_what_applies);
+	tests.register_test("should keep the place between a preview and its text",
+	                    should_keep_the_place_between_a_preview_and_its_text);
 	tests.register_test("should open the main menu with Alt+F", should_open_the_main_menu_with_alt_f);
 	tests.register_test("should open a folder with a chord", should_open_a_folder_with_a_chord);
 	tests.register_test("should open a folder by path", should_open_a_folder_by_path);
@@ -5561,6 +5779,7 @@ tests::run_result run_all_tests_result()
 	tests.register_test("should find files, symbols and commands from the address box",
 	                    should_find_files_symbols_and_commands_from_the_address_box);
 	tests.register_test("should toggle explore and sidebar overview", should_toggle_explore_and_sidebar_overview);
+	tests.register_test("should go back and forward through explore", should_go_back_and_forward_through_explore);
 	tests.register_test("should find references and mark the minimap", should_find_references_and_mark_the_minimap);
 
 	// Output pane tests
@@ -5668,7 +5887,9 @@ tests::run_result run_all_tests_result()
 	tests.register_test("should create_new_file with content", should_create_new_file_with_content);
 	tests.register_test("should create_new_file added to tree", should_create_new_file_added_to_tree);
 	tests.register_test("should create_new_file with unique name", should_create_new_file_with_unique_name);
-	tests.register_test("should restore per-document view mode", should_restore_per_document_view_mode);
+	tests.register_test("should show previews while navigating and text while editing",
+	                    should_show_previews_while_navigating_and_text_while_editing);
+	tests.register_test("should follow links in a markdown preview", should_follow_links_in_a_markdown_preview);
 	tests.register_test("should create multiple new files", should_create_multiple_new_files);
 	tests.register_test("should create_new_file sorted in tree", should_create_new_file_sorted_in_tree);
 	tests.register_test("should create_new_folder with unique name", should_create_new_folder_with_unique_name);
@@ -5678,6 +5899,8 @@ tests::run_result run_all_tests_result()
 	                    should_remember_recent_root_folders_most_recent_first);
 	tests.register_test("should cap recent root folders at eight", should_cap_recent_root_folders_at_eight);
 	tests.register_test("should read the settings it wrote", should_read_the_settings_it_wrote);
+	tests.register_test("should say what a crash report tells of the run",
+	                    should_say_what_a_crash_report_tells_of_the_run);
 	tests.register_test("should restore recent root folders in saved order",
 	                    should_restore_recent_root_folders_in_saved_order);
 	tests.register_test("should keep max line length after editing a short line",

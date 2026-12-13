@@ -1,31 +1,39 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
   <title>Rethinkify</title>
   <defs>
-    <linearGradient id="rim" x1="4" y1="4" x2="96" y2="96" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#707c8e"/>
-      <stop offset="1" stop-color="#38404e"/>
-    </linearGradient>
-    <linearGradient id="bg" x1="10" y1="8" x2="90" y2="92" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#222730"/>
-      <stop offset="1" stop-color="#15181f"/>
-    </linearGradient>
-    <linearGradient id="blue" x1="24" y1="18" x2="72" y2="78" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#62b8ff"/>
-      <stop offset="1" stop-color="#2a7ae8"/>
-    </linearGradient>
-    <linearGradient id="orange-leg" x1="48" y1="56" x2="75" y2="79" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#ffa848"/>
-      <stop offset="1" stop-color="#eb6624"/>
-    </linearGradient>
-    <radialGradient id="orange-dot" cx="49" cy="36.5" r="9" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#ffc668"/>
-      <stop offset="1" stop-color="#f2722a"/>
-    </radialGradient>
+    <linearGradient id="face" x1="0" y1="168" x2="0" y2="250" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#2a4a9f"/><stop offset="1" stop-color="#1b3172"/></linearGradient>
+    <linearGradient id="eye" x1="0" y1="191" x2="0" y2="212" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#b0eefc"/><stop offset="1" stop-color="#4fc2ea"/></linearGradient>
+    <linearGradient id="metal" x1="0" y1="122" x2="0" y2="152" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#f4f7fb"/><stop offset="1" stop-color="#b3c6dc"/></linearGradient>
+    <radialGradient id="glass" cx="154" cy="90" r="38" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#fff6bf"/><stop offset="1" stop-color="#f5b425"/></radialGradient>
   </defs>
-  <rect x="4" y="4" width="92" height="92" rx="22" fill="url(#rim)"/>
-  <rect x="7.5" y="7.5" width="85" height="85" rx="19" fill="url(#bg)"/>
-  <line x1="53" y1="55" x2="73" y2="77" stroke="url(#orange-leg)" stroke-width="12" stroke-linecap="round"/>
-  <line x1="42" y1="54" x2="56" y2="54" stroke="#1b1f27" stroke-width="17.5" stroke-linecap="round"/>
-  <path d="M28 77 V23 H52 A15.5 15.5 0 0 1 52 54 H44" fill="none" stroke="url(#blue)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="50.5" cy="38.5" r="5.5" fill="url(#orange-dot)"/>
+  <g transform="translate(-6.6372 -5.646) scale(0.377581)">
+    <path d="M105.11 89.14 L88.15 90.32" fill="none" stroke="#f7bc32" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M109.9 65.57 L94.76 57.85" fill="none" stroke="#f7bc32" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M126.15 47.84 L117.15 33.42" fill="none" stroke="#f7bc32" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M150 41 L150 24" fill="none" stroke="#f7bc32" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M173.85 47.84 L182.85 33.42" fill="none" stroke="#f7bc32" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M190.1 65.57 L205.24 57.85" fill="none" stroke="#f7bc32" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M194.89 89.14 L211.85 90.32" fill="none" stroke="#f7bc32" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="35.5" y="171.5" width="43" height="77" rx="19.5" fill="#203472"/>
+    <rect x="42" y="178" width="30" height="64" rx="13" fill="#2f78d4"/>
+    <rect x="48" y="186" width="11" height="48" rx="5.5" fill="#63cff2"/>
+    <rect x="221.5" y="171.5" width="43" height="77" rx="19.5" fill="#203472"/>
+    <rect x="228" y="178" width="30" height="64" rx="13" fill="#2f78d4"/>
+    <rect x="241" y="186" width="11" height="48" rx="5.5" fill="#63cff2"/>
+    <rect x="58.5" y="145.5" width="183" height="129" rx="52.5" fill="#203472"/>
+    <rect x="65" y="152" width="170" height="116" rx="46" fill="#d1dfed"/>
+    <rect x="72" y="154" width="161" height="105" rx="41" fill="#ffffff"/>
+    <rect x="87" y="168" width="126" height="82" rx="27" fill="url(#face)"/>
+    <rect x="111" y="191" width="22" height="21" rx="10.5" fill="url(#eye)"/>
+    <rect x="167" y="191" width="22" height="21" rx="10.5" fill="url(#eye)"/>
+    <path d="M163.93 221.75 A17 17 0 0 1 136.07 221.75" fill="none" stroke="#6fd5f2" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="128.5" y="115.5" width="43" height="37" rx="13.5" fill="#203472"/>
+    <rect x="135" y="122" width="30" height="24" rx="7" fill="url(#metal)"/>
+    <path d="M135 139 L165 139" fill="none" stroke="#203472" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M137 124 Q134.02 118.32 124.02 101 A30 30 0 1 1 175.98 101 Q165.98 118.32 163 124 Z" fill="none" stroke="#203472" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M137 124 Q134.02 118.32 124.02 101 A30 30 0 1 1 175.98 101 Q165.98 118.32 163 124 Z" fill="url(#glass)"/>
+    <path d="M130.03 79.51 A21 21 0 0 1 141.46 66.82" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M140 94 L145.5 106 L145.5 124" fill="none" stroke="#fff3c6" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M160 94 L154.5 106 L154.5 124" fill="none" stroke="#fff3c6" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
 </svg>

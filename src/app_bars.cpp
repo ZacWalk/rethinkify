@@ -270,6 +270,7 @@ void app_state::create_bars()
 			if (f.worst_fn_line > 0) open_location(f.path, static_cast<int>(f.worst_fn_line) - 1, 0);
 			else
 			{
+				if (!_explore_shown) record_location();
 				_explore_focus_file = f.path;
 				make_explore_view();
 				_explore_view->set_lens(explore::lens::dependencies);
@@ -284,7 +285,8 @@ void app_state::create_bars()
 	_cursor_command = make_ui_command("Ln 1, Col 1", [this] { open_address(nullptr, ":"); });
 	_cursor_command->tooltip_text = "Go to Line (Ctrl+G)";
 
-	// The code view's two modes: navigating, its names links a click follows, and editing
+	// The two modes, side by side at the bar's end where they never move, the one in use checked: navigating, the
+	// code's names are links and Markdown and CSV read as they render; editing, the text changes
 	_navigate_command = make_ui_command("Navigate", [this]
 	{
 		if (!navigating()) set_navigating(true);
@@ -292,9 +294,8 @@ void app_state::create_bars()
 	_navigate_command->icon = icon_index::navigate;
 	_navigate_command->toolbar_text = "Navigate";
 	_navigate_command->checkable = true;
-	_navigate_command->tooltip_text = "Navigate the code: a name that leads somewhere is a link a click follows, a "
-									  "right-click offers where else it goes, and the text does not change "
-									  "(Ctrl+Shift+E switches)";
+	_navigate_command->tooltip_text = "Navigate: a name that leads somewhere is a link a click follows, Markdown and "
+									  "CSV read as they render, and the text does not change (Ctrl+Shift+E switches)";
 	_edit_command = make_ui_command("Edit", [this]
 	{
 		if (navigating()) set_navigating(false);
@@ -302,28 +303,33 @@ void app_state::create_bars()
 	_edit_command->icon = icon_index::edit;
 	_edit_command->toolbar_text = "Edit";
 	_edit_command->checkable = true;
-	_edit_command->tooltip_text = "Edit the code (Ctrl+Shift+E switches)";
+	_edit_command->tooltip_text = "Edit: the text, Markdown and CSV included, changes as you type "
+								  "(Ctrl+Shift+E switches)";
 
-	// The editor's options: Word Wrap, the file's changes, and its zoom
+	// The editor's options, each shown only where it means something: Word Wrap in the code view, the file's
+	// changes where it has some, and the zoom once it is not 100%
 	_wrap_command = make_ui_command("Wrap", [this] { toggle_word_wrap(); });
 	_wrap_command->icon = icon_index::word_wrap;
 	_wrap_command->toolbar_text = "Wrap";
 	_wrap_command->checkable = true;
 	_wrap_command->tooltip_text = "Toggle Word Wrap (Alt+Z)";
 
-	_diff_toggle_command = make_ui_command("Diff", [this]
+	_diff_toggle_command = make_ui_command("Changes", [this]
 	{
 		record_location();
 		if (_changes_shown) close_changes();
 		else if (const auto item = active_item()) show_changes(item);
 	});
 	_diff_toggle_command->icon = icon_index::changes;
+	_diff_toggle_command->toolbar_text = "Changes";
 	_diff_toggle_command->checkable = true;
-	_diff_toggle_command->tooltip_text = "The file's changes since the checkpoint, side by side, or the editor again";
+	_diff_toggle_command->tooltip_text = "The file's changes since the checkpoint, side by side; again for the text "
+										 "(Ctrl+K Ctrl+D)";
 
 	_zoom_command = make_ui_command("100%");
 	_zoom_command->toolbar_text = "100%";
-	_zoom_command->tooltip_text = "Editor zoom level";
+	_zoom_command->tooltip_text = "The editor's zoom; Ctrl++ and Ctrl+- change it";
+	_zoom_command->visible = false;
 	_zoom_command->menu = [this]
 	{
 		return std::vector<ui::command_ptr>{
@@ -343,7 +349,8 @@ void app_state::create_bars()
 	sync_status_bar_layout(true);
 }
 
-// The status bar reports: in Explore, what the lens's hover says, Explore's own header holding its options
+// The status bar reports: in Explore, what the lens's hover says, Explore's own header holding its options. Otherwise
+// what the document is, then what can be done with it, the mode last, at the end, where it stays put
 void app_state::sync_status_bar_layout(const bool force)
 {
 	if (!_status_bar) return;
@@ -354,9 +361,9 @@ void app_state::sync_status_bar_layout(const bool force)
 	{
 		_status_bar->leading({{_repository_bar.get()}});
 		_status_bar->trailing({{_file_health_bar.get(), 0, true},
-		                       {_mode_bar.get()},
 		                       {_cursor_bar.get(), 0, true},
-		                       {_view_options_bar.get(), 0, true}});
+		                       {_view_options_bar.get(), 0, true},
+		                       {_mode_bar.get()}});
 	}
 	else
 	{
@@ -531,14 +538,27 @@ bool app_state::refresh_bar_states(const bool relayout)
 			}
 		}
 
+		// A bar item shows only where it means something, rather than dimmed where it does not
+		const auto show = [&](const ui::command_ptr& command, const bool shown)
+		{
+			if (!command || command->visible == shown) return;
+			command->visible = shown;
+			resized = true;
+		};
+		// With nothing open, the blank document has no caret worth reporting and no lines to wrap until it is typed in
+		const bool nothing_open = !_active_item || (_active_item->path.is_empty() &&
+		                                            !(_active_item->doc && _active_item->doc->is_modified()));
+		const bool code_view = is_edit_text(get_mode()) && !_changes_shown && !nothing_open;
+
 		if (_cursor_command)
 		{
 			std::string ctext;
-			if (const auto& d = doc(); d && !_changes_shown)
+			if (const auto& d = doc(); d && code_view)
 			{
 				const auto pos = d->cursor_pos();
 				ctext = std::format("Ln {}, Col {}", pos.y + 1, pos.x + 1);
 			}
+			show(_cursor_command, !ctext.empty());
 			if (_cursor_command->toolbar_text != ctext)
 			{
 				_cursor_command->toolbar_text = ctext;
@@ -549,31 +569,22 @@ bool app_state::refresh_bar_states(const bool relayout)
 
 		if (_wrap_command)
 		{
-			const bool can_wrap = is_edit_text(get_mode()) && !_changes_shown;
-			const std::string wtext = can_wrap ? std::string("Wrap") : std::string{};
-			if (_wrap_command->toolbar_text != wtext)
-			{
-				_wrap_command->toolbar_text = wtext;
-				resized = true;
-			}
-			if (_wrap_command->checked != _word_wrap || _wrap_command->enable != can_wrap)
+			show(_wrap_command, code_view);
+			if (_wrap_command->checked != _word_wrap)
 			{
 				_wrap_command->checked = _word_wrap;
-				_wrap_command->enable = can_wrap;
 				changed = true;
 			}
 		}
 
-		// The code view's mode, which only the editor has: the changes and the previews are read alone
+		// Navigate and Edit are the window's two modes, chosen for whatever the document is
 		for (auto* const mode : {&_navigate_command, &_edit_command})
 		{
 			if (!*mode) continue;
-			const bool usable = is_edit_text(get_mode()) && !_changes_shown;
 			const bool on = (mode == &_navigate_command) == _navigating;
-			if ((*mode)->checked != on || (*mode)->enable != usable)
+			if ((*mode)->checked != on)
 			{
 				(*mode)->checked = on;
-				(*mode)->enable = usable;
 				changed = true;
 			}
 		}
@@ -597,27 +608,19 @@ bool app_state::refresh_bar_states(const bool relayout)
 					}
 				}
 			}
-			const bool has_diff = _changes_shown || dirty;
-			const std::string dtext = has_diff ? (_changes_shown ? std::string("Source") : std::string("Diff"))
-			                                   : std::string{};
-			if (_diff_toggle_command->toolbar_text != dtext)
-			{
-				_diff_toggle_command->toolbar_text = dtext;
-				resized = true;
-			}
-			if (_diff_toggle_command->checked != _changes_shown || _diff_toggle_command->enable != has_diff)
+			show(_diff_toggle_command, _changes_shown || dirty);
+			if (_diff_toggle_command->checked != _changes_shown)
 			{
 				_diff_toggle_command->checked = _changes_shown;
-				_diff_toggle_command->enable = has_diff;
 				changed = true;
 			}
 		}
 
 		if (_zoom_command)
 		{
-			const auto usual = std::max(1, ui::view_theme{}.text_font_height);
-			const int pct = std::max(25, (_styles.text_font_height * 100 + usual / 2) / usual);
+			const auto pct = zoom_percent();
 			const auto ztext = std::format("{}%", pct);
+			show(_zoom_command, pct != 100);
 			if (_zoom_command->toolbar_text != ztext)
 			{
 				_zoom_command->toolbar_text = ztext;
@@ -668,8 +671,9 @@ void app_state::update_status()
 	}
 	else
 	{
-		// What the application has to say: a match found, where a jump went, why something cannot be done
-		_status_bar->text(_message_bar_text);
+		// What the application has to say - a match found, where a jump went, why something cannot be done - or,
+		// while the pointer rests on a link, where a click goes
+		_status_bar->text(_hover_text.empty() ? _message_bar_text : _hover_text);
 		_status_bar->progress(std::nullopt);
 	}
 
@@ -822,6 +826,7 @@ void app_state::breadcrumb_pressed(const size_t index)
 		const int32_t node = _crumb_explore_nodes[index];
 		if (node >= 0)
 		{
+			if (static_cast<uint32_t>(node) != _explore_view->zoom_node()) record_location();
 			_explore_view->zoom_to_node(static_cast<uint32_t>(node));
 			return;
 		}

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(rethinkify LANGUAGES CXX VERSION 1.0.0)
+project(rethinkify LANGUAGES CXX VERSION 1.1.0)
 
 # libdesktop has a Windows backend, built with MSVC against the Windows SDK, and a Linux one.
 if(WIN32 AND NOT MSVC)
@@ -57,6 +57,7 @@ libdesktop_add_app(rethinkify
         src/cpp_index.cpp
         src/cpp_lex.cpp
         src/cpp_refs.cpp
+        src/cpp_resolve.cpp
         src/deps.cpp
         src/diff.cpp
         src/document.cpp

@@ -22,6 +22,8 @@ public:
 	std::function<void()> on_close;
 	std::function<void()> on_state_changed;
 	std::function<void()> on_hover_changed;
+	// Before a click or a key moves somewhere - into a folder, out of one - so Back can return
+	std::function<void()> on_navigate;
 
 	explicit explore_view(app_events& events);
 	~explore_view() override = default;
@@ -45,6 +47,10 @@ public:
 	void zoom_out();
 	[[nodiscard]] uint32_t zoom_node() const noexcept { return _zoom_node; }
 	[[nodiscard]] std::string zoom_path() const;
+	// The folder zoomed into by its path from the top, empty for the top; and zooming to one so named, now or once the
+	// model that has it arrives
+	[[nodiscard]] std::string zoom_folder() const;
+	void zoom_to_folder(std::string_view folder);
 	[[nodiscard]] std::vector<std::pair<std::string, uint32_t>> zoom_crumbs() const;
 	[[nodiscard]] std::string status_text() const { return footer_text(); }
 
@@ -101,6 +107,8 @@ private:
 	mutable core::recti _trends_rect;
 	mutable int _trends_bar_w = 0;
 	uint32_t _zoom_node = 0;
+	// A folder to zoom into once the model has it
+	std::string _pending_zoom;
 
 	// Cached pane geometry
 	mutable core::recti _topbar_rect;

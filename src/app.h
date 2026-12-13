@@ -72,7 +72,6 @@ struct index_item
 	bool missing_on_disk = false;
 	// The file's time on disk when it changed underneath unsaved edits, once the message bar has said so; 0 when not
 	uint64_t disk_conflict = 0;
-	view_content saved_view_content = view_content::none;
 	document_ptr doc;
 	std::vector<index_item_ptr> children;
 	std::vector<search_result> search_results;
@@ -156,10 +155,6 @@ inline view_mode make_view_mode(const view_content content, const bool search)
 inline view_mode with_search(view_mode mode, bool search)
 {
 	return make_view_mode(view_content_of(mode), search);
-}
-inline view_mode with_view_content(view_mode mode, view_content content)
-{
-	return make_view_mode(content, is_search(mode));
 }
 inline bool is_markdown(view_mode m)
 {

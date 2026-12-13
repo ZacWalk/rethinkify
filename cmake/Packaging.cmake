@@ -4,6 +4,8 @@ set(CPACK_PACKAGE_CONTACT "Zac Walker <181544+ZacWalk@users.noreply.github.com>"
 set(CPACK_PACKAGE_HOMEPAGE_URL "https://rethinkify.com")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "A native reviewer and navigator for AI-written code")
 set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+# Written to CPack's configuration as they are here, so the quotes in the installer's NSIS code reach it
+set(CPACK_VERBATIM_VARIABLES ON)
 
 if(WIN32)
     install(TARGETS rethinkify RUNTIME DESTINATION .)
@@ -12,7 +14,15 @@ if(WIN32)
     set(CPACK_PACKAGE_INSTALL_DIRECTORY Rethinkify)
     set(CPACK_NSIS_DISPLAY_NAME Rethinkify)
     set(CPACK_NSIS_EXECUTABLES_DIRECTORY ".")
-    set(CPACK_NSIS_MUI_ICON "${CMAKE_CURRENT_SOURCE_DIR}/src/res/app.ico")
+    # The robot tools/generate_icon.py draws: the installer's and uninstaller's icon and the program's in Apps,
+    # the whole robot on the welcome and finish pages, and its head at the right of the other pages' header
+    set(app_icon "${CMAKE_CURRENT_SOURCE_DIR}/src/res/app.ico")
+    set(CPACK_NSIS_INSTALLER_MUI_ICON_CODE
+        "!define MUI_ICON \"${app_icon}\"\n!define MUI_UNICON \"${app_icon}\"\n!define MUI_HEADERIMAGE_RIGHT\n")
+    set(CPACK_NSIS_MUI_HEADERIMAGE "${CMAKE_CURRENT_SOURCE_DIR}/packaging/installer-header.bmp")
+    set(CPACK_NSIS_MUI_WELCOMEFINISHPAGE_BITMAP "${CMAKE_CURRENT_SOURCE_DIR}/packaging/installer-welcome.bmp")
+    set(CPACK_NSIS_INSTALLED_ICON_NAME "rethinkify-64.exe")
+    set(CPACK_NSIS_BRANDING_TEXT "Rethinkify ${PROJECT_VERSION}")
     set(CPACK_PACKAGE_EXECUTABLES "rethinkify-64;Rethinkify")
     set(CPACK_PACKAGE_FILE_NAME "rethinkify-${PROJECT_VERSION}-windows-x64-setup")
 else()

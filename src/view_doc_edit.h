@@ -20,6 +20,8 @@ struct code_view_hooks
 	// none; following the link at a place; and an edit refused
 	std::function<std::optional<ui::text_selection>(ui::text_location at)> link_at;
 	std::function<void(ui::text_location at)> on_follow_link;
+	// The link the pointer rests on, as it changes; none once it leaves one
+	std::function<void(const std::optional<ui::text_selection>& link)> on_link_hover;
 	std::function<void()> on_edit_refused;
 };
 
@@ -39,8 +41,66 @@ class code_edit_view final : public ui::edit_doc_view
 	std::optional<ui::text_selection> _hover_link;
 	bool _press_on_link = false;
 	core::pointi _press_point{};
+	// A line's text and its highlighter's runs, for what is drawn or asked of one line at a time
+	mutable std::string _line_text;
+	mutable std::vector<ui::text_block> _line_blocks;
 
 	[[nodiscard]] int gutter_strip_width() const { return std::max(14, _font_extent.cx + 4); }
+
+	// The highlighter's runs for a line, as it is drawn; how many there are
+	int highlight_runs(const int line) const
+	{
+		(*_doc)[line].render(_line_text);
+		const auto needed = ui::syntax::blocks_for_line(_line_text.size());
+		if (_line_blocks.size() < needed) _line_blocks.resize(needed);
+		int count = 0;
+		(void)highlight_line(highlight_cookie(line - 1), _line_text, _line_blocks, count);
+		return count;
+	}
+
+	// The link under the pointer, its text drawn again over a tint of the colour a click follows and underlined in
+	// it: the tint lies under the text, in the text's own colours, rather than over it
+	void draw_hovered_link(render::draw_context& draw, const core::recti& client) const
+	{
+		const auto& link = *_hover_link;
+		if (link.start.y != link.end.y || link.start.y < 0 || link.start.y >= static_cast<int>(_doc->size())) return;
+		const auto from = text_to_client(link.start);
+		const auto to = text_to_client(link.end);
+		if (from.y != to.y) return;
+		const core::recti row{std::max(from.x, text_left()), std::max(from.y, text_top()), std::min(to.x, client.right),
+		                      std::min(from.y + _font_extent.cy, client.bottom)};
+		if (row.left >= row.right || row.top >= row.bottom) return;
+
+		const auto accent = _theme.focus_handle;
+		const auto tint = core::lerp(_theme.style_color(ui::text_style::normal_bkgnd), accent, 72);
+		const auto line = link.start.y;
+		const auto count = highlight_runs(line);
+		const auto end = std::min(link.end.x, static_cast<int>(_line_text.size()));
+		core::pointi origin{from.x, from.y};
+		for (auto at = link.start.x; at < end;)
+		{
+			auto run_style = ui::text_style::normal_text;
+			auto next = end;
+			for (int i = 0; i < count; ++i)
+			{
+				if (_line_blocks[i].pos <= at) run_style = _line_blocks[i].style;
+				else
+				{
+					next = std::min(next, _line_blocks[i].pos);
+					break;
+				}
+			}
+			draw_line(draw, origin, row, run_style, _line_text, at, next - at, {at, line}, body_font(),
+			          _theme.style_color(run_style), tint);
+			at = next;
+		}
+
+		const auto thick = std::max(1, core::round(draw.scale_factor));
+		const auto y = from.y + _font_extent.cy - thick;
+		if (y >= row.top && y < client.bottom) draw.draw_rect({row.left, y, row.right, y + thick}, core::color(accent));
+		// Drawn again over the link, which was drawn over it
+		draw_caret(draw);
+	}
 
 	void refresh_sticky_scope(const int top_line) const
 	{
@@ -90,6 +150,7 @@ class code_edit_view final : public ui::edit_doc_view
 		if (same) return;
 		_hover_link = link;
 		invalidate();
+		if (_hooks.on_link_hover) _hooks.on_link_hover(_hover_link);
 	}
 
 	// Keys that would change the text
@@ -195,17 +256,7 @@ protected:
 		_sticky_rect = {};
 		if (!_doc || _doc->empty()) return;
 
-		// The link under the pointer, underlined in the colour of what a click follows
-		if (_hover_link)
-		{
-			const auto from = text_to_client(_hover_link->start);
-			const auto to = text_to_client(_hover_link->end);
-			const auto thick = std::max(1, core::round(draw.scale_factor));
-			const auto y = from.y + _font_extent.cy - thick;
-			if (y > text_top() && y < client.bottom)
-				draw.draw_rect({std::max(from.x, text_left()), y, std::min(to.x, client.right), y + thick},
-				               core::color(_theme.focus_handle));
-		}
+		if (_hover_link) draw_hovered_link(draw, client);
 
 		const auto top_line = first_visible_line();
 		refresh_sticky_scope(top_line);
@@ -273,10 +324,29 @@ public:
 		hover_link({});
 		invalidate();
 	}
+
+	// Another document has none of this one's links
+	void set_buffer(const ui::text_buffer_ptr& d, ui::highlight_fn highlight) override
+	{
+		_press_on_link = false;
+		hover_link({});
+		ui::edit_doc_view::set_buffer(d, std::move(highlight));
+	}
 	[[nodiscard]] bool navigating() const { return _navigating; }
 	[[nodiscard]] const std::optional<ui::text_selection>& hovered_link() const { return _hover_link; }
+	// A line put at the view's top, the rows of the lines it wraps to and the messages over them counted
+	void scroll_line_to_top(const int line) { set_scroll_pixel(line_offset(line)); }
 	// Where a place in the text is drawn, in the view's own pixels
 	[[nodiscard]] core::pointi point_of(const ui::text_location& at) const { return text_to_client(at); }
+	// What the highlighter makes of a place in the text - a comment, a string, a name - as it is drawn
+	[[nodiscard]] ui::text_style style_at(const ui::text_location& at) const
+	{
+		if (!_doc || at.y < 0 || at.y >= static_cast<int>(_doc->size())) return ui::text_style::normal_text;
+		const auto count = highlight_runs(at.y);
+		auto found = ui::text_style::normal_text;
+		for (int i = 0; i < count && _line_blocks[i].pos <= at.x; ++i) found = _line_blocks[i].style;
+		return found;
+	}
 
 	bool on_event(const ui::control_event& event) override
 	{

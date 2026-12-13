@@ -1,4 +1,5 @@
-// app_updates.cpp - Checks for a newer stable release and exposes its downloads in the title bar.
+// app_updates.cpp - Checks for a newer stable release and exposes its downloads in the title bar, and sends the crash
+// reports earlier runs left.
 #include "pch.h"
 #include "app_state.h"
 #include "json.h"
@@ -87,4 +88,45 @@ void app_state::show_available_update(std::string newest)
 void app_state::open_update_downloads() const
 {
 	if (!platform::open(downloads)) (void)ask("Could not open the Rethinkify downloads page.", 0);
+}
+
+std::string app_state::crash_report_text() const
+{
+	// NDEBUG says the configuration on every platform: _DEBUG is the Microsoft compiler's alone
+	constexpr std::string_view config =
+#ifdef NDEBUG
+		"release";
+#else
+		"debug";
+#endif
+	// An agent's session sends nothing unless it may reach the network
+	return platform::crash_run_text(RETHINKIFY_VERSION, {}, reports_crashes()) +
+	       std::format("\nSystem: {} {}-bit {}\nId: {}", platform::OS(), sizeof(void*) * 8, config,
+	                   core::to_hex(core::crc32c(platform::user_name()), false));
+}
+
+bool app_state::reports_crashes() const
+{
+	return !_self_test && (!_agent || _agent->options().allow.network);
+}
+
+void app_state::set_send_crash_reports(const bool enabled)
+{
+	_send_crash_reports = enabled;
+	set_message(enabled ? "A crash will be reported to diffractor.com by the start after it, so it can be fixed."
+	                    : "Crash reports are no longer sent.");
+}
+
+void app_state::send_crash_reports_left()
+{
+	// Whether or not it can reach the network: a report the user has turned off is removed, not asked about again.
+	// Rethinkify links no compressor, so its zip is stored.
+	platform::crash_report_policy policy{.run_may_report = reports_crashes(), .user_allows = _send_crash_reports};
+	in_background([policy]() mutable
+	{
+		const auto reports = platform::read_pending_crash_reports();
+		if (reports.empty()) return size_t{0};
+		policy.online = platform::test_crash_post || platform::is_online();
+		return platform::send_crash_reports(reports, policy, {.host = "diffractor.com", .product = "Rethinkify"});
+	}, [](size_t) {});
 }
