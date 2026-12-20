@@ -5,7 +5,6 @@
             "intelliSenseMode": "windows-msvc-x64",
             "compilerPath": "cl.exe",
             "cStandard": "c17",
-            "cppStandard": "c++23",
             "configurationProvider": "ms-vscode.cmake-tools"
         }
     ],
