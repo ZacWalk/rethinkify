@@ -8,11 +8,11 @@
 // Owner: WP3. The contract drafted by the design owner (rethinkify-design.md, sections 2.1, 3.1 and 3.2). The owner refines
 // this header and keeps its functions; a change to one is asked of the design owner first.
 
-// Purpose: the command table. Its seventy-six commands are the rows of make_commands (rd-app-cmds.md section 1), each with
+// Purpose: the command table. Each command is a row with
 // its id, menu text, keys, chords, icon, agent tier and handler; its state (disabled, checked) is a byte of the array the
 // application's tables hold, written by rt_cmd_refresh, and why a row is dimmed answers UI_Q_WHY. A command's id is
 // RT_CMD_ID_BASE + its index, or ui's own UI_CMD_* for the edit commands a focused control runs itself (Cut, Copy, Paste,
-// Delete, Select All, Undo, Redo, Find, Rename): the menus, the keys, the bars' buttons and the agent's run_command are all
+// Delete, Select All, Undo, Redo, Find): the menus, the keys, the bars' buttons and the agent's run_command are all
 // the one UI_EV_COMMAND, which every view hands to rt_cmd_run_id through rt_ui_common where no control took it.
 
 #ifndef RT_CMD_H
@@ -62,8 +62,7 @@ typedef enum rt_cmd_index
 	RT_CMD_VIEW_NEXT_RESULT,
 	RT_CMD_VIEW_PREV_RESULT,
 	RT_CMD_VIEW_TOGGLE_CHANGES,
-	RT_CMD_VIEW_EXPLORE,
-	RT_CMD_VIEW_SIDEBAR_OVERVIEW,
+	RT_CMD_VIEW_HISTORY,
 	RT_CMD_VIEW_ZOOM_OUT,
 	RT_CMD_VIEW_ZOOM_IN,
 	RT_CMD_VIEW_ZOOM_RESET,
@@ -81,9 +80,6 @@ typedef enum rt_cmd_index
 	RT_CMD_REVIEW_ADD_NOTE,
 	RT_CMD_REVIEW_COPY_PROMPT,
 	RT_CMD_REVIEW_CHECK_DEPENDENCIES_ONLINE,
-	RT_CMD_PROJECT_RUN,
-	RT_CMD_PROJECT_BUILD,
-	RT_CMD_PROJECT_TEST,
 	RT_CMD_PROJECT_CONSOLE,
 	RT_CMD_NAV_GO_TO_DEFINITION,
 	RT_CMD_NAV_FIND_REFERENCES,
@@ -97,8 +93,6 @@ typedef enum rt_cmd_index
 	RT_CMD_GIT_NEXT_CHANGED_FILE,
 	RT_CMD_GIT_PREVIOUS_CHANGED_FILE,
 	RT_CMD_GIT_REFRESH,
-	RT_CMD_FILE_RENAME,
-	RT_CMD_FILE_NEW_FOLDER,
 	RT_CMD_FILE_REVEAL,
 	RT_CMD_FILE_COPY_PATH,
 	RT_CMD_FILE_COPY_RELATIVE_PATH,
@@ -112,7 +106,7 @@ typedef enum rt_cmd_index
 
 enum
 {
-	RT_CMD_COUNT = 76,
+	RT_CMD_COUNT = 70,
 	// The id of the command at index i is RT_CMD_ID_BASE + i, unless it is one of ui's own (rt_cmd_id).
 	RT_CMD_ID_BASE = 1,
 };

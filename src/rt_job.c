@@ -70,6 +70,7 @@ static sys_priority priority_of(const rt_job_kind kind)
 	case RT_JOB_QUICK:
 	case RT_JOB_LOAD:
 	case RT_JOB_FORMAT:
+	case RT_JOB_TIMELINE:
 	case RT_JOB_CHANGES: return SYS_PRIORITY_INTERACTIVE;
 	case RT_JOB_INDEX:
 	case RT_JOB_REVERSE:
@@ -219,7 +220,7 @@ dd_status rt_job_run_input(rt_jobs* jobs, const rt_ticket ticket, rt_input* inpu
 
 	const rt_job_payload job = {work, ctx, ticket};
 	const dd_status status = sys_queue_post(&jobs->queues[ticket.kind], run_job, jobs,
-	                                        dd_view_u8_make((const uint8_t*)&job, sizeof job), NULL);
+	                                        dd_view_u8_make((const uint8_t*)&job, sizeof job));
 	if (status != DD_OK)
 	{
 		// The strand did not take the job, so it never runs: its record goes, and the caller keeps its input.

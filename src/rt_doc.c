@@ -239,7 +239,7 @@ dd_status rt_doc_new(const dd_string path, rt_doc** out)
 		dd_arena_free(&doc->arena);
 		return DD_NO_MEMORY;
 	}
-	const txt_buffer_config config = {rt_alloc()};
+	const txt_buffer_config config = {.alloc = rt_alloc()};
 	const dd_status status = txt_buffer_create(&config, rt_alloc(), &doc->buffer);
 	if (status != DD_OK)
 	{
@@ -644,6 +644,21 @@ dd_string rt_doc_read_text(const dd_block* read)
 	if (checked == NULL) return ld_string_make(NULL, 0);
 	const rt_doc_block* h = (const rt_doc_block*)read;
 	return dd_block_string(read, h->text);
+}
+
+bool rt_doc_confirm_unchanged(rt_doc* doc, const dd_block* read)
+{
+	if (read == NULL ||
+	    dd_block_check((dd_view_u8){(const uint8_t*)read, read->size}, RT_DOC_MAGIC, RT_DOC_VERSION) == NULL)
+		return false;
+	const rt_doc_block* h = (const rt_doc_block*)read;
+	const rt_line_ending ending = doc->line_ending == RT_EOL_AUTOMATIC ? rt_default_line_ending() : doc->line_ending;
+	if (doc->encoding != (rt_encoding)h->encoding || ending != (rt_line_ending)h->line_ending ||
+	    doc->has_bom != ((h->flags & RT_DOC_FLAG_BOM) != 0) ||
+	    doc->truncated != ((h->flags & RT_DOC_FLAG_TRUNCATED) != 0))
+		return false;
+	doc->disk_time = h->disk_time;
+	return true;
 }
 
 dd_status rt_doc_fill(rt_doc* doc, const dd_block* read)

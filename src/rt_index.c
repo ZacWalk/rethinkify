@@ -214,28 +214,39 @@ dd_string rt_names_text_of(const void* names, const uint32_t id)
 	return rt_names_text((const rt_names*)names, id);
 }
 
+static size_t names_slot(const rt_names* names, const dd_string text, const uint64_t hash)
+{
+	const size_t mask = names->slot_count - 1;
+	size_t i = (size_t)(hash & mask);
+	while (names->slots[i] != 0)
+	{
+		if (dd_string_eq(rt_names_text(names, names->slots[i]), text)) break;
+		i = (i + 1) & mask;
+	}
+	return i;
+}
+
 uint32_t rt_names_find(const rt_names* names, const dd_string text)
 {
 	if (text.len == 0 || names->slots == NULL) return 0;
-	const size_t mask = names->slot_count - 1;
-	size_t i = (size_t)(names_hash(text) & mask);
-	while (names->slots[i] != 0)
-	{
-		if (dd_string_eq(rt_names_text(names, names->slots[i]), text)) return names->slots[i];
-		i = (i + 1) & mask;
-	}
-	return 0;
+	return names->slots[names_slot(names, text, names_hash(text))];
 }
 
 uint32_t rt_names_id(rt_names* names, const dd_string text)
 {
 	if (text.len == 0 || names->failed) return 0;
-	const uint32_t found = rt_names_find(names, text);
+	const uint64_t hash = names_hash(text);
+	size_t i = names_slot(names, text, hash);
+	const uint32_t found = names->slots[i];
 	if (found != 0) return found;
-	if ((names->count + 1) * 10 > names->slot_count * 7 && !names_rehash(names, names->slot_count * 2))
+	if ((names->count + 1) * 10 > names->slot_count * 7)
 	{
-		names->failed = true;
-		return 0;
+		if (!names_rehash(names, names->slot_count * 2))
+		{
+			names->failed = true;
+			return 0;
+		}
+		i = names_slot(names, text, hash);
 	}
 	if (names->blob_len + text.len > UINT32_MAX || !names_grow_blob(names, names->blob_len + text.len) ||
 	    !names_grow_offsets(names, names->count + 2))
@@ -243,9 +254,6 @@ uint32_t rt_names_id(rt_names* names, const dd_string text)
 		names->failed = true;
 		return 0;
 	}
-	const size_t mask = names->slot_count - 1;
-	size_t i = (size_t)(names_hash(text) & mask);
-	while (names->slots[i] != 0) i = (i + 1) & mask;
 	memcpy(names->blob + names->blob_len, text.p, text.len);
 	names->blob_len += text.len;
 	const uint32_t id = (uint32_t)names->count;

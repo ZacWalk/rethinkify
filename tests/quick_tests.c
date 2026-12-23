@@ -106,15 +106,15 @@ static void should_list_the_menu_commands_in_the_palette(rt_test_run* run)
 	rt_test_expect_true(run, count > 0 && dd_string_eq(rt_quick_text(rows[0].label), dd_string_cstr("Reset Zoom")),
 	                    dd_string_cstr("a row's button is named by the table"));
 
-	(void)rt_quick_query(RT_PREFIX_COMMAND, dd_string_cstr("dependencies online"), (dd_string){0}, 3);
+	(void)rt_quick_query(RT_PREFIX_COMMAND, dd_string_cstr("history"), (dd_string){0}, 3);
 	rows = rt_quick_rows(&count);
-	rt_test_expect_equal_size(run, 1, count_labelled(rows, count, dd_string_cstr("Review: Check New Dependencies Online")),
+	rt_test_expect_equal_size(run, 1, count_labelled(rows, count, dd_string_cstr("View: History")),
 	                          dd_string_cstr("a command is listed once, titled by its menu"));
 
-	cmd->states[RT_CMD_REVIEW_CHECKPOINT] = UI_COMMAND_DISABLED;
-	(void)rt_quick_query(RT_PREFIX_COMMAND, dd_string_cstr("set checkpoint"), (dd_string){0}, 4);
+	cmd->states[RT_CMD_VIEW_HISTORY] = UI_COMMAND_DISABLED;
+	(void)rt_quick_query(RT_PREFIX_COMMAND, dd_string_cstr("history"), (dd_string){0}, 4);
 	rows = rt_quick_rows(&count);
-	rt_test_expect_equal_size(run, 0, count_labelled(rows, count, dd_string_cstr("Review: Set Checkpoint")),
+	rt_test_expect_equal_size(run, 0, count_labelled(rows, count, dd_string_cstr("View: History")),
 	                          dd_string_cstr("and one it cannot run now is not"));
 	*cmd = saved;
 	rt_quick_free();

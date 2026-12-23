@@ -5,10 +5,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Owner: WP4. The Files tab (view_list_files.h): the folder tree of the workspace as the sidebar's stock tree over the rows
-// of the listing. The rows, the filter and the open folders follow C++ file_list_view::populate; the file operations follow
-// app_state's rename_item, create_new_folder, delete_item and move_items, against the disk, the open documents and the
-// listing.
 #include "rt_tree.h"
 
 #include "libdesktop/platform/clipboard.h"
@@ -27,7 +23,6 @@
 #include "rt_menu.h"
 #include "rt_path.h"
 #include "rt_projects.h"
-#include "rt_projview.h"
 #include "rt_sidebar.h"
 #include "rt_ui.h"
 #include "rt_util.h"
@@ -73,30 +68,9 @@ static void reset_call(rt_tree_state* t)
 	dd_arena_restore(&t->call, t->call_mark);
 }
 
-static uint8_t ascii_upper(uint8_t c)
-{
-	return c >= 'a' && c <= 'z' ? (uint8_t)(c - 'a' + 'A') : c;
-}
-
-// Whether s is word, compared without case; word is upper case.
-static bool equal_upper(dd_string s, const char* word)
-{
-	const size_t n = strlen(word);
-	if (s.len != n) return false;
-	for (size_t i = 0; i < n; ++i)
-		if (ascii_upper(s.p[i]) != (uint8_t)word[i]) return false;
-	return true;
-}
-
 static bool equal_bytes(dd_string a, dd_string b)
 {
 	return a.len == b.len && (a.len == 0 || memcmp(a.p, b.p, a.len) == 0);
-}
-
-// The same bytes as a sys string, for the system's calls on paths.
-static dd_string to_sys(dd_string s)
-{
-	return (dd_string){s.p, s.len};
 }
 
 static dd_string leaf_of(dd_string rel)
@@ -105,14 +79,6 @@ static dd_string leaf_of(dd_string rel)
 	size_t at = rel.len;
 	while (at > 0 && rel.p[at - 1] != '/') --at;
 	return dd_string_make(rel.p + at, rel.len - at);
-}
-
-static dd_string parent_of(dd_string rel)
-{
-	if (rel.len == 0) return rel;
-	size_t at = rel.len;
-	while (at > 0 && rel.p[at - 1] != '/') --at;
-	return at > 0 ? dd_string_make(rel.p, at - 1) : dd_string_make(NULL, 0);
 }
 
 // The key of a path in the rows: its hash, which a rebuild keeps. Never zero, which is none.
@@ -204,15 +170,6 @@ static void say(rt_tree_state* t, dd_string a, dd_string b, dd_string c)
 	ld_string_buf_add(&out, b);
 	ld_string_buf_add(&out, c);
 	rt_flow_message(ld_string_buf_text(&out));
-}
-
-static bool exists_on_disk(dd_string path)
-{
-	sys_file_info info;
-	dd_error error;
-	memset(&info, 0, sizeof info);
-	memset(&error, 0, sizeof error);
-	return sys_path_info(to_sys(path), &info, &error) == DD_OK;
 }
 
 static listing listing_now(void)
@@ -547,20 +504,6 @@ static rt_sidebar_view* side_view(void)
 	return &rt_state()->sidebar.view;
 }
 
-// The rename asked of the control for the row with key: the tree takes the keyboard with that row its cursor, and the
-// control's Rename puts the row's name in an edit in place, whose commit is UI_EV_RENAME.
-static dd_status start_rename(uint64_t key)
-{
-	rt_sidebar_view* v = side_view();
-	ui_window* w = rt_ui_window();
-	if (w == NULL || !ui_view_shown(&v->view)) return DD_NOT_FOUND;
-	v->files.items.focus = key;
-	v->files.items.anchor = key;
-	ui_reveal(&v->view, RT_SIDE_FILES, key);
-	(void)ui_focus(&v->view, RT_SIDE_FILES);
-	return ui_command_run(w, UI_CMD_RENAME, key, UI_VIA_KEY);
-}
-
 static dd_string project_badge(rt_tree_state* t, const rt_project* p, dd_string title, dd_string git)
 {
 	const dd_string name = equal_bytes(title, p->name) ? (dd_string){0} : p->name;
@@ -591,7 +534,6 @@ void rt_tree_bind(void)
 	rt_side_record* records = count != 0 ? dd_arena_array(&t->build, count, sizeof *records, _Alignof(rt_side_record))
 	                                     : NULL;
 	if (count != 0 && records == NULL) return;
-	bool rename_bound = false;
 	for (size_t i = 0; i < count; ++i)
 	{
 		const rt_tree_row* row = &t->rows[i];
@@ -618,23 +560,24 @@ void rt_tree_bind(void)
 		r->has_children = folder;
 		const bool at = row->key == t->cursor;
 		r->state = rt_sidebar_item_state(at, at, (row->flags & RT_TREE_ROW_EXPANDED) != 0);
-		if (t->rename_key != 0 && row->key == t->rename_key) rename_bound = true;
 	}
-	// A record's title is renamed in place, so the tree binds with the rename's fields
-	if (rt_sidebar_bind(RT_SIDE_FILES, records, (uint32_t)count, RT_SIDE_FIELDS_RENAME, &t->records) != DD_OK) return;
+	rt_sidebar_view* v = side_view();
+	if (t->cursor != 0 && find_row(t, t->cursor) != SIZE_MAX && v->files.items.focus != t->cursor)
+	{
+		v->files.items.focus = t->cursor;
+		v->files.items.anchor = t->cursor;
+	}
+	if (rt_sidebar_bind(RT_SIDE_FILES, records, (uint32_t)count, &t->records) != DD_OK) return;
 	t->record_count = count;
-	if (rename_bound)
+	if (t->reveal_key != 0 && find_row(t, t->reveal_key) != SIZE_MAX && ui_view_shown(&v->view) &&
+	    v->pages.shown == (uint32_t)RT_TAB_FILES)
 	{
-		const uint64_t key = t->rename_key;
-		t->rename_key = 0;
-		(void)start_rename(key);
-	}
-	if (t->reveal_key != 0 && find_row(t, t->reveal_key) != SIZE_MAX && ui_view_shown(&side_view()->view))
-	{
-		ui_reveal(&side_view()->view, RT_SIDE_FILES, t->reveal_key);
+		ui_reveal(&v->view, RT_SIDE_FILES, t->reveal_key);
 		t->reveal_key = 0;
 	}
 }
+
+static void expand_row(rt_tree_state* t, uint64_t key, bool open);
 
 // Opens the row at index: a folder opens or shuts (a lazy one is read first), and a file opens in the editor, which takes the
 // keyboard when entered (C++ on_item_selected).
@@ -642,22 +585,13 @@ static void open_row(rt_tree_state* t, size_t index, bool entered)
 {
 	const listing l = listing_now();
 	const rt_tree_row row = t->rows[index];
-	size_t project_index;
-	if (entered && rt_tree_project_of(row.key, &project_index))
+	if ((row.flags & RT_TREE_ROW_FOLDER) != 0)
 	{
-		(void)rt_projview_run(project_index, RT_PROJECT_RUN);
+		expand_row(t, row.key, (row.flags & RT_TREE_ROW_EXPANDED) == 0);
 		return;
 	}
 	if (row.entry >= l.count) return;
 	const dd_string rel = rec_path(&l, row.entry);
-	if ((row.flags & RT_TREE_ROW_FOLDER) != 0)
-	{
-		const bool open = (row.flags & RT_TREE_ROW_EXPANDED) != 0;
-		if (!open && (row.flags & RT_TREE_ROW_LAZY) != 0) (void)rt_disk_expand(rel);
-		set_open(t, row.key, !open);
-		rt_flow_invalidate(RT_INVALID_LISTS);
-		return;
-	}
 	dd_string abs;
 	if (absolute_of(rt_flow_root(), rel, &t->call, &abs) && rt_flow_open_path(abs, 0, 0) == DD_OK && !entered)
 		rt_flow_set_focus(RT_FOCUS_LIST);
@@ -688,9 +622,9 @@ static void select_row(rt_tree_state* t, const ui_event* e)
 	open_row(t, index, false);
 }
 
-// The relative paths of the records selected, or of the cursor's row when none is: what Copy and a drag carry. In the call
+// The relative paths Copy uses: the selected records or, when none are selected, the cursor's row. In the call
 // arena.
-static size_t selected_rels(rt_tree_state* t, dd_string** out, bool allow_root)
+static size_t selected_rels(rt_tree_state* t, dd_string** out)
 {
 	*out = NULL;
 	const listing l = listing_now();
@@ -705,30 +639,24 @@ static size_t selected_rels(rt_tree_state* t, dd_string** out, bool allow_root)
 	if (n == 0)
 	{
 		if (t->rows[cursor].entry < l.count) rels[k++] = rec_path(&l, t->rows[cursor].entry);
-		else if (allow_root && (t->rows[cursor].flags & RT_TREE_ROW_ROOT) != 0) rels[k++] = (dd_string){0};
+		else if ((t->rows[cursor].flags & RT_TREE_ROW_ROOT) != 0) rels[k++] = (dd_string){0};
 	}
 	else
 		for (size_t i = 0; i < t->record_count && i < t->row_count; ++i)
 			if ((t->records[i].state & UI_ITEM_SELECTED) != 0)
 			{
 				if (t->rows[i].entry < l.count) rels[k++] = rec_path(&l, t->rows[i].entry);
-				else if (allow_root && (t->rows[i].flags & RT_TREE_ROW_ROOT) != 0) rels[k++] = (dd_string){0};
+				else if ((t->rows[i].flags & RT_TREE_ROW_ROOT) != 0) rels[k++] = (dd_string){0};
 			}
 	*out = rels;
 	return k;
-}
-
-static bool rel_is_folder(rt_tree_state* t, dd_string rel)
-{
-	const size_t index = find_row(t, key_of(rel));
-	return index != SIZE_MAX && (t->rows[index].flags & RT_TREE_ROW_FOLDER) != 0;
 }
 
 // Copies the paths of the selected rows, one to a line (C++ copies the rows' text as paths).
 static void copy_rows(rt_tree_state* t)
 {
 	dd_string* rels = NULL;
-	const size_t n = selected_rels(t, &rels, true);
+	const size_t n = selected_rels(t, &rels);
 	if (n == 0) return;
 	const dd_string root = rt_flow_root();
 	size_t cap = 0;
@@ -745,161 +673,6 @@ static void copy_rows(rt_tree_state* t)
 	memset(&data, 0, sizeof data);
 	data.text = ld_string_buf_text(&b);
 	(void)pf_clipboard_set(&data);
-}
-
-// The folder a drop on the record with key goes to, relative to the root: the folder it is, or the one holding the file it
-// is, or the root under no record (C++ get_save_folder).
-static dd_string drop_folder_of(rt_tree_state* t, uint64_t key)
-{
-	const size_t index = find_row(t, key);
-	if (index == SIZE_MAX) return dd_string_make(NULL, 0);
-	const listing l = listing_now();
-	if (t->rows[index].entry >= l.count) return dd_string_make(NULL, 0);
-	const dd_string rel = rec_path(&l, t->rows[index].entry);
-	return (t->rows[index].flags & RT_TREE_ROW_FOLDER) != 0 ? rel : parent_of(rel);
-}
-
-// Whether every dropped path lies in the workspace, as the tree's own rows do: those move; files from outside are copied.
-static bool all_inside(rt_tree_state* t, dd_view_string paths)
-{
-	for (size_t i = 0; i < paths.len; ++i)
-	{
-		dd_string rel;
-		if (!relative_of(rt_flow_root(), paths.p[i], &t->call, &rel)) return false;
-	}
-	return paths.len != 0;
-}
-
-// The effect a drop of paths on the record with key would have: a move of the tree's rows where each may go there, a copy
-// of files from outside, else none.
-static uint32_t drop_effect(rt_tree_state* t, dd_view_string paths, uint64_t key)
-{
-	if (paths.len == 0 || rt_flow_root().len == 0) return UI_EFFECT_NONE;
-	const dd_string folder = drop_folder_of(t, key);
-	if (!all_inside(t, paths)) return UI_EFFECT_COPY;
-	for (size_t i = 0; i < paths.len; ++i)
-	{
-		dd_string rel;
-		if (!relative_of(rt_flow_root(), paths.p[i], &t->call, &rel) ||
-		    !rt_tree_may_drop(rel, rel_is_folder(t, rel), folder))
-			return UI_EFFECT_NONE;
-	}
-	return UI_EFFECT_MOVE;
-}
-
-static uint32_t on_drag(rt_tree_state* t, ui_reply* reply)
-{
-	dd_string* rels = NULL;
-	const size_t n = selected_rels(t, &rels, false);
-	if (n == 0 || reply == NULL) return UI_DEFAULT;
-	for (size_t i = 0; i < n; ++i)
-	{
-		dd_string abs;
-		if (absolute_of(rt_flow_root(), rels[i], &t->call, &abs)) (void)ui_reply_path(reply, abs);
-	}
-	ui_reply_effect(reply, UI_EFFECT_MOVE | UI_EFFECT_COPY);
-	return UI_ANSWERED;
-}
-
-// Moves the documents open at old_abs, or below it, to the same place under new_abs (C++ retarget_item).
-static void retarget_documents(rt_tree_state* t, dd_string old_abs, dd_string new_abs)
-{
-	rt_docs* docs = &rt_state()->docs;
-	for (size_t i = 0; i < RT_RESIDENT_DOCUMENTS; ++i)
-	{
-		rt_doc* doc = docs->slot[i];
-		dd_string rest;
-		if (doc == NULL || !is_under(old_abs, rt_doc_path(doc), &rest)) continue;
-		dd_string target = new_abs;
-		if (rest.len != 0)
-		{
-			const size_t len = new_abs.len + 1 + rest.len;
-			uint8_t* joined = dd_arena_alloc(&t->call, len, 1);
-			if (joined == NULL) continue;
-			memcpy(joined, new_abs.p, new_abs.len);
-			joined[new_abs.len] = rt_path_separator();
-			memcpy(joined + new_abs.len + 1, rest.p, rest.len);
-			target = dd_string_make(joined, len);
-		}
-		(void)rt_doc_set_path(doc, target);
-	}
-}
-
-// The folders open at old_rel, or below it, stay open at the same place under new_rel: their keys follow their paths.
-static void rekey_open(rt_tree_state* t, dd_string old_rel, dd_string new_rel)
-{
-	const listing l = listing_now();
-	for (size_t i = 0; i < t->row_count; ++i)
-	{
-		const rt_tree_row row = t->rows[i];
-		if ((row.flags & RT_TREE_ROW_EXPANDED) == 0 || row.entry >= l.count) continue;
-		dd_string rest;
-		if (!is_under(old_rel, rec_path(&l, row.entry), &rest)) continue;
-		const size_t len = new_rel.len + (rest.len != 0 ? 1 + rest.len : 0);
-		uint8_t* joined = dd_arena_alloc(&t->call, len > 0 ? len : 1, 1);
-		if (joined == NULL) return;
-		if (new_rel.len != 0) memcpy(joined, new_rel.p, new_rel.len);
-		if (rest.len != 0)
-		{
-			joined[new_rel.len] = '/';
-			memcpy(joined + new_rel.len + 1, rest.p, rest.len);
-		}
-		set_open(t, row.key, false);
-		set_open(t, key_of(dd_string_make(joined, len)), true);
-	}
-}
-
-static void refresh_repo_status(dd_string path)
-{
-	rt_repo repo;
-	if (rt_workspace_repo_of(path, &repo)) (void)rt_workspace_status_repo(repo.path);
-}
-
-// Renames the row with key to name in its folder (C++ rename_item).
-void rt_tree_rename(uint64_t key, dd_string name)
-{
-	rt_tree_state* t = tree();
-	reset_call(t);
-	const size_t index = find_row(t, key);
-	if (index == SIZE_MAX) return;
-	const listing l = listing_now();
-	if (t->rows[index].entry >= l.count) return;
-	const dd_string old_rel = rec_path(&l, t->rows[index].entry);
-	const dd_string old_name = leaf_of(old_rel);
-	if (name.len == 0 || equal_bytes(name, old_name)) return;
-	if (!rt_tree_is_valid_name(name))
-	{
-		say(t, dd_string_cstr("'"), name, dd_string_cstr("' is not a valid name."));
-		return;
-	}
-	const dd_string root = rt_flow_root();
-	dd_string new_rel;
-	dd_string old_abs;
-	dd_string new_abs;
-	if (!join_rel(&t->call, parent_of(old_rel), name, &new_rel) || !absolute_of(root, old_rel, &t->call, &old_abs) ||
-	    !absolute_of(root, new_rel, &t->call, &new_abs))
-	{
-		say(t, dd_string_cstr("'"), old_name, dd_string_cstr("' could not be renamed."));
-		return;
-	}
-	// A change of case alone is the same name to Windows, and still a rename
-	if (rt_path_compare(old_abs, new_abs) != 0 && exists_on_disk(new_abs))
-	{
-		say(t, dd_string_cstr("A file or folder named '"), name, dd_string_cstr("' already exists."));
-		return;
-	}
-	dd_error error;
-	memset(&error, 0, sizeof error);
-	if (sys_path_rename(to_sys(old_abs), to_sys(new_abs), &error) != DD_OK)
-	{
-		say(t, dd_string_cstr("Failed to rename '"), old_name, dd_string_cstr("'."));
-		return;
-	}
-	retarget_documents(t, old_abs, new_abs);
-	rekey_open(t, old_rel, new_rel);
-	t->cursor = key_of(new_rel);
-	(void)rt_disk_list();
-	refresh_repo_status(new_abs);
 }
 
 // Disposes of the item at rel, which the user confirmed, to the wastebasket (C++ delete_item).
@@ -925,153 +698,9 @@ static void delete_path(rt_tree_state* t, dd_string rel, bool folder)
 	(void)rt_disk_list();
 }
 
-// Makes a folder named "new-folder", or "new-folder-2" and so on, in the folder the cursor is in, and asks for its rename
-// once the listing binds it (C++ create_new_folder).
-static dd_status new_folder(rt_tree_state* t)
-{
-	reset_call(t);
-	dd_string parent = dd_string_make(NULL, 0);
-	const size_t index = find_row(t, t->cursor);
-	if (index != SIZE_MAX && (t->rows[index].flags & RT_TREE_ROW_ROOT) == 0)
-	{
-		const listing l = listing_now();
-		if (t->rows[index].entry >= l.count) return DD_NOT_FOUND;
-		const dd_string rel = rec_path(&l, t->rows[index].entry);
-		parent = (t->rows[index].flags & RT_TREE_ROW_FOLDER) != 0 ? rel : parent_of(rel);
-	}
-	const dd_string root = rt_flow_root();
-	dd_string rel = dd_string_make(NULL, 0);
-	dd_string abs = dd_string_make(NULL, 0);
-	bool free_name = false;
-	for (size_t n = 1; n <= TREE_UNIQUE_MAX && !free_name; ++n)
-	{
-		dd_string name = dd_string_cstr("new-folder");
-		if (n > 1)
-		{
-			ld_string_buf b = ld_string_buf_make(dd_arena_bytes(&t->call, 32));
-			ld_string_buf_add(&b, dd_string_cstr("new-folder-"));
-			ld_string_buf_add_u64(&b, (uint64_t)n);
-			name = ld_string_buf_text(&b);
-		}
-		if (!join_rel(&t->call, parent, name, &rel) || !absolute_of(root, rel, &t->call, &abs)) return DD_NO_MEMORY;
-		free_name = !exists_on_disk(abs);
-	}
-	if (!free_name) return DD_IO;
-	dd_error error;
-	memset(&error, 0, sizeof error);
-	if (sys_dir_create(to_sys(abs), &error) != DD_OK)
-	{
-		say(t, dd_string_cstr("The folder could not be created."), dd_string_make(NULL, 0), dd_string_make(NULL, 0));
-		return DD_IO;
-	}
-	set_open(t, key_of(parent.len != 0 ? parent : root), true);
-	t->cursor = key_of(rel);
-	t->rename_key = t->cursor;
-	return rt_disk_list();
-}
-
-// Moves the tree's own rows or copies files from outside into the folder under target_key.
-static uint32_t drop_items(rt_tree_state* t, dd_view_string paths, uint64_t target_key)
-{
-	const dd_string root = rt_flow_root();
-	if (paths.len == 0 || root.len == 0) return UI_EFFECT_NONE;
-	const dd_string folder = drop_folder_of(t, target_key);
-	if (all_inside(t, paths))
-	{
-		bool moved_any = false;
-		dd_string last_rel = dd_string_make(NULL, 0);
-		dd_string last_abs = dd_string_make(NULL, 0);
-		for (size_t i = 0; i < paths.len; ++i)
-		{
-			dd_string rel;
-			if (!relative_of(root, paths.p[i], &t->call, &rel)) continue;
-			const bool is_folder = rel_is_folder(t, rel);
-			if (!rt_tree_may_drop(rel, is_folder, folder)) continue;
-			const dd_string name = leaf_of(rel);
-			dd_string new_rel;
-			dd_string new_abs;
-			if (!join_rel(&t->call, folder, name, &new_rel) || !absolute_of(root, new_rel, &t->call, &new_abs))
-				continue;
-			if (exists_on_disk(new_abs))
-			{
-				say(t, dd_string_cstr("An item named '"), name, dd_string_cstr("' already exists there."));
-				continue;
-			}
-			sys_transfer_options opts;
-			memset(&opts, 0, sizeof opts);
-			opts.fail_if_exists = true;
-			sys_transfer_result out;
-			dd_error error;
-			memset(&out, 0, sizeof out);
-			memset(&error, 0, sizeof error);
-			if (sys_move_item(to_sys(paths.p[i]), to_sys(new_abs), &opts, &t->call, &out, &error) != DD_OK)
-			{
-				say(t, dd_string_cstr("'"), name, dd_string_cstr("' could not be moved."));
-				continue;
-			}
-			retarget_documents(t, paths.p[i], new_abs);
-			rekey_open(t, rel, new_rel);
-			last_rel = new_rel;
-			last_abs = new_abs;
-			moved_any = true;
-		}
-		if (!moved_any) return UI_EFFECT_NONE;
-		set_open(t, key_of(folder.len != 0 ? folder : root), true);
-		t->cursor = key_of(last_rel);
-		(void)rt_disk_list();
-		refresh_repo_status(last_abs);
-		return UI_EFFECT_MOVE;
-	}
-	bool copied_any = false;
-	bool skipped_folder = false;
-	dd_string last_abs = dd_string_make(NULL, 0);
-	for (size_t i = 0; i < paths.len; ++i)
-	{
-		sys_file_info info;
-		dd_error error;
-		memset(&info, 0, sizeof info);
-		memset(&error, 0, sizeof error);
-		if (sys_path_info(to_sys(paths.p[i]), &info, &error) != DD_OK) continue;
-		if (info.kind == SYS_KIND_DIRECTORY)
-		{
-			skipped_folder = true;
-			continue;
-		}
-		const dd_string name = rt_path_leaf(paths.p[i]);
-		dd_string new_rel;
-		dd_string new_abs;
-		if (!join_rel(&t->call, folder, name, &new_rel) || !absolute_of(root, new_rel, &t->call, &new_abs)) continue;
-		if (exists_on_disk(new_abs))
-		{
-			say(t, dd_string_cstr("A file named '"), name, dd_string_cstr("' already exists there."));
-			continue;
-		}
-		sys_transfer_options opts;
-		memset(&opts, 0, sizeof opts);
-		opts.fail_if_exists = true;
-		sys_transfer_result out;
-		memset(&out, 0, sizeof out);
-		memset(&error, 0, sizeof error);
-		if (sys_copy_file(to_sys(paths.p[i]), to_sys(new_abs), &opts, &t->call, &out, &error) != DD_OK)
-		{
-			say(t, dd_string_cstr("Failed to copy '"), name, dd_string_cstr("'."));
-			continue;
-		}
-		last_abs = new_abs;
-		copied_any = true;
-	}
-	if (skipped_folder)
-		say(t, dd_string_cstr("Folders from outside are not copied."), dd_string_make(NULL, 0),
-		    dd_string_make(NULL, 0));
-	if (!copied_any) return UI_EFFECT_NONE;
-	set_open(t, key_of(folder.len != 0 ? folder : root), true);
-	(void)rt_disk_list();
-	refresh_repo_status(last_abs);
-	return UI_EFFECT_COPY;
-}
-
 uint32_t rt_tree_event(ui_view* view, const ui_event* e, ui_reply* reply)
 {
+	(void)reply;
 	rt_tree_state* t = tree();
 	reset_call(t);
 	switch (e->type)
@@ -1086,27 +715,11 @@ uint32_t rt_tree_event(ui_view* view, const ui_event* e, ui_reply* reply)
 	}
 	case UI_EV_EXPAND:
 	case UI_EV_COLLAPSE: expand_row(t, e->item, e->type == UI_EV_EXPAND); return UI_DONE;
-	case UI_EV_RENAME: rt_tree_rename(e->item, e->in.text); return UI_DONE;
 	case UI_EV_CONTEXT:
 		t->cursor = e->item;
 		rt_flow_set_focus(RT_FOCUS_LIST);
 		if (view != NULL) rt_menu_open_side(view, RT_SIDE_FILES, e->item, e->in.point);
 		return UI_DONE;
-	case UI_Q_DRAG: return on_drag(t, reply);
-	case UI_Q_DROP:
-		if (reply == NULL) return UI_DEFAULT;
-		ui_reply_effect(reply, drop_effect(t, e->in.drop.paths, e->item));
-		return UI_ANSWERED;
-	case UI_EV_DROP:
-	{
-		const uint32_t effect = drop_items(t, e->in.drop.paths, e->item);
-		if (reply != NULL)
-		{
-			ui_reply_effect(reply, effect);
-			return UI_ANSWERED;
-		}
-		return UI_DONE;
-	}
 	case UI_EV_COMMAND:
 		if (e->id == UI_CMD_COPY)
 		{
@@ -1164,19 +777,6 @@ bool rt_tree_target(dd_string* path, bool* is_folder)
 	if (doc == NULL || rt_doc_path(doc).len == 0) return false;
 	*path = rt_doc_path(doc);
 	return true;
-}
-
-dd_status rt_tree_rename_target(void)
-{
-	rt_tree_state* t = tree();
-	const size_t row = find_row(t, t->cursor);
-	if (row == SIZE_MAX || (t->rows[row].flags & RT_TREE_ROW_ROOT) != 0) return DD_NOT_FOUND;
-	return start_rename(t->cursor);
-}
-
-dd_status rt_tree_new_folder(void)
-{
-	return new_folder(tree());
 }
 
 static void on_delete_answer(void* ctx, const rt_answer answer)
@@ -1249,13 +849,22 @@ dd_status rt_tree_copy_target_path(bool relative)
 
 void rt_tree_select_path(dd_string path)
 {
-	rt_tree_state* t = tree();
-	reset_call(t);
 	const dd_string root = rt_flow_root();
 	if (root.len == 0 || path.len == 0) return;
 	const bool at_root = rt_path_compare(root, path) == 0;
+	if (!at_root && !is_under(root, path, NULL)) return;
+	rt_tree_state* t = tree();
+	reset_call(t);
 	dd_string rel = {0};
 	if (!at_root && !relative_of(root, path, &t->call, &rel)) return;
+	const uint64_t key = key_of(at_root ? root : rel);
+	rt_sidebar_view* v = side_view();
+	if (t->cursor == key && v->files.items.focus == key && find_row(t, key) != SIZE_MAX)
+	{
+		if (ui_view_shown(&v->view) && v->pages.shown == (uint32_t)RT_TAB_FILES)
+			ui_reveal(&v->view, RT_SIDE_FILES, key);
+		return;
+	}
 	t->collapsed_root = 0;
 	const listing l = listing_now();
 	// The folders above it open, and a lazy one is read first, as C++ expand_path_to and list_folder do
@@ -1265,55 +874,22 @@ void rt_tree_select_path(dd_string path)
 		const dd_string ancestor = dd_string_make(rel.p, k);
 		set_open(t, key_of(ancestor), true);
 		for (size_t i = 0; i < l.count; ++i)
-			if ((l.recs[i].flags & RT_WORKSPACE_ENTRY_LAZY) != 0 && equal_bytes(rec_path(&l, i), ancestor))
+			if ((l.recs[i].flags & RT_WORKSPACE_ENTRY_LAZY) != 0 && rt_path_compare(rec_path(&l, i), ancestor) == 0)
 			{
-				(void)rt_disk_expand(ancestor);
+				(void)rt_disk_expand(rec_path(&l, i));
 				break;
 			}
 	}
-	const uint64_t key = key_of(at_root ? root : rel);
 	t->cursor = key;
 	t->reveal_key = key;
-	rt_sidebar_view* v = side_view();
 	v->files.items.focus = key;
 	v->files.items.anchor = key;
-	if (ui_view_shown(&v->view)) ui_reveal(&v->view, RT_SIDE_FILES, key);
-	rt_flow_invalidate(RT_INVALID_LISTS);
-}
-
-// Whether the stem of name (its part before the first dot) is a device name Windows reserves (C++ is_reserved_device_name).
-static bool reserved_device(dd_string name)
-{
-	size_t stem = 0;
-	while (stem < name.len && name.p[stem] != '.') ++stem;
-	const dd_string word = dd_string_make(name.p, stem);
-	if (equal_upper(word, "CON") || equal_upper(word, "PRN") || equal_upper(word, "AUX") || equal_upper(word, "NUL"))
-		return true;
-	return word.len == 4 && word.p[3] >= '1' && word.p[3] <= '9' &&
-	       (equal_upper(dd_string_make(word.p, 3), "COM") || equal_upper(dd_string_make(word.p, 3), "LPT"));
-}
-
-bool rt_tree_is_valid_name(dd_string name)
-{
-	if (name.len == 0 || name.len > 255) return false;
-	if ((name.len == 1 && name.p[0] == '.') || (name.len == 2 && name.p[0] == '.' && name.p[1] == '.')) return false;
-	const uint8_t last = name.p[name.len - 1];
-	if (last == '.' || last == ' ') return false;
-	for (size_t i = 0; i < name.len; ++i)
+	if (ui_view_shown(&v->view) && v->pages.shown == (uint32_t)RT_TAB_FILES && find_row(t, key) != SIZE_MAX)
 	{
-		const uint8_t c = name.p[i];
-		if (c < 0x20) return false;
-		if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
-			return false;
+		ui_reveal(&v->view, RT_SIDE_FILES, key);
+		t->reveal_key = 0;
 	}
-	return !reserved_device(name);
-}
-
-bool rt_tree_may_drop(dd_string item, bool item_folder, dd_string folder)
-{
-	if (item.len == 0) return false;
-	if (item_folder && is_under(item, folder, NULL)) return false;
-	return rt_path_compare(parent_of(item), folder) != 0;
+	rt_flow_invalidate(RT_INVALID_LISTS);
 }
 
 void rt_tree_free(void)

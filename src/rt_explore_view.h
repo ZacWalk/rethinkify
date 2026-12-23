@@ -56,6 +56,10 @@ typedef enum rt_explore_id
 	RT_EXPLORE_FOOTER_ROW,
 	RT_EXPLORE_FOOTER,
 	RT_EXPLORE_LEGEND,
+	RT_EXPLORE_LENS_PICKER,
+	RT_EXPLORE_OPTION_PICKER,
+	RT_EXPLORE_SPACE,
+	RT_EXPLORE_TIMELINE_ICON,
 } rt_explore_id;
 
 enum
@@ -73,6 +77,12 @@ typedef struct rt_explore_tl_record
 	uint8_t reserved[7];
 } rt_explore_tl_record;
 
+typedef struct rt_explore_choice
+{
+	uint32_t key;
+	dd_string title;
+} rt_explore_choice;
+
 // The Explore view's block: ui_view first, then each control's state and buffers.
 typedef struct rt_explore_view_block
 {
@@ -80,12 +90,18 @@ typedef struct rt_explore_view_block
 	ui_box_state column;
 	ui_box_state topbar;
 	ui_tabs_state lenses;
+	ui_dropdown_state lens_picker;
+	ui_dropdown_state option_picker;
+	rt_explore_choice lens_choices[5];
+	rt_explore_choice option_choices[5];
+	ui_spacer_state space;
 	ui_switch_state options;
 	ui_tabs_state colors;
 	ui_tabs_state changes_mode;
 	ui_tabs_state dep_scopes;
 	ui_button_state up;
 	ui_button_state timeline_btn;
+	ui_button_state timeline_icon;
 	ui_label_state briefing;
 	char briefing_text[RT_EXPLORE_TEXT_MAX];
 	ui_box_state body;

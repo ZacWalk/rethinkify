@@ -12,7 +12,9 @@
 
 #include "rt_app.h"
 #include "rt_flow.h"
+#include "rt_icons.h"
 #include "rt_menu.h"
+#include "rt_path.h"
 #include "rt_search.h"
 #include "rt_sidebar.h"
 
@@ -144,33 +146,127 @@ static uint8_t record_state(const rt_search_state* ss, uint64_t key, bool open)
 	return rt_sidebar_item_state(ss->cursor == key, ss->cursor == key, open);
 }
 
+static uint32_t search_mode_tab_id(rt_search_mode mode)
+{
+	switch (mode)
+	{
+	case RT_SEARCH_TEXT: return RT_SIDE_MODE_TEXT;
+	case RT_SEARCH_WORD: return RT_SIDE_MODE_WORD;
+	case RT_SEARCH_REFS: return RT_SIDE_MODE_REFS;
+	}
+	return RT_SIDE_MODE_TEXT;
+}
+
+void rt_searchview_show(dd_string query, rt_search_mode mode, bool focus_query)
+{
+	// Copy query onto the stack first: callers frequently pass a slice into an open document line.
+	uint8_t copy[RT_SIDE_QUERY_TEXT];
+	dd_string owned = {0};
+	if (query.len != 0)
+	{
+		const size_t len = query.len < sizeof copy ? query.len : sizeof copy;
+		memcpy(copy, query.p, len);
+		owned = dd_string_make(copy, len);
+	}
+	rt_flow_set_search(true);
+	if (owned.len != 0) (void)rt_search_run(owned, mode, true);
+	else (void)rt_search_set_mode(mode);
+	rt_sidebar_view* v = &rt_state()->sidebar.view;
+	if (focus_query && ui_view_shown(&v->view))
+	{
+		v->tabs.selected = RT_SIDE_TAB_SEARCH;
+		v->pages.shown = (uint32_t)RT_TAB_SEARCH;
+		v->search_mode.selected = search_mode_tab_id(rt_search_get_mode());
+		if (owned.len != 0)
+		{
+			shown_query_version = rt_state()->search.query_version;
+			(void)ui_set_text(&v->view, RT_SIDE_QUERY, owned);
+		}
+		ui_update(&v->view, RT_SIDE_PAGES);
+		(void)ui_focus(&v->view, RT_SIDE_QUERY);
+	}
+}
+
+static dd_string display_file_path(dd_arena* arena, dd_string path)
+{
+	const dd_string root = rt_flow_root();
+	if (root.len != 0 && path.len > root.len && rt_path_contains(root, path))
+	{
+		size_t skip = root.len;
+		if (!rt_path_is_separator(root.p[root.len - 1]) && skip < path.len && rt_path_is_separator(path.p[skip]))
+			++skip;
+		const size_t len = path.len - skip;
+		uint8_t* out = dd_arena_alloc_uninit(arena, len, 1);
+		if (out != NULL)
+		{
+			for (size_t i = 0; i < len; ++i)
+				out[i] = rt_path_is_separator(path.p[skip + i]) ? (uint8_t)'/' : path.p[skip + i];
+			return dd_string_make(out, len);
+		}
+	}
+	return path;
+}
+
 void rt_searchview_bind(void)
 {
 	rt_search_state* ss = &rt_state()->search;
 	rt_sidebar_view* v = &rt_state()->sidebar.view;
+	v->search_mode.selected = search_mode_tab_id(ss->mode);
 	if (shown_query_version != ss->query_version)
 	{
 		shown_query_version = ss->query_version;
 		(void)ui_set_text(&v->view, RT_SIDE_QUERY, ss->query);
 	}
 
-	// The count line: empty until a search has answered
-	ld_string_buf line = ld_string_buf_make(
-		dd_slice_u8_make((uint8_t*)v->search_count_text, sizeof v->search_count_text - 1));
-	if (ss->searched.len != 0)
-	{
-		ld_string_buf_add_u64(&line, rt_search_count());
-		ld_string_buf_add(&line,
-		                  rt_search_capped() ? dd_string_cstr(" results (limit reached)") : dd_string_cstr(" results"));
-	}
-	else ld_string_buf_add(&line, dd_string_cstr("Type to search the files"));
-	v->search_count_text[ld_string_buf_text(&line).len] = 0;
-
 	dd_arena* arena = reset_rows(ss);
 	size_t total = 0;
+	size_t file_count = 0;
 	size_t next = 0;
 	group g;
-	while (next_group(&next, &g)) total += 1 + g.count;
+	while (next_group(&next, &g))
+	{
+		total += 1 + g.count;
+		file_count += 1;
+	}
+
+	// The count line: reflects the active mode and result count.
+	ld_string_buf line = ld_string_buf_make(
+		dd_slice_u8_make((uint8_t*)v->search_count_text, sizeof v->search_count_text - 1));
+	if (ss->searched.len != 0 && ss->searched_mode == ss->mode && ss->searched.len == ss->query.len &&
+	    (ss->query.len == 0 || memcmp(ss->searched.p, ss->query.p, ss->query.len) == 0))
+	{
+		const size_t hits = rt_search_count();
+		const bool refs = ss->searched_mode == RT_SEARCH_REFS;
+		if (hits == 0)
+		{
+			ld_string_buf_add(&line, refs ? dd_string_cstr("No references found") : dd_string_cstr("No results"));
+		}
+		else
+		{
+			ld_string_buf_add_u64(&line, hits);
+			if (refs)
+				ld_string_buf_add(&line, hits == 1 ? dd_string_cstr(" reference") : dd_string_cstr(" references"));
+			else ld_string_buf_add(&line, hits == 1 ? dd_string_cstr(" result") : dd_string_cstr(" results"));
+			if (file_count != 0)
+			{
+				ld_string_buf_add(&line, dd_string_cstr(" in "));
+				ld_string_buf_add_u64(&line, file_count);
+				ld_string_buf_add(&line, file_count == 1 ? dd_string_cstr(" file") : dd_string_cstr(" files"));
+			}
+			if (rt_search_capped()) ld_string_buf_add(&line, dd_string_cstr(" (limit reached)"));
+		}
+	}
+	else if (ss->query.len != 0)
+	{
+		ld_string_buf_add(&line, dd_string_cstr("Searching..."));
+	}
+	else
+	{
+		ld_string_buf_add(&line, ss->mode == RT_SEARCH_REFS ? dd_string_cstr("Type a symbol to find references")
+		                                                    : dd_string_cstr("Type to search the files"));
+	}
+	v->search_count_text[ld_string_buf_text(&line).len] = 0;
+
 	rt_side_record* records = total == 0 ? NULL
 	                                     : dd_arena_array(arena, total, sizeof *records, _Alignof(rt_side_record));
 	if (total != 0 && records == NULL) return;
@@ -181,12 +277,11 @@ void rt_searchview_bind(void)
 		rt_side_record* header = &records[n++];
 		memset(header, 0, sizeof *header);
 		header->key = group_key(g.file);
-		ld_string_buf b = ld_string_buf_make(dd_arena_bytes(arena, rt_search_file_path(g.file).len + 32));
-		ld_string_buf_add(&b, rt_search_file_path(g.file));
-		ld_string_buf_add(&b, dd_string_cstr(" ("));
-		ld_string_buf_add_u64(&b, g.count);
-		ld_string_buf_add(&b, dd_string_cstr(")"));
-		header->title = ld_string_buf_text(&b);
+		header->title = display_file_path(arena, rt_search_file_path(g.file));
+		ld_string_buf cb = ld_string_buf_make(dd_arena_bytes(arena, 24));
+		ld_string_buf_add_u64(&cb, g.count);
+		header->badge = ld_string_buf_text(&cb);
+		header->icon = RT_ICON_DOCUMENT;
 		header->has_children = true;
 		header->state = record_state(ss, header->key, group_expanded(ss, g.file));
 		for (size_t h = g.first; h < g.first + g.count; ++h)
@@ -206,7 +301,7 @@ void rt_searchview_bind(void)
 			r->title = ld_string_buf_text(&t);
 		}
 	}
-	(void)rt_sidebar_bind(RT_SIDE_RESULTS, records, n, RT_SIDE_FIELDS_TREE, NULL);
+	(void)rt_sidebar_bind(RT_SIDE_RESULTS, records, n, NULL);
 }
 
 // Opens a hit at its match, as C++ opens a result: the file at the line, with the match selected.

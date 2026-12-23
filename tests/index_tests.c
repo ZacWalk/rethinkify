@@ -86,10 +86,24 @@ static void should_keep_symbols_from_two_files_apart(rt_test_run* run)
 	rt_block_free(only_b);
 }
 
+static void check_workspace_symbol(rt_test_run* run, const char* name, const char* scope)
+{
+	dd_test* t = rt_test_of(run);
+	DD_EXPECT_OK(t, rt_quick_query(RT_PREFIX_WORKSPACE_SYMBOL, dd_string_cstr(name), (dd_string){0}, 1));
+	size_t count = 0;
+	const rt_quick_row* rows = rt_quick_rows(&count);
+	if (scope == NULL) DD_EXPECT_EQ_U64(t, 0, count);
+	else if (DD_EXPECT_EQ_U64(t, 1, count))
+	{
+		const dd_string description = rt_quick_text(rows[0].description);
+		DD_EXPECT(t, description.len > strlen(scope) && memcmp(description.p, scope, strlen(scope)) == 0);
+	}
+}
+
 static void should_replace_a_file_when_it_is_reparsed(rt_test_run* run)
 {
 	rt_source file;
-	if (!write_source(run, "a.cpp", "void first() {}", &file)) return;
+	if (!write_source(run, "a.cpp", "namespace api { struct Client { void first() {} }; }", &file)) return;
 	const dd_block* frozen = build(run, &file, 1, NULL);
 	if (frozen == NULL) return;
 
@@ -107,9 +121,10 @@ static void should_replace_a_file_when_it_is_reparsed(rt_test_run* run)
 
 	(void)rt_test_expect_equal_size(run, 1, app_count(run, "first"), dd_string_cstr("the frozen declaration is found"));
 	(void)rt_test_expect_equal_size(run, 1, rt_index_frozen_count(), dd_string_cstr("one frozen file"));
+	check_workspace_symbol(run, "first", "api::Client");
 
 	// The document is edited: its overlay replaces the file's declarations, and the frozen ones are no longer found.
-	const dd_string text = dd_string_cstr("void second() {}");
+	const dd_string text = dd_string_cstr("namespace api { struct Server { void second() {} }; }");
 	rt_index_worker worker;
 	memset(&worker, 0, sizeof worker);
 	const dd_block* overlay = NULL;
@@ -118,12 +133,26 @@ static void should_replace_a_file_when_it_is_reparsed(rt_test_run* run)
 	if (rt_test_expect_true(run, built == DD_OK && overlay != NULL, dd_string_cstr("the overlay is built")))
 	{
 		rt_state()->symbols.symbols = overlay;
+		check_workspace_symbol(run, "second", "api::Server");
+		check_workspace_symbol(run, "first", NULL);
 		(void)rt_test_expect_equal_size(run, 0, app_count(run, "first"), dd_string_cstr("the old symbols are gone"));
 		(void)rt_test_expect_equal_size(run, 1, app_count(run, "second"), dd_string_cstr("the new symbol is found"));
 		(void)rt_test_expect_equal_size(run, 1, rt_index_file_count(), dd_string_cstr("and nothing is counted twice"));
 		rt_state()->symbols.symbols = NULL;
 		rt_block_free(overlay);
 	}
+
+	const dd_string empty = {0};
+	overlay = NULL;
+	if (DD_EXPECT_OK(rt_test_of(run), rt_index_overlay_block((rt_source_view){&file, 1}, &empty, &worker, &overlay)))
+	{
+		rt_state()->symbols.symbols = overlay;
+		check_workspace_symbol(run, "first", NULL);
+		rt_state()->symbols.symbols = NULL;
+		rt_block_free(overlay);
+	}
+	rt_index_worker_free(&worker);
+	rt_quick_free();
 
 	// The document is closed and nothing was indexed: the app has no declarations at all.
 	state->input = saved;

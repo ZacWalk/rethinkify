@@ -224,6 +224,75 @@ dd_status rt_git_files_arguments(const dd_string repo, dd_arena* arena, dd_slice
 	return finish_args(&a, args);
 }
 
+static dd_status rt_git_timeline_arguments(const dd_string repo, const uint32_t limit, dd_arena* arena,
+                                           dd_slice_string* args)
+{
+	arglist a = {arena, NULL, 0, 0, DD_OK};
+	read_only_prefix(&a, repo);
+	arg_lit(&a, "log");
+	arg_lit(&a, "--no-show-signature");
+	arg_lit(&a, "--no-notes");
+	arg_lit(&a, "--no-color");
+	arg_lit(&a, "--no-patch");
+	arg_lit(&a, "--format=%H%x00%ct%x00%an%x00%s");
+	char max[32];
+	snprintf(max, sizeof max, "--max-count=%" PRIu32, limit + 1);
+	arg_copy(&a, dd_string_cstr(max));
+	arg_lit(&a, "--");
+	return finish_args(&a, args);
+}
+
+static bool object_id(const dd_string hash)
+{
+	if (hash.len != 40 && hash.len != 64) return false;
+	for (size_t i = 0; i < hash.len; ++i)
+	{
+		const uint8_t c = hash.p[i];
+		if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return false;
+	}
+	return true;
+}
+
+static bool git_relative_path(const dd_string path)
+{
+	if (!rt_path_is_usable(path) || memchr(path.p, '\\', path.len) != NULL) return false;
+	if (path.len >= 2 && path.p[1] == ':') return false;
+	size_t start = 0;
+	for (size_t i = 0; i <= path.len; ++i)
+	{
+		if (i != path.len && path.p[i] != '/') continue;
+		const size_t len = i - start;
+		if (len == 0 || (path.p[start] == '.' && (len == 1 || (len == 2 && path.p[start + 1] == '.')))) return false;
+		start = i + 1;
+	}
+	return true;
+}
+
+static dd_status rt_git_changes_arguments(const dd_string repo, const dd_string hash, const dd_string path,
+                                          const dd_string old_path, dd_arena* arena, dd_slice_string* args)
+{
+	if (!object_id(hash)) return DD_INVALID_ARGUMENT;
+	arglist a = {arena, NULL, 0, 0, DD_OK};
+	read_only_prefix(&a, repo);
+	arg_lit(&a, "--literal-pathspecs");
+	arg_lit(&a, "show");
+	arg_lit(&a, "--format=");
+	arg_lit(&a, "--no-show-signature");
+	arg_lit(&a, "--no-notes");
+	arg_lit(&a, "--root");
+	arg_lit(&a, "--diff-merges=first-parent");
+	arg_lit(&a, "--no-ext-diff");
+	arg_lit(&a, "--no-textconv");
+	arg_lit(&a, "--no-color");
+	arg_lit(&a, "--find-renames");
+	arg_lit(&a, path.len == 0 ? "--name-status" : "--patch");
+	arg_copy(&a, hash);
+	arg_lit(&a, "--");
+	if (old_path.len != 0) arg_copy(&a, old_path);
+	if (path.len != 0) arg_copy(&a, path);
+	return finish_args(&a, args);
+}
+
 // ---- The executable ---------------------------------------------------------------------------------------------------------
 
 static void ensure_text(rt_git_state* g)
@@ -1150,6 +1219,318 @@ const rt_git_burst* rt_git_bursts(const dd_block* histories, const rt_git_repo_i
 const rt_git_couple* rt_git_couples(const dd_block* histories, const rt_git_repo_info* repo, size_t* count)
 {
 	return dd_block_array(histories, repo->couples, sizeof(rt_git_couple), _Alignof(rt_git_couple), count);
+}
+
+// ---- History browser ------------------------------------------------------------------------------------------------
+
+enum
+{
+	RT_GIT_BROWSER_MAGIC = 0x42544752, // RGTB
+	RT_GIT_READ_TIMEOUT = 30000,
+	RT_GIT_PATCH_MAX = 8 * 1024 * 1024
+};
+
+typedef struct browser_block
+{
+	dd_block block;
+	dd_span entries;
+	dd_span files;
+	dd_ref patch;
+	uint32_t more;
+} browser_block;
+
+typedef struct browser_entry
+{
+	const rt_git_source* source;
+	dd_string hash;
+	dd_string author;
+	dd_string subject;
+	int64_t timestamp;
+} browser_entry;
+
+typedef struct browser_file
+{
+	dd_string path;
+	dd_string old_path;
+	char status;
+} browser_file;
+
+typedef struct browser_read
+{
+	const rt_git_reader* reader;
+	dd_arena arena; // separate from the process scratch, which the runner restores
+	dd_status status;
+	const rt_git_source* source;
+	browser_entry* entries;
+	size_t entry_count;
+	size_t entry_cap;
+	bool more;
+	browser_file* files;
+	size_t file_count;
+	size_t file_cap;
+	dd_memory_file patch;
+} browser_read;
+
+static void layout_browser(dd_packer* p, const void* draft)
+{
+	const browser_read* d = draft;
+	const dd_ref head = dd_pack_space(p, sizeof(browser_block), _Alignof(browser_block));
+	const dd_span entries = dd_pack_array(p, d->entry_count, sizeof(rt_git_entry), _Alignof(rt_git_entry));
+	const dd_span files = dd_pack_array(p, d->file_count, sizeof(rt_git_file), _Alignof(rt_git_file));
+	const dd_ref patch = dd_pack_string(p, ld_string_make(d->patch.p, d->patch.len));
+	browser_block* hdr = dd_packer_at(p, head);
+	if (hdr != NULL)
+	{
+		hdr->entries = entries;
+		hdr->files = files;
+		hdr->patch = patch;
+		hdr->more = d->more ? 1u : 0u;
+	}
+	rt_git_entry* rows = dd_packer_records(p, entries);
+	for (size_t i = 0; i < d->entry_count; ++i)
+	{
+		const browser_entry* e = &d->entries[i];
+		rt_git_entry row;
+		row.name = dd_pack_string(p, e->source->name);
+		row.repo = dd_pack_string(p, e->source->path);
+		row.hash = dd_pack_string(p, e->hash);
+		row.author = dd_pack_string(p, e->author);
+		row.subject = dd_pack_string(p, e->subject);
+		row.timestamp = e->timestamp;
+		if (rows != NULL) rows[i] = row;
+	}
+	rt_git_file* items = dd_packer_records(p, files);
+	for (size_t i = 0; i < d->file_count; ++i)
+	{
+		rt_git_file item = {0};
+		item.path = dd_pack_string(p, d->files[i].path);
+		item.old_path = dd_pack_string(p, d->files[i].old_path);
+		item.status = d->files[i].status;
+		if (items != NULL) items[i] = item;
+	}
+}
+
+const rt_git_entry* rt_git_entries(const dd_block* result, size_t* count)
+{
+	const browser_block* b = (const browser_block*)result;
+	*count = 0;
+	if (b == NULL || result->magic != RT_GIT_BROWSER_MAGIC) return NULL;
+	return dd_block_array(result, b->entries, sizeof(rt_git_entry), _Alignof(rt_git_entry), count);
+}
+
+bool rt_git_more(const dd_block* result)
+{
+	return result != NULL && result->magic == RT_GIT_BROWSER_MAGIC && ((const browser_block*)result)->more != 0;
+}
+
+const rt_git_file* rt_git_files(const dd_block* result, size_t* count)
+{
+	const browser_block* b = (const browser_block*)result;
+	*count = 0;
+	if (b == NULL || result->magic != RT_GIT_BROWSER_MAGIC) return NULL;
+	return dd_block_array(result, b->files, sizeof(rt_git_file), _Alignof(rt_git_file), count);
+}
+
+dd_string rt_git_patch_text(const dd_block* result)
+{
+	if (result == NULL || result->magic != RT_GIT_BROWSER_MAGIC) return ld_string_make(NULL, 0);
+	return dd_block_string(result, ((const browser_block*)result)->patch);
+}
+
+static bool browser_stopped(browser_read* d)
+{
+	if (d->status == DD_OK && d->reader->cancelled != NULL && d->reader->cancelled(d->reader->ctx))
+		d->status = DD_CANCELLED;
+	return d->status != DD_OK;
+}
+
+static dd_status browser_finish(browser_read* d, const dd_block** out)
+{
+	if (!browser_stopped(d))
+	{
+		*out = rt_pack(layout_browser, d, RT_GIT_BROWSER_MAGIC, RT_GIT_LAYOUT);
+		if (*out == NULL) d->status = DD_NO_MEMORY;
+	}
+	dd_arena_free(&d->arena);
+	return d->status;
+}
+
+static dd_status browser_run(browser_read* d, const dd_string repo, const dd_slice_string args,
+                             void (*on_line)(void*, dd_string), dd_arena* scratch)
+{
+	if (browser_stopped(d)) return d->status;
+	if (d->reader->git.len == 0) return DD_NOT_FOUND;
+	if (!rt_path_is_usable(repo)) return DD_INVALID_ARGUMENT;
+	const rt_proc_request request = {.program = d->reader->git,
+	                                 .args = ld_view_string_make(args.p, args.len),
+	                                 .folder = repo,
+	                                 .on_line = on_line,
+	                                 .ctx = d,
+	                                 .timeout_ms = RT_GIT_READ_TIMEOUT};
+	const rt_seams* seams = rt_seams_get();
+	int32_t code = -1;
+	dd_error error = {0};
+	const dd_status status = seams->run_process(seams->ctx, &request, scratch, &code, &error);
+	if (browser_stopped(d)) return d->status;
+	if (status != DD_OK) return status;
+	return code == 0 ? DD_OK : DD_IO;
+}
+
+static bool is_nul(const uint8_t c)
+{
+	return c == 0;
+}
+
+static void timeline_line(void* ctx, const dd_string line)
+{
+	browser_read* d = ctx;
+	if (browser_stopped(d)) return;
+	// NUL, not tab: both the author and subject can contain tabs.
+	const size_t h = find_byte(line, 0, is_nul);
+	const size_t t = find_byte(line, h + 1, is_nul);
+	const size_t a = find_byte(line, t + 1, is_nul);
+	if (a == line.len || !object_id(ld_string_make(line.p, h))) return;
+	uint64_t stamp = 0;
+	if (!parse_size(ld_string_make(line.p + h + 1, t - h - 1), &stamp) || stamp > INT64_MAX) return;
+	void* array = d->entries;
+	d->status = grow(&d->arena, &array, d->entry_count, &d->entry_cap, sizeof(browser_entry), _Alignof(browser_entry));
+	if (d->status != DD_OK) return;
+	d->entries = array;
+	const dd_string copy = dd_arena_string(&d->arena, line);
+	if (copy.p == NULL)
+	{
+		d->status = DD_NO_MEMORY;
+		return;
+	}
+	browser_entry* e = &d->entries[d->entry_count++];
+	e->source = d->source;
+	e->hash = ld_string_make(copy.p, h);
+	e->timestamp = (int64_t)stamp;
+	e->author = ld_string_make(copy.p + t + 1, a - t - 1);
+	e->subject = ld_string_make(copy.p + a + 1, copy.len - a - 1);
+}
+
+static int32_t cmp_browser_entry(const void* a, const void* b, void* ctx)
+{
+	(void)ctx;
+	const browser_entry* x = a;
+	const browser_entry* y = b;
+	return x->timestamp > y->timestamp ? -1 : x->timestamp < y->timestamp ? 1 : 0;
+}
+
+dd_status rt_git_timeline(const rt_git_reader* reader, const rt_git_source* repos, const size_t count,
+                          const uint32_t limit, const dd_block** out)
+{
+	*out = NULL;
+	if (limit == 0 || limit >= INT32_MAX || (count != 0 && repos == NULL)) return DD_INVALID_ARGUMENT;
+	browser_read d = {.reader = reader};
+	dd_arena_init_growable(&d.arena, rt_alloc(), RT_GIT_CHUNK);
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, rt_alloc(), RT_GIT_CHUNK);
+	size_t succeeded = 0;
+	dd_status last_error = DD_OK;
+	for (size_t i = 0; i < count && !browser_stopped(&d); ++i)
+	{
+		d.source = &repos[i];
+		const size_t before = d.entry_count;
+		dd_slice_string args;
+		d.status = rt_git_timeline_arguments(repos[i].path, limit, &scratch, &args);
+		if (d.status != DD_OK) break;
+		const dd_status status = browser_run(&d, repos[i].path, args, timeline_line, &scratch);
+		if (status == DD_OK) ++succeeded;
+		else
+		{
+			// An unborn HEAD or unavailable checkout must not hide the other repositories.
+			d.entry_count = before;
+			last_error = status;
+			if (status == DD_NO_MEMORY || status == DD_CANCELLED) d.status = status;
+		}
+	}
+	if (succeeded == 0 && d.status == DD_OK) d.status = last_error;
+	if (!browser_stopped(&d) && d.entry_count > 1)
+	{
+		// Stable for equal timestamps: workspace order, then Git's order within each repository.
+		uint8_t* tmp = dd_arena_array(&scratch, d.entry_count, sizeof(browser_entry), _Alignof(browser_entry));
+		if (tmp == NULL) d.status = DD_NO_MEMORY;
+		else sort_records((uint8_t*)d.entries, d.entry_count, sizeof(browser_entry), cmp_browser_entry, NULL, tmp);
+		d.more = d.entry_count > limit;
+		if (d.more) d.entry_count = limit;
+	}
+	dd_arena_free(&scratch);
+	return browser_finish(&d, out);
+}
+
+static void changed_file_line(void* ctx, const dd_string line)
+{
+	browser_read* d = ctx;
+	if (browser_stopped(d) || line.len < 3) return;
+	const size_t first = find_byte(line, 0, is_tab);
+	if (first == line.len || first == 0) return;
+	browser_file file = {.status = (char)line.p[0]};
+	size_t start = first + 1;
+	if (file.status == 'R' || file.status == 'C')
+	{
+		const size_t second = find_byte(line, start, is_tab);
+		if (second == line.len) return;
+		d->status = rt_status_unquote(ld_string_make(line.p + start, second - start), &d->arena, &file.old_path);
+		if (d->status != DD_OK || !git_relative_path(file.old_path)) return;
+		start = second + 1;
+	}
+	else if (first != 1 || strchr("ADMT", file.status) == NULL) return;
+	d->status = rt_status_unquote(ld_string_make(line.p + start, line.len - start), &d->arena, &file.path);
+	if (d->status != DD_OK || !git_relative_path(file.path)) return;
+	void* array = d->files;
+	d->status = grow(&d->arena, &array, d->file_count, &d->file_cap, sizeof(browser_file), _Alignof(browser_file));
+	if (d->status != DD_OK) return;
+	d->files = array;
+	d->files[d->file_count++] = file;
+}
+
+static void patch_line(void* ctx, const dd_string line)
+{
+	browser_read* d = ctx;
+	if (browser_stopped(d)) return;
+	if (line.len >= RT_GIT_PATCH_MAX - d->patch.len)
+	{
+		d->status = DD_LIMIT;
+		return;
+	}
+	d->status = dd_memory_file_reserve(&d->patch, d->patch.len + line.len + 1);
+	if (d->status != DD_OK) return;
+	if (line.len != 0) memcpy(d->patch.p + d->patch.len, line.p, line.len);
+	d->patch.len += line.len;
+	d->patch.p[d->patch.len++] = '\n';
+}
+
+static dd_status read_changes(const rt_git_reader* reader, const dd_string repo, const dd_string hash,
+                              const dd_string path, const dd_string old_path, const dd_block** out)
+{
+	*out = NULL;
+	browser_read d = {.reader = reader};
+	dd_arena_init_growable(&d.arena, rt_alloc(), RT_GIT_CHUNK);
+	dd_memory_file_growable(&d.patch, &d.arena);
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, rt_alloc(), RT_GIT_CHUNK);
+	dd_slice_string args;
+	d.status = rt_git_changes_arguments(repo, hash, path, old_path, &scratch, &args);
+	if (d.status == DD_OK)
+		d.status = browser_run(&d, repo, args, path.len == 0 ? changed_file_line : patch_line, &scratch);
+	dd_arena_free(&scratch);
+	return browser_finish(&d, out);
+}
+
+dd_status rt_git_changed_files(const rt_git_reader* reader, const dd_string repo, const dd_string hash,
+                               const dd_block** out)
+{
+	return read_changes(reader, repo, hash, (dd_string){0}, (dd_string){0}, out);
+}
+
+dd_status rt_git_patch(const rt_git_reader* reader, const dd_string repo, const dd_string hash, const dd_string path,
+                       const dd_string old_path, const dd_block** out)
+{
+	*out = NULL;
+	if (!git_relative_path(path) || (old_path.len != 0 && !git_relative_path(old_path))) return DD_INVALID_ARGUMENT;
+	return read_changes(reader, repo, hash, path, old_path, out);
 }
 
 // ---- The job: one git log run per repository, parsed into one histories block ----------------------------------------

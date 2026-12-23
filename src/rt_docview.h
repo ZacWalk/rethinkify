@@ -16,6 +16,7 @@
 #include "rt_csv.h"
 
 #include "libdesktop/text/buffer.h"
+#include "libdesktop/text/syntax.h"
 #include "libdesktop/ui.h"
 
 #include <stdbool.h>
@@ -23,6 +24,9 @@
 #include <stdint.h>
 
 typedef struct rt_doc rt_doc;
+
+// Syntax of the source editor, including implementation headers not known to the generic extension lookup.
+txt_language rt_docview_syntax(dd_string path);
 
 // A gutter mark: a line the review changed or found something on. kind is 0 for a changed line, 1 for a finding.
 typedef struct rt_mark
@@ -155,6 +159,9 @@ bool rt_docview_delete(void);
 // The name under the caret of the active document, for references and definitions. The name lies in the document's buffer and
 // is valid until the document changes. False when no name is under the caret.
 bool rt_docview_name_at_caret(dd_string* name);
+
+// The active document's single-line selection, or the word under the caret if nothing is selected. View into the buffer.
+bool rt_docview_search_term(dd_string* term);
 
 // The identifier under the caret of buffer, as a view into its line: the run of letters, digits and underscores that the caret
 // is in or at the end of. False when there is none.

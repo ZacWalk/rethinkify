@@ -674,6 +674,41 @@ static void should_answer_alike_from_the_index_tables_and_a_query_build(rt_test_
 	fixture_end(&fx);
 }
 
+static void should_link_only_unique_same_language_definitions(rt_test_run* run)
+{
+	fixture fx;
+	fixture_begin(&fx, run);
+	const uint32_t source = fixture_add(&fx, "use.py", "send(Packet())\nlog()\n");
+	const uint32_t model = fixture_add(&fx, "model.py", "class Packet:\n    pass\ndef send(p):\n    pass\ndef log():\n    pass\n");
+	(void)fixture_add(&fx, "other.py", "def log():\n    pass\n");
+	(void)fixture_add(&fx, "other.rs", "fn send() {}\nstruct Foreign;\n");
+	fixture_index(&fx);
+	if (!fx.failed)
+	{
+		const dd_string path = fx.sources[source].path;
+		rt_resolution res = {0};
+		if (rt_test_expect_true(run, rt_resolve_indexed_link(&fx.env, path, 0, 0, dd_string_cstr("send"), &res),
+		                        dd_string_cstr("a Rust namesake does not hide a Python function")))
+			expect_text(run, "model.py:2 ", lead(&fx, &res), "the call leads to its definition");
+		if (rt_test_expect_true(run, rt_resolve_indexed_link(&fx.env, path, 0, 5, dd_string_cstr("Packet"), &res),
+		                        dd_string_cstr("the type is a link")))
+			expect_text(run, "model.py:0 ", lead(&fx, &res), "the constructor leads to the class");
+		(void)rt_test_expect_true(run, !rt_resolve_indexed_link(&fx.env, path, 1, 0, dd_string_cstr("log"), &res),
+		                          dd_string_cstr("ambiguous definitions are left for F12"));
+		(void)rt_test_expect_true(run, !rt_resolve_indexed_link(&fx.env, path, 2, 0, dd_string_cstr("Foreign"), &res),
+		                          dd_string_cstr("another language alone is not a match"));
+		(void)rt_test_expect_true(run, !rt_resolve_indexed_link(&fx.env, fx.sources[model].path, 0, 6,
+		                                                        dd_string_cstr("Packet"), &res),
+		                          dd_string_cstr("the definition is not a link to itself"));
+	}
+	fixture_end(&fx);
+}
+
+static void should_link_only_unique_same_language_definitions_case(dd_test* t)
+{
+	rt_test_case(t, should_link_only_unique_same_language_definitions);
+}
+
 static void should_read_the_qualifier_before_a_name_case(dd_test* t)
 {
 	rt_test_case(t, should_read_the_qualifier_before_a_name);
@@ -716,6 +751,7 @@ static void should_answer_alike_from_the_index_tables_and_a_query_build_case(dd_
 
 static const dd_test_case resolve_cases[] = {
 	{"should_read_the_qualifier_before_a_name", should_read_the_qualifier_before_a_name_case},
+	{"should_link_only_unique_same_language_definitions", should_link_only_unique_same_language_definitions_case},
 	{"should_resolve_locals_and_parameters", should_resolve_locals_and_parameters_case},
 	{"should_resolve_members_through_their_types", should_resolve_members_through_their_types_case},
 	{"should_resolve_types_where_they_are_written", should_resolve_types_where_they_are_written_case},

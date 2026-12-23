@@ -375,6 +375,30 @@ rt_symbol_view rt_index_in_file(const uint32_t file)
 	return rt_index_in_file_in(frozen, file);
 }
 
+dd_status rt_index_workspace_symbols(dd_arena* scratch, rt_symbol_view** groups, size_t* count, size_t* total)
+{
+	const dd_block* frozen = frozen_block();
+	const rt_u32_view overlay = rt_index_overlay_file_ids();
+	const size_t files = rt_index_file_count_in(frozen);
+	*count = 0;
+	*total = 0;
+	*groups = NULL;
+	if (files + overlay.len == 0) return DD_OK;
+	*groups = dd_arena_array(scratch, files + overlay.len, sizeof(rt_symbol_view), _Alignof(rt_symbol_view));
+	if (*groups == NULL) return DD_NO_MEMORY;
+	for (size_t i = 0; i < files + overlay.len; ++i)
+	{
+		const uint32_t file = i < files ? (uint32_t)i : overlay.p[i - files];
+		uint32_t disk_id;
+		if (i >= files && rt_index_find_file_in(frozen, rt_index_file_path(file), &disk_id)) continue;
+		const rt_symbol_view view = rt_index_in_file(file);
+		if (view.len == 0) continue;
+		(*groups)[(*count)++] = view;
+		*total += view.len;
+	}
+	return DD_OK;
+}
+
 rt_include_view rt_index_includes(const uint32_t file)
 {
 	if ((file & RT_INDEX_OVERLAY_BIT) != 0) return rt_index_includes_in(overlay_block(), file);

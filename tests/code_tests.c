@@ -178,8 +178,10 @@ static void should_name_each_files_language(rt_test_run* run)
 	                          dd_string_cstr("a Python file"));
 	rt_test_expect_equal_size(run, RT_LANG_NONE, rt_code_language_of(dd_string_cstr("docs/design.md")),
 	                          dd_string_cstr("a document is read as no language"));
-	rt_test_expect_equal_size(run, RT_LANG_NONE, rt_code_language_of(dd_string_cstr("src/x.tpp")),
-	                          dd_string_cstr("a .tpp is not read as C/C++ by the language rules"));
+	rt_test_expect_equal_size(run, RT_LANG_CPP, rt_code_language_of(dd_string_cstr("src/x.tpp")),
+	                          dd_string_cstr("template bodies are indexed with their headers"));
+	rt_test_expect_equal_size(run, RT_LANG_CPP, rt_code_language_of(dd_string_cstr("src/x.IPP")),
+	                          dd_string_cstr("inline implementation files are C++"));
 	rt_test_expect_equal_string(run, dd_string_cstr("C/C++"), rt_code_language_name(RT_LANG_CPP),
 	                            dd_string_cstr("its name"));
 }

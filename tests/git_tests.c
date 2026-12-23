@@ -13,6 +13,7 @@
 #include "rt_test_support.h"
 
 #include "rt_code.h"
+#include "rt_seams.h"
 
 #include <string.h>
 
@@ -175,6 +176,152 @@ static void should_read_a_git_log_into_a_history(rt_test_run* run)
 	rt_block_free(histories);
 }
 
+typedef struct browser_fake
+{
+	rt_test_run* run;
+	size_t calls;
+	bool cancel;
+} browser_fake;
+
+static bool has_arg(const rt_proc_request* request, const char* text)
+{
+	for (size_t i = 0; i < request->args.len; ++i)
+		if (dd_string_eq(request->args.p[i], dd_string_cstr(text))) return true;
+	return false;
+}
+
+static bool read_cancelled(void* ctx)
+{
+	const browser_fake* fake = ctx;
+	return fake->cancel;
+}
+
+static dd_status browser_process(void* ctx, const rt_proc_request* request, dd_arena* scratch, int32_t* code,
+                                 dd_error* error)
+{
+	(void)scratch;
+	(void)error;
+	browser_fake* fake = ctx;
+	++fake->calls;
+	*code = 0;
+	rt_test_expect_true(fake->run, has_arg(request, "--no-optional-locks") && has_arg(request, "core.fsmonitor=false"),
+	                    dd_string_cstr("History uses the read-only prefix"));
+	if (has_arg(request, "log"))
+	{
+		rt_test_expect_true(fake->run, !has_arg(request, "--no-merges") && has_arg(request, "--max-count=3"),
+		                    dd_string_cstr("includes merges and reads one extra for paging"));
+		static const dd_string first = DD_STR("0123456789abcdef0123456789abcdef01234567\0" "30\0Ann\0one\tcommit");
+		static const dd_string second = DD_STR("1111111111111111111111111111111111111111\0" "20\0Ben\0merge");
+		static const dd_string third = DD_STR("2222222222222222222222222222222222222222\0" "10\0Ann\0root");
+		if (dd_string_eq(request->folder, dd_string_cstr("repo-a")))
+		{
+			request->on_line(request->ctx, first);
+			request->on_line(request->ctx, third);
+		}
+		else request->on_line(request->ctx, second);
+		return DD_OK;
+	}
+	rt_test_expect_true(fake->run, has_arg(request, "show") && has_arg(request, "--root") &&
+	                                  has_arg(request, "--diff-merges=first-parent") && has_arg(request, "--no-ext-diff") &&
+	                                  has_arg(request, "--no-textconv") && has_arg(request, "--literal-pathspecs"),
+	                    dd_string_cstr("compares root and merge commits without helpers or pathspec expansion"));
+	if (has_arg(request, "--name-status"))
+	{
+		request->on_line(request->ctx, dd_string_cstr("R098\t\"old\\tfile\"\t-*.c"));
+		request->on_line(request->ctx, dd_string_cstr("D\tsrc/deleted.c"));
+		request->on_line(request->ctx, dd_string_cstr("A\t../outside"));
+	}
+	else
+	{
+		const dd_view_string args = request->args;
+		rt_test_expect_true(fake->run, has_arg(request, "--patch") && args.len >= 3 &&
+		                                  dd_string_eq(args.p[args.len - 3], dd_string_cstr("--")) &&
+		                                  dd_string_eq(args.p[args.len - 2], dd_string_cstr("old\tfile")) &&
+		                                  dd_string_eq(args.p[args.len - 1], dd_string_cstr("-*.c")),
+		                    dd_string_cstr("both literal rename paths follow the option terminator"));
+		request->on_line(request->ctx, dd_string_cstr("-old"));
+		request->on_line(request->ctx, dd_string_cstr("+new"));
+	}
+	return DD_OK;
+}
+
+static void should_merge_repository_timelines(rt_test_run* run)
+{
+	browser_fake fake = {.run = run};
+	const rt_seams saved = *rt_seams_get();
+	rt_seams seams = saved;
+	seams.ctx = &fake;
+	seams.run_process = browser_process;
+	rt_seams_set(&seams);
+	const rt_git_reader reader = {DD_STR("git"), read_cancelled, &fake};
+	const rt_git_source repos[] = {{DD_STR("A"), DD_STR("repo-a")}, {DD_STR("B"), DD_STR("repo-b")}};
+	const dd_block* result = NULL;
+	rt_test_expect_true(run, rt_git_timeline(&reader, repos, 2, 2, &result) == DD_OK && rt_git_more(result),
+	                    dd_string_cstr("merged prefix has another page"));
+	size_t count = 0;
+	const rt_git_entry* rows = rt_git_entries(result, &count);
+	if (rt_test_expect_equal_size(run, 2, count, dd_string_cstr("limit applies across repositories")))
+	{
+		rt_test_expect_equal_string(run, dd_string_cstr("one\tcommit"), dd_block_string(result, rows[0].subject),
+		                            dd_string_cstr("subject retains tabs"));
+		rt_test_expect_equal_size(run, 40, rows[0].hash.len, dd_string_cstr("full hash for the next read"));
+		rt_test_expect_equal_i64(run, 20, rows[1].timestamp, dd_string_cstr("second repository interleaved by time"));
+		rt_test_expect_equal_string(run, dd_string_cstr("repo-b"), dd_block_string(result, rows[1].repo),
+		                            dd_string_cstr("repository path accompanies the commit"));
+		rt_test_expect_equal_string(run, dd_string_cstr("Ben"), dd_block_string(result, rows[1].author),
+		                            dd_string_cstr("commit author"));
+	}
+	rt_block_free(result);
+	fake.cancel = true;
+	rt_test_expect_true(run, rt_git_timeline(&reader, repos, 2, 2, &result) == DD_CANCELLED && result == NULL &&
+	                            fake.calls == 2, dd_string_cstr("superseded read starts no process"));
+	rt_seams_set(&saved);
+}
+
+static void should_read_literal_commit_changes(rt_test_run* run)
+{
+	browser_fake fake = {.run = run};
+	const rt_seams saved = *rt_seams_get();
+	rt_seams seams = saved;
+	seams.ctx = &fake;
+	seams.run_process = browser_process;
+	rt_seams_set(&seams);
+	const rt_git_reader reader = {DD_STR("git"), NULL, NULL};
+	const dd_string repo = DD_STR("repo-a");
+	const dd_string hash = DD_STR("0123456789abcdef0123456789abcdef01234567");
+	const dd_block* result = NULL;
+	rt_test_expect_true(run, rt_git_changed_files(&reader, repo, hash, &result) == DD_OK, dd_string_cstr("files read"));
+	size_t count = 0;
+	const rt_git_file* files = rt_git_files(result, &count);
+	if (rt_test_expect_equal_size(run, 2, count, dd_string_cstr("unsafe paths excluded")))
+	{
+		rt_test_expect_true(run, files[0].status == 'R' && files[1].status == 'D', dd_string_cstr("rename and deletion"));
+		const dd_block* patch = NULL;
+		rt_test_expect_true(run, rt_git_patch(&reader, repo, hash, dd_block_string(result, files[0].path),
+		                                      dd_block_string(result, files[0].old_path), &patch) == DD_OK,
+		                    dd_string_cstr("selected file diff read"));
+		rt_test_expect_equal_string(run, dd_string_cstr("-old\n+new\n"), rt_git_patch_text(patch),
+		                            dd_string_cstr("diff lines retain their prefixes and breaks"));
+		rt_block_free(patch);
+	}
+	rt_block_free(result);
+	rt_test_expect_true(run, rt_git_changed_files(&reader, repo, dd_string_cstr("--all"), &result) == DD_INVALID_ARGUMENT &&
+	                            rt_git_patch(&reader, repo, hash, dd_string_cstr("src/../x"), (dd_string){0}, &result) ==
+	                                DD_INVALID_ARGUMENT && fake.calls == 2,
+	                    dd_string_cstr("rejects unsafe revisions and paths before running git"));
+	rt_seams_set(&saved);
+}
+
+static void should_merge_repository_timelines_case(dd_test* t)
+{
+	rt_test_case(t, should_merge_repository_timelines);
+}
+
+static void should_read_literal_commit_changes_case(dd_test* t)
+{
+	rt_test_case(t, should_read_literal_commit_changes);
+}
+
 static void should_build_the_argument_lists_byte_for_byte_case(dd_test* t)
 {
 	rt_test_case(t, should_build_the_argument_lists_byte_for_byte);
@@ -196,6 +343,8 @@ static void should_read_a_git_log_into_a_history_case(dd_test* t)
 }
 
 static const dd_test_case cases[] = {
+	{"should_merge_repository_timelines", should_merge_repository_timelines_case},
+	{"should_read_literal_commit_changes", should_read_literal_commit_changes_case},
 	{"should_build_the_argument_lists_byte_for_byte", should_build_the_argument_lists_byte_for_byte_case},
 	{"should_compare_line_endings_only_for_a_windows_drive_under_wsl", should_compare_line_endings_only_for_a_windows_drive_under_wsl_case},
 	{"should_read_a_cat_file_batch_header", should_read_a_cat_file_batch_header_case},

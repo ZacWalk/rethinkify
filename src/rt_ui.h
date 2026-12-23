@@ -30,17 +30,19 @@ typedef enum rt_slot
 	RT_SLOT_STATUS,
 	RT_SLOT_SIDEBAR,
 	RT_SLOT_DOCS,
+	RT_SLOT_COMMITS,
+	RT_SLOT_FILES,
+	RT_SLOT_PATCH,
 } rt_slot;
 
 // What a post to the documents view says (UI_EV_POSTED's token). The file dialogs answer with their own tokens.
 typedef enum rt_post
 {
-	RT_POST_SYNC = 1,     // the views' blocks are out of date: rt_ui_sync
-	RT_POST_JOB_DONE,     // a job delivered: the payload is its rt_job_kind, as an int64_t
-	RT_POST_DISK_CHANGED, // the folder watch saw a change
-	RT_POST_OPEN_FILE,    // the Open File dialog's answer
-	RT_POST_OPEN_FOLDER,  // the Open Folder dialog's answer
-	RT_POST_SAVE_AS,      // the Save As dialog's answer
+	RT_POST_SYNC = 1,    // the views' blocks are out of date: rt_ui_sync
+	RT_POST_JOB_DONE,    // a job delivered: the payload is its rt_job_kind, as an int64_t
+	RT_POST_OPEN_FILE,   // the Open File dialog's answer
+	RT_POST_OPEN_FOLDER, // the Open Folder dialog's answer
+	RT_POST_SAVE_AS,     // the Save As dialog's answer
 } rt_post;
 
 // A question's answer (rt_main_ask): the button pressed, or what a close from outside means for its style.
@@ -110,9 +112,6 @@ uint32_t rt_ui_common(ui_view* view, const ui_event* e, ui_reply* reply);
 // The sidebar's width, as a share of the window's (the C++ panel ratio), and setting it.
 double rt_ui_sidebar_ratio(void);
 void rt_ui_set_sidebar_ratio(double ratio);
-
-// Shows or hides the sidebar's slot.
-void rt_ui_show_sidebar(bool shown);
 
 // Marks a modal question as open or closed: the agent's input waits while one is (rt_mcp.c).
 void rt_ui_set_modal(bool open);

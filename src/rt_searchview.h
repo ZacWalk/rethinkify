@@ -13,10 +13,14 @@
 #define RT_SEARCHVIEW_H
 
 #include "rt_base.h"
+#include "rt_search.h"
 
 #include "libdesktop/ui.h"
 
 #include <stdbool.h>
+
+// Opens the Search tab, optionally sets mode + query and starts searching immediately, and focuses the query box when requested.
+void rt_searchview_show(dd_string query, rt_search_mode mode, bool focus_query);
 
 // Writes the query box (when the application set the query) and the count line into the sidebar's block, and binds the
 // results (rt_sidebar_sync).

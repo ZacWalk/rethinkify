@@ -26,7 +26,7 @@ typedef void (*edit_fn)(txt_buffer* buffer, txt_group* group, rt_test_run* run);
 static txt_buffer* buffer_of(const char* text)
 {
 	txt_buffer* buffer = NULL;
-	const txt_buffer_config config = {rt_alloc()};
+	const txt_buffer_config config = {.alloc = rt_alloc()};
 	if (txt_buffer_create(&config, rt_alloc(), &buffer) != DD_OK) return NULL;
 	if (text[0] != 0 && txt_buffer_set_text(buffer, dd_string_cstr(text)) != DD_OK)
 	{

@@ -130,6 +130,8 @@ typedef struct rt_flow_state
 	// The RT_JOB_LOAD requests in flight, in the slot of their generation: each holds its request block until its result is
 	// handled, and the job's own reference is released by the take.
 	rt_input loads[RT_JOB_QUEUE_MAX];
+	bool obsolete[RT_JOB_QUEUE_MAX]; // a save, close or newer disk check superseded this read
+	uint32_t verifying;              // the one manual refresh read in flight; zero for none
 } rt_flow_state;
 
 // Startup opens an explicit folder as the workspace, or an explicit file within the session's containing workspace,
@@ -242,7 +244,7 @@ void rt_flow_set_full_screen(bool full);
 // The keyboard goes to focus; a list or the text when the address box closes (C++ set_focus).
 void rt_flow_set_focus(rt_view_focus focus);
 
-// Refreshes whatever the focused panel shows (C++ on_refresh_focused_panel).
+// Refreshes the working tree, open documents, indexes and search, regardless of keyboard focus.
 void rt_flow_refresh_focused(void);
 
 // Zoom of the text or list pane, in steps of RT_FONT_STEP points (C++ on_zoom and zoom_percent). The percent is the size

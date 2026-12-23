@@ -49,13 +49,15 @@ typedef enum rt_title_id
 	RT_TITLE_CRUMBS,
 	RT_TITLE_ADDRESS,
 	RT_TITLE_VIEW,
-	RT_TITLE_SHOW_CODE,
-	RT_TITLE_SHOW_EXPLORE,
+	RT_TITLE_NAVIGATE,
+	RT_TITLE_HISTORY,
 	RT_TITLE_MENU,
 	RT_TITLE_MINIMISE,
 	RT_TITLE_MAXIMISE,
 	RT_TITLE_CLOSE,
 	RT_TITLE_ICON,
+	RT_TITLE_FOLDER_ICON,
+	RT_TITLE_COMPACT_VIEW,
 } rt_title_id;
 
 // The status bar's controls.
@@ -70,7 +72,21 @@ typedef enum rt_status_id
 	RT_STATUS_ZOOM,
 	RT_STATUS_NAVIGATE,
 	RT_STATUS_EDIT,
+	RT_STATUS_MODES,
+	RT_STATUS_COMPACT_MODE,
 } rt_status_id;
+
+// In order of removal. Widths include any gap lost with the control. A zero compact id means menu access only.
+typedef struct rt_bar_part
+{
+	uint32_t full;
+	uint32_t compact;
+	int width;
+	int compact_width;
+	bool available;
+} rt_bar_part;
+
+void rt_bar_fit(ui_view* view, float reserved, const rt_bar_part* parts, size_t count);
 
 // The title bar's block: ui_view first, then each control's state and buffers.
 typedef struct rt_title_view
@@ -82,8 +98,10 @@ typedef struct rt_title_view
 	ui_button_state back;
 	ui_button_state forward;
 	ui_button_state folder;
+	ui_button_state folder_icon;
 	char folder_text[RT_CHROME_LABEL];
 	ui_switch_state address_switch; // 0: the breadcrumbs; 1: the address box (rt_address.c)
+	ui_box_state crumb_area;
 	ui_breadcrumb_state crumbs;
 	char crumb_line[RT_CHROME_PATH];
 	ui_crumb_item crumb_items[RT_CHROME_CRUMBS];
@@ -91,6 +109,7 @@ typedef struct rt_title_view
 	char address_text[RT_CHROME_ADDRESS];
 	char address_undo[RT_CHROME_ADDRESS];
 	ui_tabs_state mode;
+	ui_button_state compact_view;
 	ui_button_state menu;
 	ui_button_state minimise;
 	ui_button_state maximise;
@@ -102,7 +121,7 @@ typedef struct rt_status_view
 {
 	ui_view view;
 	ui_box_state bar;
-	ui_button_state repository;
+	ui_label_state repository;
 	char repository_text[RT_CHROME_LABEL];
 	ui_label_state message;
 	char message_text[RT_CHROME_TEXT];
@@ -114,6 +133,8 @@ typedef struct rt_status_view
 	char zoom_text[16];
 	ui_button_state navigate;
 	ui_button_state edit;
+	ui_box_state modes;
+	ui_button_state compact_mode;
 } rt_status_view;
 
 // The chrome's state (rt_app.chrome): the two views, the message line, the menus open over the window, and the paths

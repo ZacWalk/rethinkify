@@ -12,7 +12,6 @@
 
 #include "rt_app.h"
 #include "rt_cmd.h"
-#include "rt_cparse.h"
 #include "rt_flow.h"
 #include "rt_index.h"
 #include "rt_menu.h"
@@ -942,13 +941,6 @@ static size_t heading_count(txt_buffer* buffer, size_t lines, rt_draft* rows, si
 	return n;
 }
 
-// The scope name of a symbol in its array (rt_symbol.scope is the enclosing symbol's index plus one), or empty.
-static dd_string scope_name_in_overlay(const rt_symbol* symbols, size_t count, uint32_t scope)
-{
-	if (scope == 0 || scope > count) return (dd_string){0};
-	return rt_index_name(symbols[scope - 1].name);
-}
-
 static void symbol_rows(rt_build* b, dd_string text)
 {
 	rt_doc* doc = active_doc();
@@ -968,17 +960,16 @@ static void symbol_rows(rt_build* b, dd_string text)
 	}
 	else if (doc != NULL)
 	{
-		size_t count = 0;
-		const rt_symbol* symbols = rt_cparse_overlay_symbols(&count);
-		for (size_t i = 0; i < count; ++i)
+		uint32_t file;
+		const rt_symbol_view view = rt_index_find_file(path, &file) ? rt_index_in_file(file) : (rt_symbol_view){0};
+		const rt_symbol* symbols = view.p;
+		for (size_t i = 0; i < view.len; ++i)
 		{
-			const dd_string file = rt_index_file_path(symbols[i].file);
-			if (rt_path_compare(file, path) != 0) continue;
 			++declared;
 			const dd_string name = rt_index_name(symbols[i].name);
 			rt_draft* row = add_row(b);
 			if (row == NULL) break;
-			const dd_string scope = scope_name_in_overlay(symbols, count, symbols[i].scope);
+			const dd_string scope = rt_index_name(symbols[i].scope);
 			const dd_string kind = rt_index_kind_name(symbols[i].kind);
 			if (scope.len != 0)
 			{
@@ -1029,8 +1020,7 @@ static void symbol_rows(rt_build* b, dd_string text)
 
 typedef struct rt_symbol_hit
 {
-	uint8_t overlay;
-	uint32_t index;
+	const rt_symbol* symbol;
 	int32_t score;
 	uint32_t name_length;
 } rt_symbol_hit;
@@ -1047,22 +1037,19 @@ static bool symbol_before(const rt_symbol_hit* a, const rt_symbol_hit* b)
 static void workspace_rows(rt_build* b, dd_string text)
 {
 	const dd_string root = rt_flow_root();
-	const dd_block* index = rt_index_input()->block;
-	size_t overlay_count = 0;
-	const rt_symbol* overlay = rt_cparse_overlay_symbols(&overlay_count);
-	size_t frozen_count = 0;
-	const rt_symbol* frozen = index != NULL ? rt_index_symbols_in(index, &frozen_count) : NULL;
-	if (index == NULL && overlay_count == 0)
+	rt_symbol_view* groups;
+	size_t group_count, total;
+	if (rt_index_workspace_symbols(b->arena, &groups, &group_count, &total) != DD_OK) return;
+	if (total == 0)
 	{
-		b->message = dd_string_cstr("No C or C++ declarations have been indexed in this folder");
+		b->message = dd_string_cstr("No declarations have been indexed in this folder");
 		return;
 	}
 	txt_fuzzy_query query;
 	prepare_fuzzy(text, b->arena, &query);
 	if (query.terms.len == 0)
 	{
-		const dd_string parts[] = {dd_string_cstr("Type the name of one of "),
-		                           number_text(b->arena, (int64_t)(frozen_count + overlay_count)),
+		const dd_string parts[] = {dd_string_cstr("Type the name of one of "), number_text(b->arena, (int64_t)total),
 		                           dd_string_cstr(" workspace declarations")};
 		b->message = joined(b->arena, parts, 3);
 		return;
@@ -1072,25 +1059,15 @@ static void workspace_rows(rt_build* b, dd_string text)
 	                                                            _Alignof(rt_symbol_hit));
 	if (best == NULL) return;
 	size_t kept = 0;
-	for (int32_t pass = 0; pass < 2; ++pass)
+	for (size_t g = 0; g < group_count; ++g)
 	{
-		const size_t count = pass == 0 ? frozen_count : overlay_count;
-		for (size_t i = 0; i < count; ++i)
+		for (size_t i = 0; i < groups[g].len; ++i)
 		{
-			const rt_symbol* s = pass == 0 ? &frozen[i] : &overlay[i];
-			dd_string name = pass == 0 ? rt_index_name_in(index, s->name) : rt_index_name(s->name);
-			if (pass == 0 && overlay_count != 0)
-			{
-				const dd_string file = rt_index_file_in(index, s->file);
-				bool overridden = false;
-				for (size_t j = 0; j < overlay_count && !overridden; ++j)
-					overridden = rt_path_compare(rt_index_file_path(overlay[j].file), file) == 0;
-				if (overridden) continue;
-			}
+			const rt_symbol* s = &groups[g].p[i];
+			const dd_string name = rt_index_name(s->name);
 			const int32_t score = score_of(&query, name, (dd_string){0}, b->arena);
 			if (score <= 0) continue;
-			const rt_symbol_hit hit = {(uint8_t)pass, (uint32_t)i,
-			                           score * 2 + ((s->flags & RT_SYMBOL_DEFINITION) != 0 ? 1 : 0),
+			const rt_symbol_hit hit = {s, score * 2 + ((s->flags & RT_SYMBOL_DEFINITION) != 0 ? 1 : 0),
 			                           (uint32_t)name.len};
 			if (kept == RQ_SYMBOL_ROWS && !symbol_before(&hit, &best[kept - 1])) continue;
 			size_t at = kept < RQ_SYMBOL_ROWS ? kept++ : kept - 1;
@@ -1106,14 +1083,10 @@ static void workspace_rows(rt_build* b, dd_string text)
 	for (size_t k = 0; k < kept; ++k)
 	{
 		const rt_symbol_hit* hit = &best[k];
-		const bool frozen_hit = hit->overlay == 0;
-		const rt_symbol* s = frozen_hit ? &frozen[hit->index] : &overlay[hit->index];
-		const dd_string name = frozen_hit ? rt_index_name_in(index, s->name) : rt_index_name(s->name);
-		const dd_string path = frozen_hit ? rt_index_file_in(index, s->file) : rt_index_file_path(s->file);
-		const dd_string scope = frozen_hit ? (s->scope != 0 && s->scope <= frozen_count
-		                                          ? rt_index_name_in(index, frozen[s->scope - 1].name)
-		                                          : (dd_string){0})
-		                                   : scope_name_in_overlay(overlay, overlay_count, s->scope);
+		const rt_symbol* s = hit->symbol;
+		const dd_string name = rt_index_name(s->name);
+		const dd_string path = rt_index_file_path(s->file);
+		const dd_string scope = rt_index_name(s->scope);
 		rt_draft* row = add_row(b);
 		if (row == NULL) break;
 		const dd_string relative = relative_of(root, path);
@@ -1606,7 +1579,7 @@ dd_status rt_quick_query(rt_address_prefix prefix, dd_string text, dd_string fol
 			.query = query_number,
 			.selected = b.selected,
 		};
-		block = rt_pack(layout_answer, &draft, RQAN_MAGIC, RQ_VERSION);
+		if (!q->scratch.failed) block = rt_pack(layout_answer, &draft, RQAN_MAGIC, RQ_VERSION);
 		if (block == NULL) status = DD_NO_MEMORY;
 	}
 	dd_arena_restore(&q->scratch, mark);

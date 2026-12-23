@@ -883,7 +883,7 @@ void rt_explore_refresh(void)
 	{
 		(void)rt_git_history();
 	}
-	if (app->explore.shown || app->sidebar.overview)
+	if (app->explore.shown)
 	{
 		(void)rt_explore_build();
 	}
@@ -996,6 +996,7 @@ void rt_explore_toggle(void)
 void rt_explore_show(const bool show)
 {
 	rt_app* app = rt_state();
+	if (show && app->timeline.shown) rt_history_show(false);
 	rt_explore_state* s = &app->explore;
 	if (s->shown == show)
 	{
@@ -1009,6 +1010,7 @@ void rt_explore_show(const bool show)
 	}
 	else
 	{
+		if (app->review.generation == 0) rt_review_restart();
 		if (app->history.histories == NULL && app->history.generation != 0 && app->workspace.repo_count != 0 &&
 		    !rt_job_running(&app->jobs, RT_JOB_HISTORY))
 		{

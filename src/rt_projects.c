@@ -2116,7 +2116,6 @@ dd_status rt_projects_command(size_t index, rt_project_action action, dd_arena* 
 	*command = none();
 	rt_project p;
 	if (!rt_projects_at(index, &p)) return DD_INVALID_ARGUMENT;
-	if (action == RT_PROJECT_CONSOLE) return DD_OK;
 	const dd_string text = p.commands[action];
 	if (text.len == 0) return DD_OK;
 	const dd_string vs = rt_state()->cmake.vs_install;
@@ -2147,23 +2146,6 @@ dd_status rt_projects_command(size_t index, rt_project_action action, dd_arena* 
 		*command = text;
 	}
 	return arena->failed ? DD_NO_MEMORY : DD_OK;
-}
-
-dd_status rt_projects_set_run_override(size_t index, dd_string command)
-{
-	rt_project p;
-	if (!rt_projects_at(index, &p)) return DD_INVALID_ARGUMENT;
-	rt_run_overrides* runs = &rt_state()->session.runs;
-	if (command.len > 0) return rt_run_overrides_set(runs, p.folder, command);
-	// An empty command takes the override away, as the C++ program erases its map entry.
-	for (size_t i = 0; i < runs->count; ++i)
-	{
-		if (!dd_string_eq(runs->items[i].folder, p.folder)) continue;
-		runs->items[i] = runs->items[runs->count - 1];
-		--runs->count;
-		break;
-	}
-	return DD_OK;
 }
 
 int32_t rt_projects_of_path(dd_string path)

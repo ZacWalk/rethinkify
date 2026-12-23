@@ -51,6 +51,7 @@ extern const dd_test_suite rt_cmd_suite;
 extern const dd_test_suite rt_disk_suite;
 extern const dd_test_suite rt_docview_suite;
 extern const dd_test_suite rt_flow_suite;
+extern const dd_test_suite rt_history_suite;
 extern const dd_test_suite rt_job_suite;
 extern const dd_test_suite rt_main_suite;
 extern const dd_test_suite rt_mcp_suite;
@@ -104,6 +105,7 @@ static const dd_test_suite* const suites[] = {
 	&rt_disk_suite,
 	&rt_docview_suite,
 	&rt_flow_suite,
+	&rt_history_suite,
 	&rt_job_suite,
 	&rt_main_suite,
 	&rt_mcp_suite,

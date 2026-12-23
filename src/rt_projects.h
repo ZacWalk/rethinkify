@@ -38,10 +38,9 @@ typedef enum rt_project_kind
 	RT_PROJECT_PYTHON,
 } rt_project_kind;
 
-// The commands a project runs, as the project menu and the projects view name them. The console runs no command.
+// Commands reported by project detection, never executed by the browser.
 typedef enum rt_project_action
 {
-	RT_PROJECT_CONSOLE = 0,
 	RT_PROJECT_RUN,
 	RT_PROJECT_BUILD,
 	RT_PROJECT_TEST,
@@ -139,9 +138,6 @@ const dd_block* rt_projects_detect_block(const rt_projects_root* roots, size_t r
 // The command line of an action of project index, built in arena: the run override, or the command the detection worked out,
 // with the MSVC prefix when the command needs Visual Studio's environment. An empty command for the console.
 dd_status rt_projects_command(size_t index, rt_project_action action, dd_arena* arena, dd_string* command);
-
-// Sets the run command of project index, and saves it in the session's run overrides. An empty command removes the override.
-dd_status rt_projects_set_run_override(size_t index, dd_string command);
 
 // The index of the project whose folder is the deepest one holding path (the innermost, the later one of equal depth), or -1
 // when no project holds it.

@@ -25,16 +25,31 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// One match: its file's index in the answer's file table (rt_search_file_path), its line, and the column and length of the
-// match in the line's text as the panel shows it. The text is in the answer block (rt_search_hit_text).
+// How a search matches workspace files.
+typedef enum rt_search_mode
+{
+	RT_SEARCH_TEXT = 0, // case-insensitive substring across all text files
+	RT_SEARCH_WORD,     // case-insensitive whole-word across all text files
+	RT_SEARCH_REFS,     // identifier references (C/C++ lexer + enclosing symbol; exact whole-word elsewhere)
+} rt_search_mode;
+
+// A source location and a separate preview in the answer block (rt_search_hit_text).
 typedef struct rt_search_hit
 {
 	uint32_t file;   // the file's index in the answer
 	uint32_t line;   // 0-based
-	uint32_t column; // byte column of the match in text
+	uint32_t column; // 0-based byte column in the original line
 	uint32_t length; // bytes
 	dd_ref text;     // the line as the panel shows it: trimmed, and clipped to a window round the match
+	dd_ref detail;   // enclosing symbol name in RT_SEARCH_REFS, empty otherwise
 } rt_search_hit;
+
+typedef struct rt_search_job
+{
+	rt_input* input;
+	rt_input* index; // retained symbol index for RT_SEARCH_REFS, or null
+	uint32_t generation;
+} rt_search_job;
 
 // The most files whose collapsed groups the search keeps (rt_search_state.collapsed): the oldest is forgotten past it.
 #define RT_SEARCH_COLLAPSED_MAX 4096
@@ -55,10 +70,13 @@ typedef struct rt_search_state
 	dd_arena text;                  // the query and the texts searched for, growable
 	bool text_ready;                // the text arena is made on first use: a zeroed arena has no storage
 	dd_string query;                // the text the search box holds; empty for none
+	rt_search_mode mode;            // the active matching mode (Text, Word, Refs)
 	dd_string searched;             // the text the shown results are for; empty for none
+	rt_search_mode searched_mode;   // the mode the shown results were run in
 	uint32_t searched_content;      // the content generation the shown results were read at
 	rt_search_texts searched_texts; // the open documents as the shown results read them
 	dd_string started;              // the text of the search in flight
+	rt_search_mode started_mode;    // the mode of the search in flight
 	uint32_t started_content;       // the content generation the search in flight reads
 	rt_search_texts started_texts;  // the open documents as the search in flight reads them
 	uint32_t content_generation;    // bumped by rt_search_note_changed: a reread, a change on disk, a new listing
@@ -69,8 +87,9 @@ typedef struct rt_search_state
 	uint64_t due_ms;                   // when the debounce ends
 	bool pending;                      // a search is due, and waits for the debounce
 	rt_input inputs[RT_JOB_QUEUE_MAX]; // the searches started and not yet taken, in a ring by count
-	uint32_t started_count;            // searches accepted so far
-	size_t selected;                   // the hit the step last opened (F3 and Shift+F3); SIZE_MAX for none yet
+	rt_search_job jobs[RT_JOB_QUEUE_MAX];
+	uint32_t started_count; // searches accepted so far
+	size_t selected;        // the hit the step last opened (F3 and Shift+F3); SIZE_MAX for none yet
 	uint64_t
 		query_version; // bumped when the application sets the query, so the box takes the new text; typing does not
 	uint64_t cursor;   // the results list's cursor and anchor, as the list's row keys (rt_searchview); 0: none
@@ -84,9 +103,15 @@ typedef struct rt_search_state
 
 // Sets the query and restarts the debounce (RT_ACT_SHELL_TIMER_SEARCH). An empty text clears the results.
 dd_status rt_search_request(dd_string text);
+// Sets the mode and query; when immediate is true, starts the search without waiting for the typing debounce.
+dd_status rt_search_run(dd_string text, rt_search_mode mode, bool immediate);
 // Sets the query from the Search tab's box as the user types it. The box keeps its own text, so the query version does not
 // change, and the box's caret stays where it is.
 dd_status rt_search_typed(dd_string text);
+// The active mode and the mode of the currently shown results. Changing the mode re-runs any non-empty query.
+rt_search_mode rt_search_get_mode(void);
+rt_search_mode rt_search_shown_mode(void);
+dd_status rt_search_set_mode(rt_search_mode mode);
 
 // UI thread: the debounce timer fired (RT_ACT_SHELL_TIMER_SEARCH). Starts the search once the delay has passed.
 void rt_search_timer(void);
@@ -105,8 +130,9 @@ bool rt_search_capped(void);
 // The hit at index; false when index is out of range.
 bool rt_search_at(size_t index, rt_search_hit* out);
 
-// The text of a hit, and the path of a file of the newest answer.
+// The text of a hit, its optional detail (enclosing symbol in Refs mode), and the path of a file of the newest answer.
 dd_string rt_search_hit_text(const rt_search_hit* hit);
+dd_string rt_search_hit_detail(const rt_search_hit* hit);
 dd_string rt_search_file_path(uint32_t file);
 
 // Frees the search's memory at exit, after the jobs have stopped: its texts, the newest answer and the list's rows. The

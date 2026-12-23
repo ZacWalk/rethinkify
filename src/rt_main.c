@@ -24,6 +24,7 @@
 
 #include "libdesktop/sys/crash.h"
 #include "libdesktop/sys/info.h"
+#include "libdesktop/sys/log.h"
 #include "libdesktop/sys/path.h"
 #include "libdesktop/sys/resources.h"
 #include "libdesktop/sys/time.h"
@@ -252,7 +253,7 @@ static void settings_defaults(rt_settings* s)
 	s->list_size = RT_FONT_LIST_DEFAULT;
 	s->panel_ratio = 0.2;
 	s->review_ratio = 0.28;
-	s->sidebar_overview = true;
+	s->sidebar_overview = false;
 	s->projects_expanded = true;
 	s->check_dependencies_online = false;
 	s->send_crash_reports = true;
@@ -278,7 +279,6 @@ static dd_status load_settings(rt_app* app)
 // by the views, so only the sidebar's state and the Navigate mode are set here.
 static void settings_to_state(rt_app* app)
 {
-	rt_sidebar_set_overview(app->settings.sidebar_overview);
 	app->sidebar.projects_expanded = app->settings.projects_expanded;
 	rt_flow_set_navigating(app->settings.navigate);
 }
@@ -426,7 +426,9 @@ dd_status rt_start(void* ctx, const pf_start* start)
 	}
 	else
 	{
-		(void)rt_crash_start();
+		const dd_status queued = rt_crash_start();
+		if (queued != DD_OK)
+			sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("queue crash reports"), dd_status_name(queued));
 	}
 	(void)rt_updates_startup(agent);
 	rt_ui_request_sync();
@@ -526,7 +528,6 @@ static void save_at_exit(rt_app* app)
 	if (pf_window_get(RT_WINDOW_MAIN, &info) == DD_OK) save_placement(&info.placement);
 	const double ratio = rt_ui_sidebar_ratio();
 	if (ratio > 0.0) rt_chrome_set_split_ratio(app->sidebar.tab == RT_TAB_REVIEW, ratio);
-	app->settings.sidebar_overview = app->sidebar.overview;
 	app->settings.projects_expanded = app->sidebar.projects_expanded;
 	remember_startup(app);
 	save_settings(app);
@@ -606,7 +607,6 @@ void rt_stop(void* ctx)
 		if (app->shell.question_open) question_finish(RT_ANSWER_CANCEL);
 	}
 	if (!app->shell.console_mode && pf_window_exists(RT_WINDOW_MAIN)) save_at_exit(app);
-	rt_disk_stop();
 	rt_jobs_stop(&app->jobs);
 	free_module_memory(app);
 	dd_arena_free(&app->updates.text);
@@ -614,6 +614,7 @@ void rt_stop(void* ctx)
 	if (!rt_input_is_free(&app->edit.format_input)) rt_input_release(&app->edit.format_input);
 	dd_arena_free(&app->edit.scratch);
 	rt_explore_free();
+	rt_history_free();
 	rt_explore_view_free();
 	rt_sidebar_free();
 	rt_explore_wire_free();
@@ -634,7 +635,6 @@ void rt_on_timer(const uint32_t timer)
 	switch (timer)
 	{
 	case RT_ACT_SHELL_TIMER_SEARCH: rt_search_timer(); break;
-	case RT_ACT_SHELL_TIMER_DISK: rt_disk_settled(); break;
 	case RT_ACT_SHELL_TIMER_REVIEW: rt_review_timer(); break;
 	default: break;
 	}
@@ -663,6 +663,7 @@ rt_job_done_fn rt_main_job_done_of(const rt_job_kind kind)
 	case RT_JOB_DEPENDENCIES: return rt_deps_job_done;
 	case RT_JOB_UPDATES: return rt_updates_job_done;
 	case RT_JOB_HISTORY: return rt_git_job_done;
+	case RT_JOB_TIMELINE: return rt_history_job_done;
 	case RT_JOB_CHECKPOINT: return rt_review_checkpoint_job_done;
 	case RT_JOB_FORMAT: return rt_edit_format_done;
 	case RT_JOB_CRASH: return rt_crash_job_done;

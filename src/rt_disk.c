@@ -8,8 +8,6 @@
 #include "rt_disk.h"
 
 #include "rt_app.h"
-#include "rt_changes.h"
-#include "rt_chrome.h"
 #include "rt_code.h"
 #include "rt_doc.h"
 #include "rt_explore.h"
@@ -19,7 +17,6 @@
 #include "rt_path.h"
 #include "rt_projects.h"
 #include "rt_rindex.h"
-#include "rt_seams.h"
 #include "rt_search.h"
 #include "rt_sys.h"
 #include "rt_workspace.h"
@@ -28,9 +25,6 @@
 #include "libdesktop/sys/file.h"
 #include "libdesktop/sys/listing.h"
 #include "libdesktop/sys/log.h"
-#include "libdesktop/sys/time.h"
-#include "libdesktop/sys/watch.h"
-#include "libdesktop/text/buffer.h"
 #include "libdesktop/text/compare.h"
 
 #include <stdio.h>
@@ -39,265 +33,29 @@
 
 #define RT_DISK_REQUEST_MAGIC UINT32_C(0x51524452) /* RDRQ: a listing's request */
 #define RT_DISK_CHUNK (64 * 1024)
-#define RT_DISK_WATCH_WAIT_MS 100u
 // More repositories than this in a workspace: each repository's walk reads RT_DISK_REPO_FILES_CAP files before its folders go lazy
 #define RT_DISK_REPOS_CAPPED_OVER 20
 #define RT_DISK_REPO_FILES_CAP 3000u
 #define RT_DISK_DEPTH_MAX 128u
 
-// ---- Time and the watch --------------------------------------------------------------------------------------------------
-
-static uint64_t now_ms(void)
-{
-	return sys_monotonic_ns() / 1000000u;
-}
-
-// The window hears of a change from the loop. The post carries no path: the settle reads the disk itself.
-static void announce_change(void)
-{
-	const rt_seams* seams = rt_seams_get();
-	(void)seams->post(seams->ctx, RT_POST_DISK_CHANGED, 0);
-}
-
-// The loop's thread: waits for the watch's changes and announces each batch. The loop owns the watch and closes it at its end.
-static void watch_loop(sys_loop* loop, void* ctx)
-{
-	sys_watch* watch = ctx;
-	dd_arena scratch;
-	dd_arena_init_growable(&scratch, rt_alloc(), RT_DISK_CHUNK);
-	while (!sys_loop_stopping(loop))
-	{
-		const dd_block* changes = NULL;
-		dd_error error;
-		memset(&error, 0, sizeof error);
-		dd_pack pack = dd_pack_alloc(rt_alloc());
-		const dd_arena_mark mark = dd_arena_save(&scratch);
-		const dd_status st = sys_watch_take(watch, RT_DISK_WATCH_WAIT_MS, &scratch, &pack, &changes, &error);
-		dd_arena_restore(&scratch, mark);
-		if (st != DD_OK) break;
-		size_t count = 0;
-		if (changes != NULL) (void)sys_watch_changed(changes, &count);
-		if (pack.allocated) rt_block_free(changes);
-		if (count != 0) announce_change();
-	}
-	dd_arena_free(&scratch);
-	sys_watch_close(watch, rt_alloc());
-}
-
-dd_status rt_disk_start(const dd_string root)
-{
-	rt_disk_state* ds = &rt_state()->disk;
-	rt_disk_stop();
-
-	sys_path_state state;
-	memset(&state, 0, sizeof state);
-	dd_error error;
-	memset(&error, 0, sizeof error);
-	if (root.len == 0 || sys_path_state_get(root, &state, &error) != DD_OK || state.presence != SYS_PRESENCE_FOUND ||
-	    (state.flags & SYS_STATE_DIRECTORY) == 0)
-		return DD_OK;
-
-	const sys_watch_root watched = {root, true};
-	const sys_watch_roots roots = {&watched, 1};
-	sys_watch* watch = NULL;
-	memset(&error, 0, sizeof error);
-	dd_status status = sys_watch_open(roots, rt_alloc(), &watch, &error);
-	if (status != DD_OK) return status;
-	status = sys_loop_start(&ds->loop, watch_loop, watch, &error);
-	if (status != DD_OK)
-	{
-		sys_watch_close(watch, rt_alloc());
-		return status;
-	}
-	ds->watching = true;
-	return DD_OK;
-}
-
-void rt_disk_stop(void)
-{
-	rt_disk_state* ds = &rt_state()->disk;
-	if (!ds->watching) return;
-	sys_loop_stop(&ds->loop);
-	ds->watching = false;
-}
-
-// ---- The settle ----------------------------------------------------------------------------------------------------------
-
-bool rt_disk_settle_due(const uint64_t changed_ms, const uint64_t now)
-{
-	return now >= changed_ms && now - changed_ms >= (uint64_t)RT_DISK_SETTLE_MS;
-}
-
-rt_disk_decision rt_disk_decide(const rt_disk_facts* facts, rt_disk_mark* mark)
-{
-	if (facts->gone)
-	{
-		if (mark->missing) return RT_DISK_NONE;
-		// Nothing of it would be lost: a document that is unedited and not shown goes, as its file has
-		if (!facts->modified && !facts->active) return RT_DISK_CLOSE;
-		mark->missing = true;
-		return RT_DISK_MISSING;
-	}
-	// A file that cannot be read now, on a share that went offline, is left as it was
-	if (!facts->found) return RT_DISK_NONE;
-	mark->missing = false;
-	if (facts->file_time == facts->doc_time)
-	{
-		mark->conflict = 0;
-		return RT_DISK_NONE;
-	}
-	if (!facts->modified) return RT_DISK_RELOAD;
-	// Edits are never thrown away for what is on disk: they are kept, and the change is said once
-	if (mark->conflict == facts->file_time) return RT_DISK_NONE;
-	mark->conflict = facts->file_time;
-	return RT_DISK_CONFLICT;
-}
-
-// The key a mark is kept under: the path's key, never zero, which a free mark is.
-static uint64_t mark_key(const dd_string path)
-{
-	const uint64_t key = rt_path_key(path);
-	return key != 0 ? key : 1;
-}
-
-static rt_disk_mark* mark_for(rt_disk_state* ds, const uint64_t key)
-{
-	rt_disk_mark* free_mark = NULL;
-	for (size_t i = 0; i < RT_RESIDENT_DOCUMENTS; ++i)
-	{
-		if (ds->marks[i].key == key) return &ds->marks[i];
-		if (ds->marks[i].key == 0 && free_mark == NULL) free_mark = &ds->marks[i];
-	}
-	if (free_mark != NULL)
-	{
-		free_mark->key = key;
-		free_mark->missing = false;
-		free_mark->conflict = 0;
-	}
-	return free_mark;
-}
-
-// Forgets the marks of documents that are no longer open.
-static void forget_closed(rt_disk_state* ds, const rt_docs* docs)
-{
-	for (size_t m = 0; m < RT_RESIDENT_DOCUMENTS; ++m)
-	{
-		if (ds->marks[m].key == 0) continue;
-		bool open = false;
-		for (size_t i = 0; i < RT_RESIDENT_DOCUMENTS && !open; ++i)
-			open = docs->slot[i] != NULL && mark_key(rt_doc_path(docs->slot[i])) == ds->marks[m].key;
-		if (!open) memset(&ds->marks[m], 0, sizeof ds->marks[m]);
-	}
-}
-
-// The message the window shows of an edited document whose file went or changed (C++ describe_disk_conflict).
-static void say(const rt_disk_decision decision, const dd_string path)
-{
-	const dd_string name = rt_path_leaf(path);
-	const char* leaf = name.p != NULL ? (const char*)name.p : "";
-	char text[512];
-	if (decision == RT_DISK_MISSING)
-		(void)snprintf(text, sizeof text, "%.*s was deleted on disk; your copy is kept, and Save writes it back.",
-		               (int)name.len, leaf);
-	else
-		(void)snprintf(text, sizeof text,
-		               "%.*s changed on disk; your edits are kept. Right-click to compare, or to reload it.",
-		               (int)name.len, leaf);
-	rt_chrome_set_message(dd_string_make((const uint8_t*)text, strlen(text)));
-}
-
-// Each open document, against its file (C++ check_open_documents): an unedited one is read again, an unedited one whose
-// file went is closed unless it is the one shown, and an edited one keeps its edits and is said of.
-static void check_documents(void)
-{
-	rt_app* app = rt_state();
-	rt_disk_state* ds = &app->disk;
-	forget_closed(ds, &app->docs);
-	bool changed = false;
-	for (size_t i = 0; i < RT_RESIDENT_DOCUMENTS; ++i)
-	{
-		rt_doc* doc = app->docs.slot[i];
-		if (doc == NULL) continue;
-		const dd_string path = rt_doc_path(doc);
-		const uint64_t doc_time = rt_doc_disk_time(doc);
-		// Only a document read from its file has a time to compare: one never saved, or not yet read, has none
-		if (path.len == 0 || doc_time <= 1) continue;
-
-		sys_path_state state;
-		memset(&state, 0, sizeof state);
-		dd_error error;
-		memset(&error, 0, sizeof error);
-		const bool queried = sys_path_state_get(path, &state, &error) == DD_OK;
-		rt_disk_facts facts;
-		facts.gone = queried && state.presence == SYS_PRESENCE_NOT_FOUND;
-		facts.found = queried && state.presence == SYS_PRESENCE_FOUND;
-		facts.file_time = (uint64_t)state.modified;
-		facts.doc_time = doc_time;
-		facts.modified = txt_buffer_is_modified(rt_doc_buffer(doc));
-		facts.active = app->docs.active == i;
-
-		rt_disk_mark local;
-		memset(&local, 0, sizeof local);
-		rt_disk_mark* mark = mark_for(ds, mark_key(path));
-		if (mark == NULL) mark = &local;
-		const rt_disk_decision decision = rt_disk_decide(&facts, mark);
-		switch (decision)
-		{
-		case RT_DISK_RELOAD:
-			(void)rt_flow_reload(i);
-			changed = true;
-			break;
-		case RT_DISK_CLOSE:
-			(void)rt_flow_close(i);
-			changed = true;
-			break;
-		case RT_DISK_MISSING:
-		case RT_DISK_CONFLICT:
-			changed = true;
-			if (facts.active) say(decision, path);
-			break;
-		case RT_DISK_NONE:
-		default: break;
-		}
-	}
-	if (changed)
-	{
-		rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_TITLE | RT_INVALID_LISTS);
-		// The Changes view reads its baseline again, when it is shown
-		(void)rt_changes_refresh();
-	}
-}
-
 static dd_status start_listing(void);
 
-// The settle, once a burst of changes has been quiet for the delay: the open documents, the repositories' status, and the
-// listing. Until then it waits for the next tick.
-void rt_disk_settled(void)
+void rt_disk_refresh(void)
 {
 	rt_app* app = rt_state();
-	rt_disk_state* ds = &app->disk;
-	if (ds->changed_ms != 0 && !rt_disk_settle_due(ds->changed_ms, now_ms())) return;
-	if (app->shell.timer_disk)
-	{
-		(void)rt_ui_timer(RT_ACT_SHELL_TIMER_DISK, 0);
-		app->shell.timer_disk = false;
-	}
-	if (ds->changed_ms == 0) return;
-	ds->changed_ms = 0;
-	check_documents();
-	(void)rt_workspace_status();
-	(void)start_listing();
-}
-
-void rt_disk_changed(void)
-{
-	rt_app* app = rt_state();
-	const uint64_t now = now_ms();
-	app->disk.changed_ms = now != 0 ? now : 1;
-	// A file the shown search results did not hit may now match
 	rt_search_note_changed();
-	if (!app->shell.timer_disk && rt_ui_timer(RT_ACT_SHELL_TIMER_DISK, RT_DISK_TICK_MS) == DD_OK)
-		app->shell.timer_disk = true;
+	if (app->search.query.len != 0) (void)rt_search_request(app->search.query);
+	if (app->workspace.root.len == 0) return;
+	// Neither an old build nor an earlier walk can answer this refresh.
+	app->index.generation = 0;
+	app->rindex.generation = 0;
+	app->projects.generation = 0;
+	if (rt_workspace_scan(app->workspace.root) != DD_OK)
+		rt_flow_message(dd_string_cstr("Could not rescan the workspace repositories."));
+	if (rt_job_running(&app->jobs, RT_JOB_GIT)) app->workspace.status_again = true;
+	else (void)rt_workspace_status();
+	if (rt_job_running(&app->jobs, RT_JOB_DISK)) app->disk.list_again = true;
+	else if (start_listing() != DD_OK) rt_flow_message(dd_string_cstr("Could not refresh the file list."));
 }
 
 // ---- Reading files ---------------------------------------------------------------------------------------------------------
@@ -750,7 +508,7 @@ static dd_status gather(disk_walk* w, const dd_string abs, const dd_string rel, 
 // Lists the folder at abs, whose path from the root is rel, under the rules of parent, and adds its entries in tree order:
 // each folder followed by the entries below it.
 static dd_status walk_folder(disk_walk* w, const dd_string abs, const dd_string rel, const rt_ignore_rules* parent,
-                             const disk_mode mode, const size_t depth)
+                             const disk_mode mode, const size_t depth, const uint32_t repo)
 {
 	rt_ignore_rules own;
 	memset(&own, 0, sizeof own);
@@ -786,7 +544,8 @@ static dd_status walk_folder(disk_walk* w, const dd_string abs, const dd_string 
 		entry.name = c->name;
 		entry.size = c->size;
 		entry.modified = c->modified;
-		entry.repo = repo_of(w->request, c->rel);
+		// Only a folder can start a nested checkout. Files inherit their parent's repository.
+		entry.repo = c->folder ? repo_of(w->request, c->rel) : repo;
 		entry.flags = c->folder ? RT_WORKSPACE_ENTRY_FOLDER : 0u;
 		if (c->folder && !descend) entry.flags |= RT_WORKSPACE_ENTRY_LAZY;
 		if (!c->folder && mode == DISK_FULL) ++w->files_walked;
@@ -798,7 +557,7 @@ static dd_status walk_folder(disk_walk* w, const dd_string abs, const dd_string 
 		{
 			// Each repository's walk counts its own files
 			if (c->repo) w->files_walked = 0;
-			status = walk_folder(w, c->abs, c->rel, rules, child_mode, depth + 1);
+			status = walk_folder(w, c->abs, c->rel, rules, child_mode, depth + 1, entry.repo);
 		}
 		if (status == DD_OK) w->entries[index].below = (uint32_t)(w->count - index - 1);
 	}
@@ -820,6 +579,7 @@ static dd_status build_listing(const listing_request* request, dd_arena* arena, 
 	const bool workspace = request->repo_count > RT_DISK_REPOS_CAPPED_OVER || is_workspace(root);
 	w.cap = workspace && request->repo_count > RT_DISK_REPOS_CAPPED_OVER ? RT_DISK_REPO_FILES_CAP : 0;
 	const dd_string none = dd_string_make(NULL, 0);
+	const uint32_t root_repo = repo_of(request, none);
 	dd_status status = DD_OK;
 	if (workspace)
 	{
@@ -828,13 +588,13 @@ static dd_status build_listing(const listing_request* request, dd_arena* arena, 
 		status = rt_ignore_load(root, &root_rules);
 		if (status == DD_OK)
 		{
-			status = walk_folder(&w, root, none, &root_rules, DISK_WORKSPACE, 0);
+			status = walk_folder(&w, root, none, &root_rules, DISK_WORKSPACE, 0, root_repo);
 			rt_ignore_free(&root_rules);
 		}
 	}
 	else
 	{
-		status = walk_folder(&w, root, none, NULL, DISK_FULL, 0);
+		status = walk_folder(&w, root, none, NULL, DISK_FULL, 0, root_repo);
 	}
 	*entries = w.entries;
 	*count = w.count;
@@ -914,6 +674,7 @@ static dd_status start_listing(void)
 		return status;
 	}
 	++ds->started;
+	ds->list_again = false;
 	ds->generation = ticket.generation;
 	ds->table_generation = ws->generation;
 	return DD_OK;
@@ -984,9 +745,16 @@ static dd_status rebuild_indexes(const dd_block* files, const dd_string root)
 // workspace's table as it stands; otherwise it is freed.
 void rt_disk_job_done(const rt_ticket ticket, const dd_block* result)
 {
-	if (result == NULL) return;
 	rt_app* app = rt_state();
-	if (!rt_job_is_current(&app->jobs, ticket) || app->disk.table_generation != app->workspace.generation)
+	if (rt_job_is_current(&app->jobs, ticket) && app->disk.list_again)
+	{
+		app->disk.list_again = false;
+		rt_block_free(result);
+		if (start_listing() != DD_OK) rt_flow_message(dd_string_cstr("Could not refresh the file list."));
+		return;
+	}
+	if (result == NULL || !rt_job_is_current(&app->jobs, ticket) ||
+	    app->disk.table_generation != app->workspace.generation)
 	{
 		rt_block_free(result);
 		return;
@@ -1004,25 +772,23 @@ void rt_disk_job_done(const rt_ticket ticket, const dd_block* result)
 	rt_explore_refresh();
 }
 
-// Makes folder the workspace: scans its repositories, watches it, lists it and reads the repositories' status. An empty
+// Makes folder the workspace: scans its repositories, lists it and reads the repositories' status. An empty
 // folder forgets the workspace.
 dd_status rt_disk_set_root(const dd_string folder)
 {
 	rt_app* app = rt_state();
 	rt_disk_state* ds = &app->disk;
-	rt_disk_stop();
-	if (app->shell.timer_disk)
-	{
-		(void)rt_ui_timer(RT_ACT_SHELL_TIMER_DISK, 0);
-		app->shell.timer_disk = false;
-	}
-	ds->changed_ms = 0;
+	ds->list_again = false;
+	app->index.generation = 0;
+	app->rindex.generation = 0;
 	dd_arena_free(&ds->expanded_text);
 	dd_arena_init_growable(&ds->expanded_text, rt_alloc(), RT_DISK_CHUNK);
 	ds->expanded = NULL;
 	ds->expanded_count = 0;
 	ds->expanded_cap = 0;
 	rt_workspace_set_files(NULL);
+	rt_search_note_changed();
+	if (app->search.query.len != 0) (void)rt_search_request(app->search.query);
 	if (folder.len == 0)
 	{
 		rt_workspace_reset();
@@ -1030,8 +796,6 @@ dd_status rt_disk_set_root(const dd_string folder)
 	}
 	const dd_status status = rt_workspace_scan(folder);
 	if (status != DD_OK) return status;
-	// The scan copied the root, which the watch and the listing read from here on
-	(void)rt_disk_start(app->workspace.root);
 	(void)start_listing();
 	(void)rt_workspace_status();
 	return DD_OK;

@@ -103,6 +103,29 @@ static void should_refuse_a_partial_csv_preview(rt_test_run* run)
 	                    dd_string_cstr("33 columns are rejected instead of silently truncated"));
 }
 
+static void should_style_implementation_files_and_markdown_source(rt_test_run* run)
+{
+	static const char* const paths[] = {"detail/widget.ipp", "detail/widget.TPP", "kernel.cuh", "kernel.cu", "app.mm"};
+	for (size_t i = 0; i < sizeof paths / sizeof paths[0]; ++i)
+	{
+		const txt_language lang = rt_docview_syntax(dd_string_cstr(paths[i]));
+		txt_block blocks[32];
+		size_t count = 0;
+		(void)txt_highlight_line(lang, 0, dd_string_cstr("void draw();"), (txt_block_slice){blocks, 32}, &count);
+		bool styled = false;
+		for (size_t j = 0; j < count; ++j)
+			if (blocks[j].pos == 5 && blocks[j].style == TXT_STYLE_CODE_FUNCTION) styled = true;
+		rt_test_expect_true(run, styled, dd_string_cstr(paths[i]));
+	}
+	rt_test_expect_equal_size(run, TXT_LANG_MARKDOWN, rt_docview_syntax(dd_string_cstr("notes.markdown")),
+	                          dd_string_cstr("Markdown source keeps its own syntax in Edit"));
+}
+
+static void should_style_implementation_files_and_markdown_source_case(dd_test* t)
+{
+	rt_test_case(t, should_style_implementation_files_and_markdown_source);
+}
+
 static void should_name_the_identifier_under_the_caret_case(dd_test* t)
 {
 	rt_test_case(t, should_name_the_identifier_under_the_caret);
@@ -125,6 +148,7 @@ static void should_refuse_a_partial_csv_preview_case(dd_test* t)
 
 static const dd_test_case cases[] = {
 	{"should_name_the_identifier_under_the_caret", should_name_the_identifier_under_the_caret_case},
+	{"should_style_implementation_files_and_markdown_source", should_style_implementation_files_and_markdown_source_case},
 	{"should_name_nothing_between_separators", should_name_nothing_between_separators_case},
 	{"should_parse_csv_records_without_losing_their_source", should_parse_csv_records_without_losing_their_source_case},
 	{"should_refuse_a_partial_csv_preview", should_refuse_a_partial_csv_preview_case},

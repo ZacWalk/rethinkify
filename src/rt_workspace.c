@@ -356,37 +356,6 @@ bool rt_workspace_folder_status(const size_t index, const dd_string path, rt_fol
 	return false;
 }
 
-dd_status rt_workspace_describe_status(const size_t index, dd_arena* arena, dd_string* text)
-{
-	rt_repo_status status;
-	if (!rt_workspace_repo_status(index, &status))
-	{
-		*text = ld_string_make(NULL, 0);
-		return DD_OK;
-	}
-	if (!status.known)
-	{
-		*text = status.error;
-		return DD_OK;
-	}
-	char suffix[48];
-	const uint32_t changes = status.changed + status.untracked;
-	const int32_t n = changes > 0 ? snprintf(suffix, sizeof suffix, " \xC2\xB7 %" PRIu32 " changed", (uint32_t)changes)
-	                              : 0;
-	const size_t total = status.branch.len + (size_t)(n > 0 ? n : 0);
-	if (total == 0)
-	{
-		*text = ld_string_make(NULL, 0);
-		return DD_OK;
-	}
-	const dd_slice_u8 out = dd_arena_bytes(arena, total);
-	if (out.p == NULL) return DD_NO_MEMORY;
-	if (status.branch.len != 0) memcpy(out.p, status.branch.p, status.branch.len);
-	if (n > 0) memcpy(out.p + status.branch.len, suffix, (size_t)n);
-	*text = ld_string_make(out.p, out.len);
-	return DD_OK;
-}
-
 uint32_t rt_workspace_repo_index_of(const dd_string path)
 {
 	uint32_t best = RT_WORKSPACE_NO_REPO;
@@ -610,6 +579,7 @@ dd_status rt_workspace_scan(const dd_string root)
 void rt_workspace_reset(void)
 {
 	rt_workspace_state* ws = &rt_state()->workspace;
+	ws->status_again = false;
 	rt_block_free(ws->repos);
 	ws->repos = NULL;
 	ws->repo_count = 0;
@@ -1254,6 +1224,7 @@ static dd_status start_status(const bool all, const size_t index)
 		return status;
 	}
 	++ws->started;
+	ws->status_again = false;
 	return DD_OK;
 }
 
@@ -1282,6 +1253,13 @@ dd_status rt_workspace_status_repo(const dd_string repo)
 void rt_workspace_job_done(const rt_ticket ticket, const dd_block* result)
 {
 	rt_app* app = rt_state();
+	if (rt_job_is_current(&app->jobs, ticket) && app->workspace.status_again)
+	{
+		app->workspace.status_again = false;
+		rt_block_free(result);
+		(void)rt_workspace_status();
+		return;
+	}
 	if (result == NULL)
 	{
 		if (rt_job_is_current(&app->jobs, ticket))
@@ -1297,7 +1275,9 @@ void rt_workspace_job_done(const rt_ticket ticket, const dd_block* result)
 		{
 			// The Changes view reads its baseline again after a status run, when it is shown.
 			(void)rt_changes_refresh();
-			rt_review_restart();
+			if (app->review.generation != 0 || app->review.due_ms != 0 || app->sidebar.tab == RT_TAB_REVIEW ||
+			    rt_explore_shown())
+				rt_review_restart();
 			rt_explore_refresh();
 			rt_flow_invalidate(RT_INVALID_LISTS | RT_INVALID_STATUS | RT_INVALID_EXPLORE);
 		}

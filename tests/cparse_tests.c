@@ -230,6 +230,13 @@ static void should_index_enumerators(rt_test_run* run)
 
 static void should_index_aliases_and_concepts(rt_test_run* run)
 {
+	(void)rt_test_expect_equal_string(
+	    run, dd_string_cstr("alias:notify alias:visit struct:hooks variable:hooks::read variable:table function:next"),
+	    index_dump(run, dd_string_cstr("typedef void (*notify)(int code);\n"
+	                                   "typedef int visit(void *ctx);\n"
+	                                   "struct hooks { result_t (* /* callback */ read)(int fd); };\n"
+	                                   "int (*const table)[4] = 0;\nvoid next(void);")),
+	    dd_string_cstr("callbacks, pointer members and array pointers name the declarator, not its return type"));
 	(void)rt_test_expect_equal_string(run, dd_string_cstr("alias:byte_span alias:ulong concept:small"),
 	                                  index_dump(run, dd_string_cstr("using byte_span = std::span<const char>;\n"
 	                                                                 "typedef unsigned long ulong;\n"
@@ -504,7 +511,7 @@ static void should_refresh_unsaved_and_undone_open_documents(rt_test_run* run)
 	                        dd_string_cstr("initial overlay parses")))
 	{
 		size_t count = 0;
-		const rt_symbol* syms = rt_cparse_overlay_symbols(&count);
+		const rt_symbol* syms = rt_index_symbols_in(app->symbols.symbols, &count);
 		rt_test_expect_true(run, syms != NULL && count >= 2, dd_string_cstr("overlay holds both open files"));
 		rt_symbol_view found = {0};
 		rt_test_expect_true(run, rt_index_find(dd_string_cstr("before"), rt_test_arena(run), &found) == DD_OK &&

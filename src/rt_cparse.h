@@ -63,11 +63,6 @@ dd_status rt_cparse_request(void);
 // RT_JOB_SYMBOLS: the symbols have arrived. A result with a stale generation is dropped; the block is freed either way.
 void rt_cparse_job_done(rt_ticket ticket, const dd_block* result);
 
-// The overlay of unsaved documents (rt_app.symbols): every symbol of the newest RT_JOB_SYMBOLS result, in file order; *count
-// receives their number, and the result is empty with *count 0 when there is none. Their name, scope and file ids carry the
-// overlay bit, which rt_index_name and rt_index_file_path resolve. UI thread only: the view lasts until the next result is taken.
-const rt_symbol* rt_cparse_overlay_symbols(size_t* count);
-
 // Frees the overlay block and the parse worker's arenas: at exit, after rt_jobs_stop, when no job runs.
 void rt_cparse_free(void);
 

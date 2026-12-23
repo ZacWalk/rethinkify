@@ -845,7 +845,7 @@ static bool cli_index_table(const dd_string root, cli_text* out, const dd_block*
 	if (!cli_job("/index", "the symbol index", rt_index_build(sources), RT_JOB_INDEX, rt_index_job_done)) return false;
 	const double index_job_ms = cli_ms_since(index_start);
 	const uint64_t reverse_start = sys_monotonic_ns();
-	const dd_status reversed = rt_rindex_scan(sources, NULL, reverse);
+	const dd_status reversed = rt_rindex_scan(sources, &jobs->pool, reverse);
 	if (reversed != DD_OK)
 	{
 		cli_report("/index", "the reverse index", reversed);

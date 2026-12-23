@@ -13,6 +13,7 @@
 #include "rt_test_support.h"
 
 #include "rt_app.h"
+#include "rt_flow.h"
 #include "rt_git.h"
 #include "rt_path.h"
 #include "rt_proc.h"
@@ -266,6 +267,7 @@ static void check_status_batch(rt_test_run* run, dd_string good, dd_string bad)
 			if (DD_EXPECT(t, rt_job_take(&app->jobs, RT_JOB_GIT, &ticket, &result)))
 			{
 				rt_workspace_job_done(ticket, result);
+				DD_EXPECT_EQ_U64(t, due, app->review.due_ms);
 				const uint32_t good_index = rt_workspace_repo_index_of(good);
 				const uint32_t bad_index = rt_workspace_repo_index_of(bad);
 				rt_repo_status repo;
@@ -274,9 +276,7 @@ static void check_status_batch(rt_test_run* run, dd_string good, dd_string bad)
 				DD_EXPECT(t, rt_workspace_file_status(good_index, dd_string_cstr("src/a.cpp"), &file) && file.code == 'M');
 				DD_EXPECT(t, rt_workspace_repo_status(bad_index, &repo) && !repo.known);
 				DD_EXPECT_EQ_U64(t, 0, rt_workspace_status_count(bad_index));
-				dd_string text;
-				if (DD_EXPECT_OK(t, rt_workspace_describe_status(bad_index, fake.arena, &text)))
-					rt_test_expect_equal_string(run, dd_string_cstr(message), text, dd_string_cstr("the displayed status"));
+				rt_test_expect_equal_string(run, dd_string_cstr(message), repo.error, dd_string_cstr("the status error"));
 			}
 		}
 		rt_jobs_stop(&app->jobs);
@@ -314,6 +314,85 @@ static void should_discover_git_checkouts_below_a_cmake_root(rt_test_run* run)
 		DD_EXPECT(t, rt_workspace_repo_of(child, &repo) && repo.git && rt_path_compare(child, repo.path) == 0);
 		DD_EXPECT(t, rt_workspace_repo_of(grouped, &repo) && repo.git && rt_path_compare(grouped, repo.path) == 0);
 		check_status_batch(run, child, grouped);
+	}
+	rt_workspace_reset();
+}
+
+static dd_status listing_post(void* ctx, uint64_t token, int64_t value)
+{
+	status_fake* fake = ctx;
+	if (token == RT_POST_JOB_DONE && value == RT_JOB_DISK) sys_event_set(&fake->delivered);
+	return DD_OK;
+}
+
+static void should_refresh_new_repositories_from_search(rt_test_run* run)
+{
+	dd_test* t = rt_test_of(run);
+	dd_string git, file;
+	if (!rt_test_file(run, dd_string_cstr("new/.git"), &git) ||
+	    !rt_test_file(run, dd_string_cstr("new/file.c"), &file)) return;
+	const dd_string root = rt_path_parent(rt_path_parent(git));
+	if (!DD_EXPECT_OK(t, rt_workspace_scan(root))) return;
+	rt_app* app = rt_state();
+	dd_error error = {0};
+	status_fake fake = {.arena = rt_test_arena(run), .status_lines = status_sample};
+	if (DD_EXPECT_EQ_U64(t, 0, app->workspace.repo_count) && DD_EXPECT_OK(t, sys_dir_create_chain(git, &error)) &&
+	    rt_test_write_file(run, file, dd_string_bytes(dd_string_cstr("int here;\n"))) &&
+	    DD_EXPECT_OK(t, sys_event_init(&fake.delivered, false, false, NULL)))
+	{
+		const rt_seams original = *rt_seams_get();
+		rt_seams seams = original;
+		seams.ctx = &fake;
+		seams.post = listing_post;
+		seams.run_process = fake_run;
+		rt_seams_set(&seams);
+		const dd_string saved_git = app->history.git;
+		const bool located = app->history.located;
+		const rt_view_focus focus = app->flow.focus;
+		const bool search = app->flow.mode.search;
+		const dd_string query = app->search.query;
+		const bool pending = app->search.pending;
+		const uint64_t due = app->search.due_ms;
+		const uint32_t content = app->search.content_generation;
+		const uint32_t invalid = app->flow.invalid;
+		app->history.git = dd_string_cstr("fake-git");
+		app->history.located = true;
+		app->flow.focus = RT_FOCUS_LIST;
+		app->flow.mode.search = true;
+		app->search.query = dd_string_cstr("here");
+		if (DD_EXPECT_OK(t, rt_jobs_start(&app->jobs, 1, NULL)))
+		{
+			rt_flow_refresh_focused();
+			DD_EXPECT(t, app->search.pending && app->search.content_generation != content);
+			rt_repo repo;
+			DD_EXPECT(t, rt_workspace_repo_of(file, &repo) && repo.git);
+			rt_ticket ticket;
+			const dd_block* result = NULL;
+			if (DD_EXPECT_OK(t, sys_event_wait(&fake.delivered, 5000)) &&
+			    DD_EXPECT(t, rt_job_take(&app->jobs, RT_JOB_DISK, &ticket, &result)))
+			{
+				size_t count = 0;
+				const rt_workspace_file* files = rt_workspace_files_in(result, &count);
+				bool found = false;
+				for (size_t i = 0; i < count; ++i)
+					if (dd_string_eq(dd_block_string(result, files[i].path), dd_string_cstr("new/file.c")))
+						found = files[i].repo == rt_workspace_repo_index_of(file);
+				DD_EXPECT(t, found);
+				rt_block_free(result);
+			}
+			rt_jobs_stop(&app->jobs);
+		}
+		app->flow.focus = focus;
+		app->flow.mode.search = search;
+		app->search.query = query;
+		app->search.pending = pending;
+		app->search.due_ms = due;
+		app->search.content_generation = content;
+		app->flow.invalid = invalid;
+		app->history.git = saved_git;
+		app->history.located = located;
+		rt_seams_set(&original);
+		sys_event_destroy(&fake.delivered);
 	}
 	rt_workspace_reset();
 }
@@ -373,12 +452,18 @@ static void should_discover_git_checkouts_below_a_cmake_root_case(dd_test* t)
 	rt_test_case(t, should_discover_git_checkouts_below_a_cmake_root);
 }
 
+static void should_refresh_new_repositories_from_search_case(dd_test* t)
+{
+	rt_test_case(t, should_refresh_new_repositories_from_search);
+}
+
 static const dd_test_case cases[] = {
 	{"should_unquote_paths_as_git_quotes_them", should_unquote_paths_as_git_quotes_them_case},
 	{"should_read_a_repository_status_and_its_folder_totals", should_read_a_repository_status_and_its_folder_totals_case},
 	{"should_not_read_a_status_when_git_does_not_start", should_not_read_a_status_when_git_does_not_start_case},
 	{"should_keep_git_diagnostics_without_partial_status", should_keep_git_diagnostics_without_partial_status_case},
 	{"should_discover_git_checkouts_below_a_cmake_root", should_discover_git_checkouts_below_a_cmake_root_case},
+	{"should_refresh_new_repositories_from_search", should_refresh_new_repositories_from_search_case},
 	{"should_pack_the_listing_in_tree_order", should_pack_the_listing_in_tree_order_case},
 };
 

@@ -53,9 +53,8 @@ enum
 	RT_RECENT_FILES_SHOWN = 10,
 	RT_RECENT_COMMANDS = 20,
 
-	// Projects/Count is written 0..32; the project menu lists at most RT_PROJECT_SUBMENUS.
+	// Projects/Count is written 0..32.
 	RT_PROJECTS_MAX = 32,
-	RT_PROJECT_SUBMENUS = 24,
 
 	// A document larger than this is read-only and cannot be saved (max_document_load_size).
 	RT_DOCUMENT_LOAD_MAX = 2 * 1024 * 1024,
@@ -81,12 +80,10 @@ enum
 	RT_FONT_TEXT_DEFAULT = 24,
 	RT_FONT_LIST_DEFAULT = 20,
 
-	// Timers, in milliseconds: a search waits for typing to stop, a folder change for the disk to settle, a review for
+	// Timers, in milliseconds: a search waits for typing to stop, a review for
 	// the agent to finish. The *_TICK values are the repaint delays a debounce asks for while it waits.
 	RT_SEARCH_DEBOUNCE_MS = 150,
 	RT_SEARCH_TICK_MS = 25,
-	RT_DISK_SETTLE_MS = 300,
-	RT_DISK_TICK_MS = 100,
 	RT_REVIEW_DEBOUNCE_MS = 350,
 	RT_REVIEW_TICK_MS = 100,
 };

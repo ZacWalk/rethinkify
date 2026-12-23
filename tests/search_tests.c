@@ -203,7 +203,6 @@ static void reset_workspace(const uint32_t invalid)
 	docs->clock = 0;
 	memset(docs->last_use, 0, sizeof docs->last_use);
 	rt_workspace_set_files(NULL);
-	app->disk.changed_ms = 0;
 	app->flow.invalid = invalid;
 	reset_search();
 }
@@ -330,15 +329,46 @@ static void should_search_a_file_again_when_it_changes_on_disk(rt_test_run* run)
 		if (search_now(&sj, run, "fo"))
 		{
 			rt_test_expect_equal_size(run, 1, rt_search_count(), dd_string_cstr("the shorter query hits one file"));
-			// The file changes on disk, and the watcher says so
+			// A refresh invalidates the narrowed result set.
 			if (write_file(run, "changed.txt", "food\n", &changed))
 			{
-				rt_disk_changed();
+				rt_search_note_changed();
 				if (search_now(&sj, run, "foo"))
 				{
 					rt_test_expect_equal_size(run, 2, rt_search_count(),
 					                          dd_string_cstr("the longer query reads the changed file again"));
 				}
+			}
+		}
+		jobs_stop(&sj);
+	}
+	reset_workspace(invalid);
+}
+
+static void should_drop_a_stale_answer_and_repeat_the_query(rt_test_run* run)
+{
+	reset_search();
+	rt_app* app = rt_state();
+	const uint32_t invalid = app->flow.invalid;
+	dd_string first = {0};
+	dd_string second = {0};
+	search_jobs sj;
+	if (write_file(run, "first.txt", "match\n", &first) && write_file(run, "second.txt", "other\n", &second) &&
+	    list_files(run, first, second) && jobs_start(&sj, run))
+	{
+		dd_test* t = rt_test_of(run);
+		DD_EXPECT_OK(t, rt_search_request(dd_string_cstr("match")));
+		app->search.due_ms = 0;
+		rt_search_timer();
+		rt_search_note_changed();
+		if (take_answer(&sj, run))
+		{
+			DD_EXPECT(t, app->search.pending && rt_search_count() == 0);
+			if (write_file(run, "second.txt", "match\n", &second))
+			{
+				app->search.due_ms = 0;
+				rt_search_timer();
+				if (take_answer(&sj, run)) DD_EXPECT_EQ_U64(t, 2, rt_search_count());
 			}
 		}
 		jobs_stop(&sj);
@@ -402,6 +432,47 @@ static void should_hold_no_more_text_however_long_the_box_is_typed_in(rt_test_ru
 	reset_search();
 }
 
+static void should_distinguish_text_word_and_refs_modes(rt_test_run* run)
+{
+	reset_search();
+	const uint32_t invalid = rt_state()->flow.invalid;
+	dd_string code = {0};
+	dd_string notes = {0};
+	search_jobs sj;
+	const char* c_text = "// alpha comment and \"alpha\" string\n"
+						 "int alpha_extra = 1;\n"
+						 "int alpha = 2;\n"
+						 "int use_it(void) { return alpha + alpha_extra; }\n";
+	if (write_file(run, "code.c", c_text, &code) && write_file(run, "notes.txt", "alpha in plain notes\n", &notes) &&
+	    list_files(run, code, notes) && jobs_start(&sj, run))
+	{
+		if (rt_test_expect_true(run, rt_search_run(dd_string_cstr("alpha"), RT_SEARCH_TEXT, true) == DD_OK,
+		                        dd_string_cstr("Text search starts")) &&
+		    take_answer(&sj, run))
+		{
+			rt_test_expect_equal_size(run, 7, rt_search_count(),
+			                          dd_string_cstr("Text matches comment, string, alpha_extra, alpha, and notes"));
+		}
+		if (rt_test_expect_true(run, rt_search_set_mode(RT_SEARCH_WORD) == DD_OK,
+		                        dd_string_cstr("Word search starts")) &&
+		    take_answer(&sj, run))
+		{
+			rt_test_expect_equal_size(run, 5, rt_search_count(),
+			                          dd_string_cstr("Word skips alpha_extra while matching whole words everywhere"));
+		}
+		if (rt_test_expect_true(run, rt_search_set_mode(RT_SEARCH_REFS) == DD_OK,
+		                        dd_string_cstr("Refs search starts")) &&
+		    take_answer(&sj, run))
+		{
+			rt_test_expect_equal_size(run, 2, rt_search_count(),
+			                          dd_string_cstr(
+										  "Refs matches only C identifier tokens, skipping comments/strings/notes"));
+		}
+		jobs_stop(&sj);
+	}
+	reset_workspace(invalid);
+}
+
 static void should_have_no_results_before_a_search_answers_case(dd_test* t)
 {
 	rt_test_case(t, should_have_no_results_before_a_search_answers);
@@ -437,9 +508,19 @@ static void should_search_again_when_a_search_is_refused_case(dd_test* t)
 	rt_test_case(t, should_search_again_when_a_search_is_refused);
 }
 
+static void should_drop_a_stale_answer_and_repeat_the_query_case(dd_test* t)
+{
+	rt_test_case(t, should_drop_a_stale_answer_and_repeat_the_query);
+}
+
 static void should_hold_no_more_text_however_long_the_box_is_typed_in_case(dd_test* t)
 {
 	rt_test_case(t, should_hold_no_more_text_however_long_the_box_is_typed_in);
+}
+
+static void should_distinguish_text_word_and_refs_modes_case(dd_test* t)
+{
+	rt_test_case(t, should_distinguish_text_word_and_refs_modes);
 }
 
 static const dd_test_case cases[] = {
@@ -450,9 +531,11 @@ static const dd_test_case cases[] = {
 	{"should_search_an_edited_document_again_when_the_query_grows",
      should_search_an_edited_document_again_when_the_query_grows_case},
 	{"should_search_a_file_again_when_it_changes_on_disk", should_search_a_file_again_when_it_changes_on_disk_case},
+	{"should_drop_a_stale_answer_and_repeat_the_query", should_drop_a_stale_answer_and_repeat_the_query_case},
 	{"should_search_again_when_a_search_is_refused", should_search_again_when_a_search_is_refused_case},
 	{"should_hold_no_more_text_however_long_the_box_is_typed_in",
      should_hold_no_more_text_however_long_the_box_is_typed_in_case},
+	{"should_distinguish_text_word_and_refs_modes", should_distinguish_text_word_and_refs_modes_case},
 };
 
 const dd_test_suite rt_search_suite = {"search", cases, sizeof cases / sizeof cases[0]};

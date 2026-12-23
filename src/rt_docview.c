@@ -287,12 +287,17 @@ static dd_status doc_ranges(const rt_doc* doc, ui_document* out, dd_arena* arena
 	return DD_OK;
 }
 
+txt_language rt_docview_syntax(dd_string path)
+{
+	if (rt_code_language_of(path) == RT_LANG_CPP) return TXT_LANG_CPP;
+	return txt_language_from_extension(rt_path_extension(path));
+}
+
 static void bind_code(rt_app* app, rt_doc* doc, bool plain_csv)
 {
 	rt_docview_state* d = &app->docview;
 	rt_docview_block* v = &d->view;
 	const dd_string path = rt_doc_path(doc);
-	const dd_string name = rt_path_leaf(path);
 	const uint64_t key = rt_path_key(path);
 	const rt_language lang = rt_code_language_of(path);
 	txt_buffer* buffer = rt_doc_buffer(doc);
@@ -305,15 +310,14 @@ static void bind_code(rt_app* app, rt_doc* doc, bool plain_csv)
 	ui_document document;
 	memset(&document, 0, sizeof document);
 	document.buffer = buffer;
-	document.language = plain_csv ? (uint32_t)TXT_LANG_PLAIN
-	                              : (uint32_t)txt_language_from_extension(rt_path_extension(name));
+	document.language = plain_csv ? (uint32_t)TXT_LANG_PLAIN : (uint32_t)rt_docview_syntax(path);
 	document.flags = UI_DOC_NUMBERS | UI_DOC_MINIMAP | UI_DOC_CURRENT;
 	if (app->settings.word_wrap) document.flags |= UI_DOC_WRAP;
 	if (txt_buffer_spell_check(buffer)) document.flags |= UI_DOC_SPELL;
 	if (app->settings.navigate)
 	{
 		document.flags |= UI_DOC_NAVIGATE;
-		if (!plain_csv && lang == RT_LANG_CPP) document.flags |= UI_DOC_QUERY_LINKS;
+		if (!plain_csv && lang != RT_LANG_NONE) document.flags |= UI_DOC_QUERY_LINKS;
 	}
 	if (d->hover_key != 0)
 	{
@@ -793,11 +797,16 @@ uint32_t rt_docview_fn(void* app_ctx, ui_view* view, const ui_event* e, ui_reply
 		{
 			rt_doc* doc = active_doc(app);
 			txt_selection span;
+			bool passive = false;
+			const uint32_t style = e->in.code_link.style;
+			const bool name = style == TXT_STYLE_CODE_IDENTIFIER || style == TXT_STYLE_CODE_TYPE ||
+			                  style == TXT_STYLE_CODE_FUNCTION || style == TXT_STYLE_CODE_CONSTANT;
 			if (doc != NULL && app->settings.navigate && app->flow.mode.content == RT_VIEW_EDIT_TEXT &&
-			    e->in.code_link.style != TXT_STYLE_CODE_COMMENT &&
-			    rt_resolve_link_at(rt_doc_buffer(doc), e->in.code_link.at, &span))
+			    (name || (style != TXT_STYLE_CODE_COMMENT && rt_code_language_of(rt_doc_path(doc)) == RT_LANG_CPP)) &&
+			    rt_resolve_link_at(rt_doc_buffer(doc), e->in.code_link.at, &span, &passive))
 			{
 				ui_reply_code_link(reply, span);
+				if (passive) ui_reply_bool(reply, false);
 				return UI_ANSWERED;
 			}
 			return UI_DEFAULT;
@@ -1073,4 +1082,27 @@ bool rt_docview_name_at_caret(dd_string* name)
 	rt_doc* doc = active_doc(rt_state());
 	if (doc == NULL) return false;
 	return rt_docview_word_at(rt_doc_buffer(doc), name);
+}
+
+bool rt_docview_search_term(dd_string* term)
+{
+	rt_doc* doc = active_doc(rt_state());
+	if (doc == NULL) return false;
+	txt_buffer* buffer = rt_doc_buffer(doc);
+	if (txt_buffer_has_selection(buffer))
+	{
+		const txt_selection sel = txt_buffer_selection(buffer);
+		if (sel.start.y == sel.end.y && sel.start.y >= 0 && (size_t)sel.start.y < txt_buffer_line_count(buffer) &&
+		    sel.start.x >= 0 && sel.end.x > sel.start.x)
+		{
+			const dd_string line = txt_buffer_line(buffer, (size_t)sel.start.y);
+			const size_t end = (size_t)sel.end.x <= line.len ? (size_t)sel.end.x : line.len;
+			if (end > (size_t)sel.start.x)
+			{
+				*term = ld_string_sub(line, (size_t)sel.start.x, end - (size_t)sel.start.x);
+				return true;
+			}
+		}
+	}
+	return rt_docview_word_at(buffer, term);
 }

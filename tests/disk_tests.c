@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// The disk module's cases: the settle delay, open documents, the bounded reader, and applying a listing.
+// The bounded reader and applying a listing.
 
 #include "rt_disk.h"
 
@@ -15,63 +15,6 @@
 #include "rt_test_support.h"
 
 #include <string.h>
-
-static void should_settle_once_the_changes_are_quiet_for_the_delay(rt_test_run* run)
-{
-	const uint64_t changed = 1000;
-	rt_test_expect_true(run, !rt_disk_settle_due(changed, changed + (uint64_t)RT_DISK_SETTLE_MS - 1),
-	                    dd_string_cstr("a settle is not due before the delay"));
-	rt_test_expect_true(run, rt_disk_settle_due(changed, changed + (uint64_t)RT_DISK_SETTLE_MS),
-	                    dd_string_cstr("it is due once the delay has passed"));
-	rt_test_expect_true(run, !rt_disk_settle_due(changed, 500),
-	                    dd_string_cstr("a clock that ran back settles nothing"));
-}
-
-static void should_decide_each_open_document_by_its_file(rt_test_run* run)
-{
-	rt_disk_mark mark;
-	memset(&mark, 0, sizeof mark);
-	rt_disk_facts facts =
-		{.gone = false, .found = true, .file_time = 200, .doc_time = 100, .modified = false, .active = true};
-
-	rt_test_expect_true(run, rt_disk_decide(&facts, &mark) == RT_DISK_RELOAD,
-	                    dd_string_cstr("an unedited document whose file changed is read again"));
-
-	facts.modified = true;
-	rt_test_expect_true(run, rt_disk_decide(&facts, &mark) == RT_DISK_CONFLICT,
-	                    dd_string_cstr("an edited document whose file changed keeps its edits and is said of"));
-	rt_test_expect_true(run, rt_disk_decide(&facts, &mark) == RT_DISK_NONE,
-	                    dd_string_cstr("the same change is said once"));
-	facts.file_time = 300;
-	rt_test_expect_true(run, rt_disk_decide(&facts, &mark) == RT_DISK_CONFLICT,
-	                    dd_string_cstr("a further change is said again"));
-
-	facts.file_time = facts.doc_time;
-	rt_test_expect_true(run, rt_disk_decide(&facts, &mark) == RT_DISK_NONE && mark.conflict == 0,
-	                    dd_string_cstr("when the file matches the document again nothing is said"));
-
-	facts.found = false;
-	facts.gone = true;
-	facts.modified = false;
-	facts.active = false;
-	rt_test_expect_true(run, rt_disk_decide(&facts, &mark) == RT_DISK_CLOSE,
-	                    dd_string_cstr("an unedited, inactive document whose file went is closed"));
-
-	facts.active = true;
-	rt_test_expect_true(run, rt_disk_decide(&facts, &mark) == RT_DISK_MISSING && mark.missing,
-	                    dd_string_cstr("a shown document whose file went is kept, and said so once"));
-	rt_test_expect_true(run, rt_disk_decide(&facts, &mark) == RT_DISK_NONE,
-	                    dd_string_cstr("a missing file is not said again"));
-
-	facts.gone = false;
-	facts.found = false;
-	rt_test_expect_true(run, rt_disk_decide(&facts, &mark) == RT_DISK_NONE,
-	                    dd_string_cstr("a file that cannot be read now is left as it was"));
-	facts.found = true;
-	facts.file_time = facts.doc_time;
-	rt_test_expect_true(run, rt_disk_decide(&facts, &mark) == RT_DISK_NONE && !mark.missing,
-	                    dd_string_cstr("a file that is back clears the missing mark"));
-}
 
 static void should_read_a_file_whole_and_refuse_a_larger_one(rt_test_run* run)
 {
@@ -261,25 +204,12 @@ static void should_submit_a_genuinely_empty_index_catalog(dd_test* t)
 	rt_test_case(t, genuine_empty_catalog);
 }
 
-static void should_settle_once_the_changes_are_quiet_for_the_delay_case(dd_test* t)
-{
-	rt_test_case(t, should_settle_once_the_changes_are_quiet_for_the_delay);
-}
-
-static void should_decide_each_open_document_by_its_file_case(dd_test* t)
-{
-	rt_test_case(t, should_decide_each_open_document_by_its_file);
-}
-
 static void should_read_a_file_whole_and_refuse_a_larger_one_case(dd_test* t)
 {
 	rt_test_case(t, should_read_a_file_whole_and_refuse_a_larger_one);
 }
 
 static const dd_test_case cases[] = {
-	{"should_settle_once_the_changes_are_quiet_for_the_delay",
-     should_settle_once_the_changes_are_quiet_for_the_delay_case},
-	{"should_decide_each_open_document_by_its_file", should_decide_each_open_document_by_its_file_case},
 	{"should_read_a_file_whole_and_refuse_a_larger_one", should_read_a_file_whole_and_refuse_a_larger_one_case},
 	{"should_keep_indexes_when_the_source_array_is_refused", should_keep_indexes_when_the_source_array_is_refused},
 	{"should_keep_indexes_when_a_source_path_cannot_be_joined",

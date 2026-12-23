@@ -19,7 +19,7 @@
 static txt_buffer* buffer_with(const char* text)
 {
 	txt_buffer* buffer = NULL;
-	const txt_buffer_config config = {rt_alloc()};
+	const txt_buffer_config config = {.alloc = rt_alloc()};
 	if (txt_buffer_create(&config, rt_alloc(), &buffer) != DD_OK) return NULL;
 	if (txt_buffer_set_text(buffer, dd_string_cstr(text)) != DD_OK)
 	{

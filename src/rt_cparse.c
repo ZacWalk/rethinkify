@@ -92,6 +92,7 @@ typedef struct cp_parser
 	bool expect_tag_name;
 	bool in_base_clause;
 	bool is_function;
+	bool pointer_declarator;
 	bool seen_assign;
 	bool is_using;
 	bool is_typedef;
@@ -323,6 +324,7 @@ static void cp_reset_declaration(cp_parser* p)
 	p->expect_tag_name = false;
 	p->in_base_clause = false;
 	p->is_function = false;
+	p->pointer_declarator = false;
 	p->seen_assign = false;
 	p->is_using = false;
 	p->is_typedef = false;
@@ -429,9 +431,45 @@ static rt_block_metrics cp_skip_block(cp_parser* p, const uint32_t open_line)
 	return bm;
 }
 
+static bool cp_next_code(rt_lexer* lexer, rt_token* token)
+{
+	while (rt_lex_next(lexer, token))
+		if (token->kind != RT_TOK_COMMENT) return !token->in_directive;
+	return false;
+}
+
+// In Result (*callback)(Args), the name is inside the parentheses, not the return type before them.
+// Look ahead without consuming tokens: the identifier index still needs the parameter and type names.
+static bool cp_pointer_name(cp_parser* p)
+{
+	rt_lexer la = p->lex;
+	rt_token t;
+	if (!cp_next_code(&la, &t) || !cp_punct_is(la.text, &t, "*")) return false;
+	do
+	{
+		if (!cp_next_code(&la, &t)) return false;
+	} while (cp_punct_is(la.text, &t, "*") || t.keyword == RT_KW_CONST ||
+	         cp_text_is(rt_token_text(la.text, &t), "volatile") || cp_text_is(rt_token_text(la.text, &t), "restrict"));
+	if (t.kind != RT_TOK_IDENTIFIER || t.keyword != RT_KW_NONE) return false;
+	const rt_token name = t;
+	if (!cp_next_code(&la, &t) || !cp_punct_is(la.text, &t, ")") || !cp_next_code(&la, &t) ||
+	    (!cp_punct_is(la.text, &t, "(") && !cp_punct_is(la.text, &t, "[")))
+		return false;
+	p->tag_kind = RT_SYM_UNKNOWN;
+	p->qualifier.len = 0;
+	cp_set_pending(p, rt_token_text(la.text, &name), name.offset, name.line, name.column);
+	return true;
+}
+
 static void cp_open_paren(cp_parser* p)
 {
-	if (p->is_function || p->seen_assign || p->pending.len == 0 || p->tag_kind != RT_SYM_UNKNOWN) return;
+	if (p->is_function || p->seen_assign || p->pointer_declarator) return;
+	if (cp_pointer_name(p))
+	{
+		p->pointer_declarator = true;
+		return;
+	}
+	if (p->pending.len == 0 || p->tag_kind != RT_SYM_UNKNOWN) return;
 
 	if (cp_is_transparent_call(cp_buf_text(&p->pending)))
 	{
@@ -557,8 +595,9 @@ static void cp_end_declaration(cp_parser* p)
 	const dd_string no_scope = ld_string_make(NULL, 0);
 	if (p->is_function && p->func_name.len != 0)
 	{
-		cp_emit(p, cp_buf_text(&p->func_name), cp_buf_text(&p->func_qualifier), RT_SYM_FUNCTION, p->func_offset,
-		        p->func_line, p->func_column, 0);
+		cp_emit(p, cp_buf_text(&p->func_name), cp_buf_text(&p->func_qualifier),
+		        p->is_typedef ? RT_SYM_TYPE_ALIAS : RT_SYM_FUNCTION, p->func_offset, p->func_line, p->func_column,
+		        p->is_typedef ? RT_SYMBOL_DEFINITION : 0);
 	}
 	else if (p->is_concept && p->alias_name.len != 0)
 	{
@@ -1397,17 +1436,6 @@ void rt_cparse_job_done(rt_ticket ticket, const dd_block* result)
 	}
 	replace_overlay(state, result);
 	rt_flow_invalidate(RT_INVALID_STATUS);
-}
-
-const rt_symbol* rt_cparse_overlay_symbols(size_t* count)
-{
-	*count = 0;
-	const dd_block* block = rt_state()->symbols.symbols;
-	if (block == NULL)
-	{
-		return NULL;
-	}
-	return rt_index_symbols_in(block, count);
 }
 
 void rt_cparse_free(void)
