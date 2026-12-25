@@ -22,6 +22,7 @@
 #include "rt_proc.h"
 #include "rt_review.h"
 #include "rt_seams.h"
+#include "rt_ui.h"
 #include "rt_workspace.h"
 
 #include "libdesktop/sys/listing.h"
@@ -402,7 +403,7 @@ static bool is_read(rt_doc* doc)
 }
 
 // C++ shows_changes_of: a file of a git repository, not a binary one.
-static bool shows_changes_of(dd_string path)
+bool rt_changes_can_show_git(dd_string path)
 {
 	rt_repo repo;
 	if (!rt_workspace_repo_of(path, &repo) || !repo.git) return false;
@@ -446,8 +447,7 @@ static void describe(rt_app* app, const rt_changes_model* m)
 	else if (against_disk && (m->flags & RT_CHANGES_HEAD_MISSING) != 0)
 	{
 		ld_string_buf_add(&b, name);
-		ld_string_buf_add(&b, dd_string_cstr(
-								  " is no longer on disk: Save writes it back. Escape goes back to the editor."));
+		ld_string_buf_add(&b, dd_string_cstr(" is no longer on disk: Save writes it back."));
 	}
 	else if ((m->flags & RT_CHANGES_WORKING_MISSING) != 0 &&
 	         ((m->flags & RT_CHANGES_HEAD_MISSING) != 0 || m->removed == 0))
@@ -473,13 +473,35 @@ static void describe(rt_app* app, const rt_changes_model* m)
 		ld_string_buf_add_u64(&b, m->removed);
 		ld_string_buf_add(&b, dd_string_cstr(" against "));
 		ld_string_buf_add(&b, against);
-		ld_string_buf_add(&b, dd_string_cstr(". Escape goes back to the editor."));
+		ld_string_buf_add(&b, dd_string_cstr("."));
 	}
 	rt_chrome_set_message(ld_string_buf_text(&b));
 	dd_arena_restore(&c->build, mark);
 }
 
-// Makes a result the current one, once it is the newest run's and Changes is shown.
+// Clean files retain their normal navigation links and rendered previews.
+static void sync_layout(rt_app* app)
+{
+	rt_changes_state* c = &app->changes;
+	if (!c->automatic) return;
+	const bool show = app->settings.navigate && !app->settings.diff_markers && app->diff.change_count != 0;
+	if (show == c->shown) return;
+	c->shown = show;
+	if (show)
+	{
+		describe(app, (const rt_changes_model*)c->model.block);
+		if (app->flow.focus == RT_FOCUS_TEXT) rt_flow_set_focus(RT_FOCUS_DIFF);
+		rt_doc* doc = rt_docs_active(&app->docs);
+		if (doc != NULL) rt_diffview_reveal(txt_buffer_cursor(rt_doc_buffer(doc)).y);
+	}
+	else
+	{
+		if (app->flow.focus == RT_FOCUS_DIFF) rt_flow_set_focus(RT_FOCUS_TEXT);
+		rt_chrome_set_message((dd_string){0});
+	}
+	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_STATUS);
+}
+
 static void show_model(rt_app* app, const dd_block* result)
 {
 	rt_changes_state* c = &app->changes;
@@ -493,7 +515,13 @@ static void show_model(rt_app* app, const dd_block* result)
 	app->diff.change_count = m->change_count;
 	app->diff.current_change = RT_DIFF_NO_CHANGE;
 	app->diff.cursor_row = RT_DIFF_NO_CHANGE;
-	describe(app, m);
+	if (c->automatic)
+	{
+		const bool was_shown = c->shown;
+		sync_layout(app);
+		if ((was_shown && c->shown) || (m->flags & RT_CHANGES_GIT_FAILED) != 0) describe(app, m);
+	}
+	else describe(app, m);
 	if (c->reveal_pending && rt_path_compare(dd_block_string(result, m->path), c->path) == 0)
 	{
 		c->reveal_pending = false;
@@ -570,7 +598,7 @@ static dd_status refresh_against_head(rt_app* app, rt_changes_state* c, rt_doc* 
 	in.relative = relative_of(c, c->path, repo.path);
 	in.git = rt_git_executable();
 	in.rev = dd_string_cstr("HEAD");
-	in.has_checkpoint = rt_review_has_checkpoint();
+	in.has_checkpoint = !c->automatic && rt_review_has_checkpoint();
 	if (in.has_checkpoint)
 	{
 		dd_string head;
@@ -610,9 +638,9 @@ dd_status rt_changes_refresh(void)
 {
 	rt_app* app = rt_state();
 	rt_changes_state* c = &app->changes;
-	if (!c->shown || c->path.len == 0) return DD_OK;
+	if (c->path.len == 0 || c->timer) return DD_OK;
 	ensure_arenas(c);
-	const bool missing = !c->against_disk && working_file_missing(c->path);
+	const bool missing = !c->automatic && !c->against_disk && working_file_missing(c->path);
 	rt_doc* doc = doc_of(app, c->path);
 	if (!missing && doc == NULL)
 	{
@@ -631,10 +659,82 @@ dd_status rt_changes_refresh(void)
 	return status;
 }
 
+static void stop_timer(rt_changes_state* c)
+{
+	if (c->timer) (void)rt_ui_timer(RT_ACT_SHELL_TIMER_CHANGES, 0);
+	c->timer = false;
+}
+
+void rt_changes_timer(void)
+{
+	rt_changes_state* c = &rt_state()->changes;
+	if (!c->timer) return;
+	stop_timer(c);
+	(void)rt_changes_refresh();
+}
+
+void rt_changes_sync_document(void)
+{
+	rt_app* app = rt_state();
+	rt_changes_state* c = &app->changes;
+	if (c->shown && !c->automatic) return;
+	rt_doc* doc = rt_docs_active(&app->docs);
+	if (doc == NULL || app->flow.changes_folder.len != 0 || !is_read(doc) || rt_doc_is_truncated(doc) ||
+	    rt_doc_encoding(doc) == RT_ENC_BINARY)
+	{
+		rt_changes_close();
+		return;
+	}
+	const dd_string path = rt_doc_path(doc);
+	txt_buffer* buffer = rt_doc_buffer(doc);
+	const bool git = rt_changes_can_show_git(path) && rt_git_executable().len != 0 &&
+	                 rt_doc_encoding(doc) != RT_ENC_UTF16LE && rt_doc_encoding(doc) != RT_ENC_UTF16BE;
+	if (!git && !(can_compare_with_disk(doc) && txt_buffer_is_modified(buffer)))
+	{
+		rt_changes_close();
+		return;
+	}
+	const uint64_t revision = txt_buffer_revision(buffer);
+	const bool same = c->automatic && c->against_disk == !git && rt_path_compare(c->path, path) == 0;
+	if (same && c->revision == revision)
+	{
+		sync_layout(app);
+		return;
+	}
+	if (!same)
+	{
+		rt_changes_close();
+		ensure_arenas(c);
+		set_path(c, path);
+		c->automatic = true;
+		c->against_disk = !git;
+	}
+	c->revision = revision;
+	c->generation = 0;
+	clear_model(app);
+	sync_layout(app);
+	stop_timer(c);
+	// Coalesce typing, including undo, before packing the text and reading HEAD again.
+	if (same && !app->settings.navigate && rt_ui_timer(RT_ACT_SHELL_TIMER_CHANGES, 200) == DD_OK) c->timer = true;
+	else (void)rt_changes_refresh();
+}
+
+void rt_changes_set_markers(bool markers)
+{
+	rt_app* app = rt_state();
+	app->settings.diff_markers = markers;
+	if (markers && !app->changes.automatic) rt_changes_close();
+	sync_layout(app);
+	rt_flow_invalidate(RT_INVALID_STATUS | RT_INVALID_DOCUMENT);
+}
+
 static void show_path(rt_app* app, dd_string path, bool against_disk)
 {
+	if (!app->settings.navigate) rt_flow_set_navigating(true);
+	app->flow.changes_folder = (dd_string){0};
 	rt_changes_state* c = &app->changes;
-	const bool newly = !c->shown || c->against_disk != against_disk;
+	stop_timer(c);
+	const bool newly = !c->shown || c->against_disk != against_disk || c->automatic;
 	const bool different_path = rt_path_compare(c->path, path) != 0;
 	set_path(c, path);
 	if (newly || different_path)
@@ -647,6 +747,7 @@ static void show_path(rt_app* app, dd_string path, bool against_disk)
 	}
 	c->shown = true;
 	c->against_disk = against_disk;
+	c->automatic = false;
 	if (newly) rt_flow_set_focus(RT_FOCUS_DIFF);
 }
 
@@ -670,7 +771,7 @@ dd_status rt_changes_show(dd_string path, bool against_disk)
 
 	// Changes against HEAD: the Explore view gives way, as C++ show_changes does
 	if (rt_explore_shown()) rt_explore_toggle();
-	if (!shows_changes_of(path))
+	if (!rt_changes_can_show_git(path))
 	{
 		rt_chrome_set_message(dd_string_cstr("Only a file in a git repository has changes to show."));
 		return DD_INVALID_ARGUMENT;
@@ -709,16 +810,28 @@ void rt_changes_job_done(rt_ticket ticket, const dd_block* result)
 			break;
 		}
 	}
-	if (!c->shown || ticket.generation != c->generation)
+	if (ticket.generation != c->generation || (!c->shown && !c->automatic))
 	{
 		rt_block_free(result);
 		return;
 	}
 	c->pending = false;
+	if (c->automatic)
+	{
+		rt_doc* doc = rt_docs_active(&app->docs);
+		if (doc == NULL || rt_path_compare(rt_doc_path(doc), c->path) != 0 ||
+		    txt_buffer_revision(rt_doc_buffer(doc)) != c->revision)
+		{
+			rt_block_free(result);
+			rt_flow_invalidate(RT_INVALID_DOCUMENT);
+			return;
+		}
+	}
 	if (result != NULL) show_model(app, result);
 	else
 	{
 		clear_model(app);
+		sync_layout(app);
 		rt_flow_invalidate(RT_INVALID_DOCUMENT);
 		rt_flow_message(dd_string_cstr("Could not calculate changes for this file."));
 	}
@@ -765,9 +878,11 @@ void rt_changes_close(void)
 {
 	rt_app* app = rt_state();
 	rt_changes_state* c = &app->changes;
-	if (!c->shown) return;
+	if (!c->shown && !c->automatic) return;
+	stop_timer(c);
 	const bool had_focus = app->flow.focus == RT_FOCUS_DIFF;
 	c->shown = false;
+	c->automatic = false;
 	c->against_disk = false;
 	c->pending = false;
 	c->generation = 0;
@@ -807,8 +922,7 @@ void rt_changes_open_row(const size_t row)
 		rt_flow_message(dd_string_cstr("Could not open the working file."));
 		return;
 	}
-	rt_flow_record();
-	rt_changes_close();
+	rt_changes_set_markers(true);
 	(void)rt_flow_open_path(path, line, 0);
 	dd_arena_restore(build, mark);
 }
@@ -825,7 +939,7 @@ dd_string rt_changes_path(void)
 const rt_changes_model* rt_changes_current(void)
 {
 	const rt_changes_state* c = &rt_state()->changes;
-	return c->shown && c->model.block != NULL ? (const rt_changes_model*)c->model.block : NULL;
+	return (const rt_changes_model*)c->model.block;
 }
 
 bool rt_changes_pending(void)

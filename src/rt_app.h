@@ -85,8 +85,10 @@ enum rt_action
 enum rt_shell_action
 {
 	RT_ACT_SHELL_TIMER_SEARCH = RT_ACT_SHELL + 1,
+	RT_ACT_SHELL_TIMER_JOBS = RT_ACT_SHELL + 2,
 	RT_ACT_SHELL_TIMER_REVIEW = RT_ACT_SHELL + 3,
 	RT_ACT_SHELL_JOB_DONE = RT_ACT_SHELL + 4,
+	RT_ACT_SHELL_TIMER_CHANGES = RT_ACT_SHELL + 5,
 };
 
 // The documents open now, by slot. A slot is taken by rt_docs_add and given up by rt_docs_remove or by the eviction

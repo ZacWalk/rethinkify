@@ -14,6 +14,7 @@
 #include "rt_app.h"
 #include "rt_chrome.h"
 #include "rt_cmd.h"
+#include "rt_cparse.h"
 #include "rt_disk.h"
 #include "rt_docview.h"
 #include "rt_explore.h"
@@ -163,6 +164,7 @@ dd_status rt_ui_open(const bool offscreen, const pf_placement* placement)
 	ui_window* w = pf_window_ui(RT_WINDOW_MAIN);
 	ui_window_set_slots(w, (ui_slot_list){main_slots, sizeof main_slots / sizeof main_slots[0]});
 	status = ui_window_set_view(w, RT_SLOT_TITLE, rt_ui_title_view(), rt_chrome_title_fn, NULL);
+	if (status == DD_OK) status = rt_ui_timer(RT_ACT_SHELL_TIMER_JOBS, 500);
 	if (status == DD_OK) status = ui_window_set_view(w, RT_SLOT_STATUS, rt_ui_status_view(), rt_chrome_status_fn, NULL);
 	if (status == DD_OK) status = ui_window_set_view(w, RT_SLOT_SIDEBAR, rt_ui_sidebar_view(), rt_sidebar_fn, NULL);
 	if (status == DD_OK) status = rt_history_init(w);
@@ -234,6 +236,7 @@ void rt_ui_sync(void)
 		}
 	}
 
+	if (!explore && (bits & (RT_INVALID_DOCUMENT | RT_INVALID_EXPLORE)) != 0) rt_changes_sync_document();
 	if ((bits & RT_INVALID_TITLE) != 0) rt_chrome_sync_title();
 	if ((bits & (RT_INVALID_STATUS | RT_INVALID_DOCUMENT)) != 0) rt_chrome_sync_status();
 	if ((bits & (RT_INVALID_LISTS | RT_INVALID_REVIEW)) != 0) rt_sidebar_sync(bits);
@@ -246,6 +249,8 @@ void rt_ui_sync(void)
 		if ((bits & (RT_INVALID_DOCUMENT | RT_INVALID_EXPLORE)) != 0) rt_docview_sync(bits);
 		if ((bits & (RT_INVALID_DOCUMENT | RT_INVALID_EXPLORE | RT_INVALID_STATUS)) != 0) rt_docview_sync_scope();
 	}
+	// The documents view asks for the symbols when it binds an edit; an edit made while Explore shows is asked for here.
+	if ((bits & RT_INVALID_DOCUMENT) != 0) (void)rt_cparse_refresh();
 	if (rt_cmd_refresh()) ui_commands_changed(w);
 	rt_updates_show();
 }
@@ -337,7 +342,7 @@ uint32_t rt_ui_common(ui_view* view, const ui_event* e, ui_reply* reply)
 			ui_reply_bool(reply, false);
 			return UI_ANSWERED;
 		}
-		rt_state()->shell.closing = true;
+		rt_main_prepare_close();
 		ui_reply_bool(reply, true);
 		return UI_ANSWERED;
 	case UI_EV_POSTED: return handle_posted(&e->in.posted);

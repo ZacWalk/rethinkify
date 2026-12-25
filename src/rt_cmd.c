@@ -25,6 +25,7 @@
 #include "libdesktop/platform/clipboard.h"
 #include "libdesktop/platform/window.h"
 #include "libdesktop/sys/info.h"
+#include "libdesktop/sys/log.h"
 #include "libdesktop/ui/agent.h"
 
 #include <stdio.h>
@@ -984,8 +985,7 @@ static void toggle_changes(void)
 	                            (target && rt_path_compare(path, active_path()) == 0);
 	if (rt_state()->changes.shown && !rt_state()->changes.against_disk && back_to_editor)
 	{
-		rt_flow_record();
-		rt_changes_close();
+		rt_changes_set_markers(true);
 	}
 	else if (target && !folder)
 	{
@@ -1027,10 +1027,22 @@ static void copy_prompt(void)
 	dd_arena_free(&arena);
 }
 
-// Help > Send Crash Reports (C++ set_send_crash_reports): the setting is kept and saved, and the message says what follows.
+// Help > Send Crash Reports (C++ set_send_crash_reports): the setting is kept and saved at once, since the next start
+// reads it to decide whether to send what a crash leaves, and the message says what follows.
 static void set_send_crash_reports(bool on)
 {
-	rt_state()->settings.send_crash_reports = on;
+	rt_app* app = rt_state();
+	app->settings.send_crash_reports = on;
+	if (app->ini != NULL)
+	{
+		sys_settings_begin(app->ini);
+		const bool set = rt_settings_save_send_crash_reports(app->ini, on);
+		dd_error error = {0};
+		const dd_status status = sys_settings_commit(app->ini, &error);
+		if (!set || status != DD_OK)
+			sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("Save SendCrashReports"),
+			              dd_status_name(set ? status : DD_IO));
+	}
 	rt_chrome_set_message(
 		on ? dd_string_cstr("A crash will be reported to diffractor.com by the start after it, so it can be fixed.")
 		   : dd_string_cstr("Crash reports are no longer sent."));
@@ -1147,7 +1159,7 @@ static void run_command(uint32_t index)
 	case RT_CMD_FILE_SAVE_AS: rt_flow_show_save_as(); break;
 	case RT_CMD_FILE_SAVE_ALL: (void)rt_flow_save_all(); break;
 	case RT_CMD_FILE_COMPARE_DISK:
-		if (changes && against_disk) rt_changes_close();
+		if (changes && against_disk) rt_changes_set_markers(true);
 		else if (doc) (void)rt_changes_show(rt_doc_path(doc), true);
 		break;
 	case RT_CMD_FILE_RELOAD: (void)rt_flow_reload_active(); break;

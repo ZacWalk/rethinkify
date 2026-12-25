@@ -82,9 +82,9 @@ opens it, out of sight, when it runs. `open`,
 |------|------|-------|---------|
 | `open` | read | `path`, the full path of a file or folder; `line` and `column`, 1-based, for a file; `wait_s` (15, at most 60) | Opens the folder as the workspace, or the file at the line and column, and answers with [the view](#the-view) and `settled` once nothing has been busy for 150 ms, or when `wait_s` runs out |
 | `document_read` | read | `start_line` (1) and `line_count` (200, at most 2000) | The active document's lines as `text`, with `path`, `total_lines`, `start_line`, `end_line`, `modified`, `read_only`, `cursor` and the `selection` when there is one |
-| `document_edit` | write | `text`; `start_line` and `end_line`, 1-based and inclusive: an `end_line` one less than `start_line` inserts, and no range replaces the whole document; `save`, or `save_as` with a full path | Makes the edit one undo step, saves when asked, and answers `total_lines`, `modified`, `saved` and `path`. A read-only document, a range outside the document, and `save` for a document with no path on disk fail |
+| `document_edit` | write | `text`; `start_line` and `end_line`, 1-based and inclusive: an `end_line` one less than `start_line` inserts, and no range replaces the whole document; `save`, or `save_as` with a full path | Makes the edit one undo step, saves when asked, and answers `total_lines`, `modified`, `saved` and `path`. A read-only document, a range outside the document, `save` for a document with no path on disk, and a `save_as` path that cannot be saved to fail before anything changes. Once the edit is made the call succeeds: a save that then fails, or waits on the window's overwrite question because the file changed on disk, answers `saved` false and says why in the text, so a retry must not repeat the edit. Save As lists the folder again |
 | `search_files` | read | `query`; `limit` (100, at most 1000); `wait_s` (15, at most 60) | Shows the Search panel, waits for the folder's listing and the search ([how it searches](design.md#search-in-files)), and answers `query`, `settled`, `total` and the `matches`, each with `file`, `line`, `column` and `text` |
-| `symbols` | read | `scope`: `file` (the default) or `workspace`; `query`, a case-insensitive part of a name or a scope; `sort`: `default`, `complexity` or `size`; `limit` (100, at most 1000) | `total` and the symbols, each with `name`, `scope`, `kind`, `file`, `line`, `end_line`, `lines`, `column`, `complexity` (Cognitive Complexity) and `max_nesting`. Both scopes use open files as edited. A Markdown file lists its headings ([the indexes](design.md#the-indexes-and-navigation)) |
+| `symbols` | read | `scope`: `file` (the default) or `workspace`; `query`, a case-insensitive part of a name or a scope; `sort`: `default`, `complexity` or `size`; `limit` (100, at most 1000) | `total` and the symbols, each with `name`, `scope`, `kind`, `file`, `line`, `end_line`, `lines`, `column`, `complexity` (Cognitive Complexity) and `max_nesting`. Both scopes use open files as edited: the call waits, up to 15 s, until the open documents' latest edits are parsed. A Markdown file lists its headings ([the indexes](design.md#the-indexes-and-navigation)) |
 | `references` | read | `symbol`; `limit` (100, at most 500) | The uses of a C or C++ identifier outside comments and strings, the active file's and its repository's first: `symbol`, `total`, `limit_reached` and the `matches`, each with `file`, `line`, `column`, `enclosing` and `text` |
 | `git_status` | read | `refresh`, to read git's status again | Each repository's `name`, `path`, `git`, `status_known`, `branch`, `upstream`, `ahead`, `behind`, `changed`, `untracked` and `files`, each with `path`, `code`, `added` and `removed` (-1 when unknown), waiting up to 15 s for git |
 | `review` | read | `action`: `list` (the default), `checkpoint`, `clear_checkpoint`, `mark_reviewed` (which marks a `path` the list gives as reviewed), `note` (with `path`, `line` and `text`) or `prompt`; `refresh`, to read git's status and the changes again | The review ([its levels and signals](review.md#levels-and-the-queue), [its design](design.md#review-checkpoint-and-changes)), waiting up to 30 s for it, the checkpoint and git: `baseline`, `since_checkpoint`, the `files` - each with `path`, `rel_path`, `group` (`needs_eyes`, `skim` or `reviewed`), `code`, `added`, `removed`, `complexity_delta`, `test`, `binary`, its `findings` and the `functions` it changed - the `notes`, and how many files are `left`. `prompt` answers with the prompt Copy as Prompt makes |
@@ -105,14 +105,14 @@ have acted:
 |-------|---------------|
 | `folder` | The workspace folder |
 | `document`, `modified` | The active document's path, null when there is none, and whether it holds unsaved edits |
-| `view` | `text`, `history`, `explore`, `markdown`, `csv`, `hex`, `changes` or `compare with disk` |
+| `view` | `text`, `history`, `explore`, `markdown`, `csv`, `hex`, `folder changes`, `changes` or `compare with disk` |
 | `mode` | `navigate` or `edit` |
 | `panel` | `files`, `search` or `review` |
 | `search` | The search's text, while the Search panel shows |
 | `keyboard` | What has the keyboard: `editor`, `folder browser`, `search panel`, `review queue`, `address box`, `changes` or `explore` |
 | `repository`, `project` | The document's repository and project, when it has them |
 | `projects` | How many projects the folder holds |
-| `baseline` | `HEAD`, or the checkpoint's label |
+| `baseline` | The review baseline: `HEAD` or the checkpoint's label |
 | `review_left`, `notes` | Files left in the loaded review (zero before the first review), and notes written |
 | `zoom`, `full_screen` | The text's size as a percentage of its default, and whether the window fills the screen |
 | `sidebar_overview`, `sidebar_filter` | The overview is always false. The filter is present when set |
@@ -127,6 +127,11 @@ indexing C/C++ symbols and reverse index, building Explore model, reading git's 
 reading the changes for the review, setting the checkpoint, reading the trends from history, checking new dependencies
 online, reading the file on disk to compare, reading the file's changes against the baseline, loading commit
 details and searching the files.
+
+`mode` stays `navigate` when a document shows a diff. Use `press` in the `status` view with `Markers`, `Inline`
+or `Side by side`, then `wait_until_idle` before inspecting the result. A clean file keeps its normal view.
+`Edit` shows source with margin markers and hides the layout buttons. The automatic Git comparison uses HEAD
+even when `baseline` names a review checkpoint.
 
 `view_history` (`F4`) switches between Navigate and History. The History views are `commits`, `changed-files`
 and `patch`. Run `view_refresh_folder` (`F5`) after external changes and wait for idle before reading results.

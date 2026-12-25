@@ -113,6 +113,7 @@ void rt_index_job_done(rt_ticket ticket, const dd_block* result)
 	rt_input_init(slot, result);
 	rt_input* previous = state->input;
 	state->input = slot;
+	state->published = ticket.generation;
 	if (previous != NULL) rt_input_release(previous);
 	rt_explore_refresh();
 	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_STATUS | RT_INVALID_EXPLORE);

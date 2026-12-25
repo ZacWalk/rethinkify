@@ -1639,7 +1639,8 @@ static void check_one(rt_deps_ecosystem ecosystem, dd_string name, dd_arena* are
 	dd_string body = none();
 	dd_error error;
 	memset(&error, 0, sizeof error);
-	if (seams->fetch_text(seams->ctx, url, arena, &status, &body, &error) != DD_OK) status = 0;
+	if (seams->fetch_text(seams->ctx, url, &rt_state()->jobs.stopping, arena, &status, &body, &error) != DD_OK)
+		status = 0;
 	(void)rt_deps_parse_registry(ecosystem, status, body, arena, out);
 	if (status == 0)
 	{

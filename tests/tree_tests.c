@@ -163,6 +163,35 @@ static void should_show_the_entries_of_an_open_folder_at_their_depth(rt_test_run
 	listing_clear();
 }
 
+static void should_restore_open_folders_only_in_the_saved_workspace(rt_test_run* run)
+{
+	const sys_settings_config config = {.max_entries = 8, .max_bytes = 4096};
+	const dd_slice_u8 storage = dd_arena_bytes(rt_test_arena(run), sys_settings_size(&config));
+	sys_settings* ini = NULL;
+	if (!rt_test_expect_true(run, sys_settings_open_overlay(storage, &config, NULL, &ini) == DD_OK,
+	                         dd_string_cstr("private settings")) || !listing_set(run)) return;
+	rt_app* app = rt_state();
+	const dd_string saved_root = app->flow.root;
+	const rt_disk_state saved_disk = app->disk;
+	app->disk = (rt_disk_state){0};
+	dd_arena_init_growable(&app->disk.expanded_text, rt_alloc(), 4096);
+	app->flow.root = dd_string_cstr("workspace");
+	(void)rows_now();
+	send_expand(key_at(0), true);
+	(void)rows_now();
+	send_expand(key_at(2), true);
+	rt_test_expect_true(run, rt_tree_save_layout(ini) == DD_OK, dd_string_cstr("save the open folders"));
+	rt_tree_free();
+	rt_test_expect_true(run, rt_tree_restore_layout(ini, dd_string_cstr("other")) == DD_OK && rows_now() == 4,
+	                    dd_string_cstr("other workspaces start closed"));
+	rt_test_expect_true(run, rt_tree_restore_layout(ini, app->flow.root) == DD_OK && rows_now() == 7 &&
+	                         app->disk.expanded_count == 2, dd_string_cstr("restore both levels before listing"));
+	dd_arena_free(&app->disk.expanded_text);
+	app->disk = saved_disk;
+	app->flow.root = saved_root;
+	listing_clear();
+}
+
 static void should_show_only_what_a_category_filter_matches_and_the_folders_holding_it(rt_test_run* run)
 {
 	if (!listing_set(run)) return;
@@ -344,7 +373,13 @@ static void should_mark_project_folders_without_duplicating_the_hierarchy_case(d
 {
 	rt_test_case(t, should_mark_project_folders_without_duplicating_the_hierarchy);
 }
+static void should_restore_open_folders_only_in_the_saved_workspace_case(dd_test* t)
+{
+	rt_test_case(t, should_restore_open_folders_only_in_the_saved_workspace);
+}
+
 static const dd_test_case cases[] = {
+	{"should_restore_open_folders_only_in_the_saved_workspace", should_restore_open_folders_only_in_the_saved_workspace_case},
 	{"should_list_the_top_level_and_hide_the_entries_of_a_shut_folder",
      should_list_the_top_level_and_hide_the_entries_of_a_shut_folder_case},
 	{"should_show_the_entries_of_an_open_folder_at_their_depth",

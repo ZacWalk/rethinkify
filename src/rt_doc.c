@@ -13,6 +13,7 @@
 #include "libdesktop/sys/file.h"
 #include "libdesktop/sys/path.h"
 #include "libdesktop/sys/system.h"
+#include "libdesktop/text/number.h"
 #include "libdesktop/text/utf.h"
 
 #include <string.h>
@@ -37,10 +38,11 @@ typedef struct rt_doc_block
 	uint32_t flags;      // RT_DOC_FLAG_*
 	uint32_t zero;
 	uint64_t disk_time;
+	uint64_t fingerprint;
 	dd_ref text; // the text, its line breaks as LF; for a binary file, its bytes
 } rt_doc_block;
 
-_Static_assert(sizeof(rt_doc_block) == 48, "rt_doc_block is 48 bytes");
+_Static_assert(sizeof(rt_doc_block) == 56, "rt_doc_block is 56 bytes");
 
 typedef struct rt_doc_draft
 {
@@ -49,6 +51,7 @@ typedef struct rt_doc_draft
 	bool has_bom;
 	bool truncated;
 	uint64_t disk_time;
+	uint64_t fingerprint;
 	dd_string text;
 } rt_doc_draft;
 
@@ -63,6 +66,7 @@ struct rt_doc
 	bool has_bom;
 	bool truncated;
 	uint64_t disk_time;
+	uint64_t fingerprint;
 };
 
 // ---- Helpers ----------------------------------------------------------------------------------------------------------
@@ -215,6 +219,7 @@ static void layout_doc(dd_packer* p, const void* draft_value)
 	b->line_ending = (int32_t)d->line_ending;
 	b->flags = (d->has_bom ? RT_DOC_FLAG_BOM : 0) | (d->truncated ? RT_DOC_FLAG_TRUNCATED : 0);
 	b->zero = 0;
+	b->fingerprint = d->fingerprint;
 	b->disk_time = d->disk_time;
 	b->text = text;
 }
@@ -236,14 +241,16 @@ dd_status rt_doc_new(const dd_string path, rt_doc** out)
 	doc->path = dd_arena_string(&doc->arena, path);
 	if (doc->path.p == NULL)
 	{
-		dd_arena_free(&doc->arena);
+		arena = doc->arena;
+		dd_arena_free(&arena);
 		return DD_NO_MEMORY;
 	}
 	const txt_buffer_config config = {.alloc = rt_alloc()};
 	const dd_status status = txt_buffer_create(&config, rt_alloc(), &doc->buffer);
 	if (status != DD_OK)
 	{
-		dd_arena_free(&doc->arena);
+		arena = doc->arena;
+		dd_arena_free(&arena);
 		return status;
 	}
 	doc->encoding = RT_ENC_UTF8;
@@ -259,14 +266,6 @@ void rt_doc_free(rt_doc* doc)
 	txt_buffer_destroy(doc->buffer, rt_alloc());
 	rt_block_free(doc->reload);
 	dd_arena_free(&arena);
-}
-
-dd_status rt_doc_set_path(rt_doc* doc, const dd_string path)
-{
-	const dd_string copy = dd_arena_string(&doc->arena, path);
-	if (copy.p == NULL) return DD_NO_MEMORY;
-	doc->path = copy;
-	return DD_OK;
 }
 
 // ---- Accessors --------------------------------------------------------------------------------------------------------
@@ -327,6 +326,7 @@ dd_string rt_doc_path(const rt_doc* doc)
 
 rt_doc_type rt_doc_kind(const rt_doc* doc)
 {
+	if (doc->path.len == 0 && txt_buffer_is_read_only(doc->buffer)) return RT_DOC_MARKDOWN;
 	return rt_doc_type_of(doc->path, doc->encoding);
 }
 
@@ -434,8 +434,8 @@ bool rt_doc_spell_checks(const dd_string path)
 // ---- Reading ----------------------------------------------------------------------------------------------------------
 
 // UTF-16 units in the byte order given, transcoded to UTF-8 in scratch. The units are read into scratch first.
-static dd_status transcode_utf16(const dd_view_u8 bytes, const bool big_endian, dd_arena* scratch, uint8_t** out,
-                                 size_t* out_len)
+static dd_status transcode_utf16(const dd_view_u8 bytes, const bool big_endian, const bool truncated, dd_arena* scratch,
+                                 uint8_t** out, size_t* out_len)
 {
 	const size_t units = bytes.len / 2;
 	uint16_t* u = dd_arena_array(scratch, units, sizeof *u, _Alignof(uint16_t));
@@ -444,9 +444,17 @@ static dd_status transcode_utf16(const dd_view_u8 bytes, const bool big_endian, 
 	{
 		const uint8_t a = bytes.p[2 * i];
 		const uint8_t b = bytes.p[2 * i + 1];
-		u[i] = big_endian ? (uint16_t)((a << 8) | b) : (uint16_t)(a | (b << 8));
+		u[i] = (uint16_t)(big_endian ? (a << 8) | b : a | (b << 8));
 	}
-	const dd_view_u16 view = ld_view_u16_make(u, units);
+	bool high = false;
+	for (size_t i = 0; i < units; ++i)
+	{
+		const bool low = u[i] >= 0xDC00 && u[i] <= 0xDFFF;
+		if (high != low) return DD_MALFORMED;
+		high = u[i] >= 0xD800 && u[i] <= 0xDBFF;
+	}
+	if (high && !truncated) return DD_MALFORMED;
+	const dd_view_u16 view = ld_view_u16_make(u, high ? units - 1 : units);
 	const size_t cap = txt_utf16_to_utf8_size(view);
 	uint8_t* text = dd_arena_alloc_uninit(scratch, cap == 0 ? 1 : cap, 1);
 	if (text == NULL) return DD_NO_MEMORY;
@@ -471,12 +479,17 @@ static dd_status transcode_utf32(const dd_view_u8 bytes, const bool big_endian, 
 		const uint8_t* b = bytes.p + 4 * i;
 		uint32_t cp = big_endian ? ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3]
 		                         : ((uint32_t)b[3] << 24) | ((uint32_t)b[2] << 16) | ((uint32_t)b[1] << 8) | b[0];
-		if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+		if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return DD_MALFORMED;
 		written += txt_utf8_encode(cp, ld_slice_u8_make(text + written, 4));
 	}
 	*out = text;
 	*out_len = written;
 	return DD_OK;
+}
+
+static uint64_t fingerprint(const dd_view_u8 bytes)
+{
+	return (((uint64_t)bytes.len + 1) << 32) | txt_number_crc32c(bytes);
 }
 
 // Reads path as rt_doc_read reads it: its flags and its text, decoded into scratch, with every line break as LF.
@@ -555,10 +568,16 @@ static dd_status read_draft(const dd_string path, dd_arena* scratch, rt_doc_draf
 	}
 	sys_file_close(&file);
 
+	if (got != want)
+	{
+		set_error(error, DD_CHANGED, "The file changed while it was being read.");
+		return DD_CHANGED;
+	}
 	const dd_view_u8 data = ld_view_u8_make(bytes, got);
 	rt_doc_draft draft;
 	memset(&draft, 0, sizeof draft);
 	draft.disk_time = disk_time;
+	draft.fingerprint = fingerprint(data);
 	draft.truncated = truncated;
 
 	if (rt_doc_is_binary(data, path))
@@ -580,14 +599,21 @@ static dd_status read_draft(const dd_string path, dd_arena* scratch, rt_doc_draf
 
 		uint8_t* text = bytes + bom;
 		size_t text_len = length - bom;
-		dd_status decoded = DD_OK;
-		if (draft.encoding == RT_ENC_UTF16LE || draft.encoding == RT_ENC_UTF16BE)
+		const bool wide16 = draft.encoding == RT_ENC_UTF16LE || draft.encoding == RT_ENC_UTF16BE;
+		const bool wide32 = draft.encoding == RT_ENC_UTF32LE || draft.encoding == RT_ENC_UTF32BE;
+		if (!truncated && ((wide16 && text_len % 2 != 0) || (wide32 && text_len % 4 != 0)))
 		{
-			decoded = transcode_utf16(ld_view_u8_make(text, text_len), draft.encoding == RT_ENC_UTF16BE, scratch, &text,
-			                          &text_len);
+			set_error(error, DD_MALFORMED, "The file ends with an incomplete Unicode code unit.");
+			return DD_MALFORMED;
+		}
+		dd_status decoded = DD_OK;
+		if (wide16)
+		{
+			decoded = transcode_utf16(ld_view_u8_make(text, text_len), draft.encoding == RT_ENC_UTF16BE, truncated,
+			                          scratch, &text, &text_len);
 			if (decoded != DD_OK) set_error(error, decoded, "The file's UTF-16 text does not decode.");
 		}
-		else if (draft.encoding == RT_ENC_UTF32LE || draft.encoding == RT_ENC_UTF32BE)
+		else if (wide32)
 		{
 			decoded = transcode_utf32(ld_view_u8_make(text, text_len), draft.encoding == RT_ENC_UTF32BE, scratch, &text,
 			                          &text_len);
@@ -653,8 +679,8 @@ bool rt_doc_confirm_unchanged(rt_doc* doc, const dd_block* read)
 		return false;
 	const rt_doc_block* h = (const rt_doc_block*)read;
 	const rt_line_ending ending = doc->line_ending == RT_EOL_AUTOMATIC ? rt_default_line_ending() : doc->line_ending;
-	if (doc->encoding != (rt_encoding)h->encoding || ending != (rt_line_ending)h->line_ending ||
-	    doc->has_bom != ((h->flags & RT_DOC_FLAG_BOM) != 0) ||
+	if (doc->fingerprint != h->fingerprint || doc->encoding != (rt_encoding)h->encoding ||
+	    ending != (rt_line_ending)h->line_ending || doc->has_bom != ((h->flags & RT_DOC_FLAG_BOM) != 0) ||
 	    doc->truncated != ((h->flags & RT_DOC_FLAG_TRUNCATED) != 0))
 		return false;
 	doc->disk_time = h->disk_time;
@@ -685,6 +711,7 @@ dd_status rt_doc_fill(rt_doc* doc, const dd_block* read)
 	doc->has_bom = (h->flags & RT_DOC_FLAG_BOM) != 0;
 	doc->truncated = (h->flags & RT_DOC_FLAG_TRUNCATED) != 0;
 	doc->disk_time = h->disk_time;
+	doc->fingerprint = h->fingerprint;
 
 	txt_buffer_reset(doc->buffer);
 	txt_buffer_set_read_only(doc->buffer, binary || doc->truncated);
@@ -698,7 +725,8 @@ dd_status rt_doc_fill(rt_doc* doc, const dd_block* read)
 typedef struct rt_doc_out
 {
 	sys_file file;
-	uint64_t at;  // the file offset buf[0] is written at
+	uint64_t at; // the file offset buf[0] is written at
+	uint32_t crc;
 	uint8_t* buf; // RT_DOC_WRITE_CHUNK bytes of the scratch arena
 	size_t len;   // the bytes buf holds
 	rt_encoding encoding;
@@ -708,6 +736,7 @@ typedef struct rt_doc_out
 
 static void out_flush(rt_doc_out* o)
 {
+	o->crc = txt_number_crc32c_update(o->crc, ld_view_u8_make(o->buf, o->len));
 	size_t written = 0;
 	while (o->status == DD_OK && written < o->len)
 	{
@@ -793,7 +822,63 @@ static void out_byte_order_mark(rt_doc_out* o)
 }
 
 // Writes the document into a new file at path, which must not exist. The lines go out one at a time through the chunk.
-static dd_status write_document(rt_doc* doc, const dd_string path, dd_arena* scratch, dd_error* error)
+// The fingerprint of the file at path, read through one open that keeps writers out on Windows (POSIX has no such share
+// mode), with the size and time the file had while it was held in *held. A read that comes out shorter or longer than the
+// file's size answers DD_CHANGED: the fingerprint of a prefix is never given as the file's.
+static dd_status held_fingerprint(const dd_string path, uint64_t* value, sys_file_info* held, dd_error* error)
+{
+	sys_open_mode mode;
+	memset(&mode, 0, sizeof mode);
+	mode.access = SYS_ACCESS_READ;
+	mode.disposition = SYS_OPEN_EXISTING;
+	mode.share = SYS_SHARE_READ | SYS_SHARE_DELETE;
+	mode.sequential = true;
+	sys_file file;
+	memset(&file, 0, sizeof file);
+	dd_status status = sys_file_open(path, mode, &file, error);
+	if (status != DD_OK) return status;
+	uint64_t length = 0;
+	status = sys_file_size(&file, &length, error);
+	if (status == DD_OK && length > RT_DOCUMENT_LOAD_MAX)
+		status = dd_fail(error, DD_LIMIT,
+		                 dd_string_cstr("The target exceeds the document limit. Save to another name."));
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, rt_alloc(), RT_DOC_WRITE_CHUNK);
+	const size_t want = (size_t)length;
+	const dd_slice_u8 bytes = status == DD_OK ? dd_arena_bytes(&scratch, want + 1) : dd_slice_u8_make(NULL, 0);
+	if (status == DD_OK && bytes.p == NULL)
+		status = dd_fail(error, DD_NO_MEMORY, dd_string_cstr("Cannot verify the target file."));
+	size_t got = 0;
+	while (status == DD_OK && got < want)
+	{
+		size_t done = 0;
+		status = sys_file_read_at(&file, got, dd_slice_u8_make(bytes.p + got, want - got), &done, error);
+		if (status == DD_OK && done == 0) break;
+		got += done;
+	}
+	size_t past = 0;
+	if (status == DD_OK) status = sys_file_read_at(&file, want, dd_slice_u8_make(bytes.p + want, 1), &past, error);
+	if (status == DD_OK && (got != want || past != 0))
+		status = dd_fail(error, DD_CHANGED, dd_string_cstr("The target changed while it was read."));
+	if (status == DD_OK) *value = fingerprint(ld_view_u8_make(bytes.p, got));
+	if (status == DD_OK && held != NULL) status = sys_path_info(path, held, error);
+	sys_file_close(&file);
+	dd_arena_free(&scratch);
+	return status;
+}
+
+dd_status rt_doc_disk_fingerprint(const dd_string path, uint64_t* value, dd_error* error)
+{
+	return held_fingerprint(path, value, NULL, error);
+}
+
+uint64_t rt_doc_saved_fingerprint(const rt_doc* doc)
+{
+	return doc->fingerprint;
+}
+
+static dd_status write_document(rt_doc* doc, const dd_string path, const uint64_t expected, dd_arena* scratch,
+                                dd_error* error)
 {
 	const rt_line_ending effective = doc->line_ending == RT_EOL_AUTOMATIC || doc->line_ending == RT_EOL_BINARY
 	                                     ? rt_default_line_ending()
@@ -850,6 +935,7 @@ static dd_status write_document(rt_doc* doc, const dd_string path, dd_arena* scr
 	rt_doc_out o;
 	memset(&o, 0, sizeof o);
 	o.file = file;
+	o.crc = TXT_NUMBER_CRC32C_INIT;
 	o.encoding = doc->encoding;
 	o.status = DD_OK;
 	o.buf = dd_arena_alloc_uninit(scratch, RT_DOC_WRITE_CHUNK, 8);
@@ -885,20 +971,42 @@ static dd_status write_document(rt_doc* doc, const dd_string path, dd_arena* scr
 		return o.status;
 	}
 
-	// The old file is replaced whole, so a failed replacement leaves it as it was.
-	st = sys_path_replace(temp, path, &se);
+	// Recheck after staging, including after an asynchronous overwrite prompt. Neither system replaces a file only if it is
+	// unchanged, so the check is made as near the replace as it can be: the fingerprint is read with writers kept out
+	// (on Windows), and the size and time it had then are compared again just before the replace. What remains is the
+	// moment between that last look and the replace, and a write that changes neither the size nor the time the file
+	// system keeps.
+	if (expected == 0) st = sys_path_rename(temp, path, &se);
+	else
+	{
+		uint64_t current = 0;
+		sys_file_info held;
+		memset(&held, 0, sizeof held);
+		st = held_fingerprint(path, &current, &held, &se);
+		if (st == DD_OK && current != expected)
+			st = dd_fail(&se, DD_CHANGED, dd_string_cstr("The target changed during the save."));
+		if (st == DD_OK)
+		{
+			sys_file_info now;
+			st = sys_path_info(path, &now, &se);
+			if (st == DD_OK && (now.size != held.size || now.modified != held.modified))
+				st = dd_fail(&se, DD_CHANGED, dd_string_cstr("The target changed during the save."));
+		}
+		if (st == DD_OK) st = sys_path_replace(temp, path, &se);
+	}
 	if (st != DD_OK)
 	{
-		sys_path_delete(temp, &se);
 		(void)dd_fail(error, se.status, dd_string_cstr(se.text));
+		sys_path_delete(temp, &se);
 		return st;
 	}
+	doc->fingerprint = ((o.at + 1) << 32) | (o.crc ^ UINT32_MAX);
 	return DD_OK;
 }
 
-dd_status rt_doc_save(rt_doc* doc, const dd_string path, dd_arena* scratch, dd_error* error)
+dd_status rt_doc_save(rt_doc* doc, const dd_string path, const uint64_t expected, dd_arena* scratch, dd_error* error)
 {
-	if (txt_buffer_is_read_only(doc->buffer))
+	if (doc->disk_time == RT_DISK_TIME_PLACEHOLDER || txt_buffer_is_read_only(doc->buffer))
 	{
 		set_error(error, DD_ACCESS_DENIED, "The document is read-only, so it is not written back.");
 		return DD_ACCESS_DENIED;
@@ -908,12 +1016,21 @@ dd_status rt_doc_save(rt_doc* doc, const dd_string path, dd_arena* scratch, dd_e
 		set_error(error, DD_INVALID_ARGUMENT, "The path is empty, longer than the program allows, or has a NUL.");
 		return DD_INVALID_ARGUMENT;
 	}
+	const dd_arena_mark before = dd_arena_save(&doc->arena);
+	const dd_string target = rt_path_compare(doc->path, path) == 0 ? doc->path : dd_arena_string(&doc->arena, path);
+	if (target.p == NULL) return dd_fail(error, DD_NO_MEMORY, dd_string_cstr("Cannot store the new file name."));
 	const dd_arena_mark mark = dd_arena_save(scratch);
-	const dd_status status = write_document(doc, path, scratch, error);
+	const dd_status status = write_document(doc, path, expected, scratch, error);
 	dd_arena_restore(scratch, mark);
-	if (status != DD_OK) return status;
+	if (status != DD_OK)
+	{
+		dd_arena_restore(&doc->arena, before);
+		return status;
+	}
 
-	txt_buffer_set_modified(doc->buffer, false);
+	doc->path = target;
+	txt_buffer_mark_saved(doc->buffer);
+	doc->disk_time = 2;
 	dd_error se;
 	memset(&se, 0, sizeof se);
 	sys_file_info info;

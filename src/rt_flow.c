@@ -39,7 +39,6 @@
 #include "libdesktop/sys/path.h"
 #include "libdesktop/sys/system.h"
 #include "libdesktop/text/buffer.h"
-#include "libdesktop/text/number.h"
 #include "libdesktop/text/utf.h"
 #include "libdesktop/ui.h"
 
@@ -447,6 +446,8 @@ static void release_document(rt_doc* doc)
 	if (doc == NULL) return;
 	const dd_string path = rt_doc_path(doc);
 	cancel_reads(path);
+	if (flow()->question_doc == doc) flow()->question_doc = NULL;
+	if (flow()->save_as_doc == doc) flow()->save_as_doc = NULL;
 	rt_disk_mark* mark = mark_of(path, false);
 	if (mark != NULL) *mark = (rt_disk_mark){0};
 	rt_doc_free(doc);
@@ -497,6 +498,7 @@ static dd_status open_new_document(const dd_string path, rt_doc** out)
 	dd_status status = rt_doc_new(path, &doc);
 	if (status != DD_OK) return status;
 	rt_doc_set_disk_time(doc, RT_DISK_TIME_PLACEHOLDER);
+	txt_buffer_set_read_only(rt_doc_buffer(doc), true);
 	status = add_document(doc);
 	if (status != DD_OK)
 	{
@@ -514,7 +516,7 @@ static void forget_document(rt_doc* doc)
 {
 	rt_app* app = rt_state();
 	const bool was_active = rt_docs_active(&app->docs) == doc;
-	const bool changes_of_it = rt_changes_shown() && same_path(rt_changes_path(), rt_doc_path(doc));
+	const bool changes_of_it = same_path(rt_changes_path(), rt_doc_path(doc));
 	rt_doc* removed = rt_docs_remove(&app->docs, doc);
 	if (removed == NULL) return;
 	if (changes_of_it) rt_changes_close();
@@ -538,6 +540,7 @@ static void activate(rt_doc* doc)
 {
 	rt_app* app = rt_state();
 	rt_flow_state* f = &app->flow;
+	f->changes_folder = (dd_string){0};
 	(void)rt_docs_use(&app->docs, doc);
 	apply_spell_mode(doc);
 	const dd_string path = rt_doc_path(doc);
@@ -567,12 +570,7 @@ static void activate(rt_doc* doc)
 		if (index == RT_WORKSPACE_NO_REPO || !rt_workspace_repo_status((size_t)index, &status) || !status.known)
 			(void)rt_workspace_status_repo(repo.path);
 	}
-	if (rt_changes_shown() && !same_path(rt_changes_path(), path))
-	{
-		const bool against_disk = app->changes.against_disk;
-		if (!against_disk && in_git_repo(path)) (void)rt_changes_show(path, false);
-		else rt_changes_close();
-	}
+	if (app->changes.path.len != 0 && !same_path(rt_changes_path(), path)) rt_changes_close();
 	if (rt_explore_shown()) rt_explore_refresh();
 	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_DOCUMENT | RT_INVALID_LISTS | RT_INVALID_STATUS);
 }
@@ -819,8 +817,8 @@ static void reveal_loaded(rt_doc* doc, const flow_target* target)
 
 // A read's result fills its document: for a reload, the message the bar shows; for an open, the document made active and the
 // place revealed (C++ load_doc's completion and reload_document's).
-static void fill_loaded(rt_doc* doc, const dd_string path, const dd_block* result, const uint64_t fingerprint,
-                        const bool reload, const bool discard, const flow_target* target)
+static void fill_loaded(rt_doc* doc, const dd_string path, const dd_block* result, const bool reload,
+                        const bool discard, const flow_target* target)
 {
 	rt_app* app = rt_state();
 	flow_reload_delta delta = {0};
@@ -835,13 +833,16 @@ static void fill_loaded(rt_doc* doc, const dd_string path, const dd_block* resul
 			sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("reload changed lines"), dd_status_name(status));
 	}
 	dd_arena_free(&scratch);
-	if (filled != DD_OK) return;
+	if (filled != DD_OK)
+	{
+		rt_flow_message(dd_string_cstr("Could not load the document into memory."));
+		return;
+	}
 	rt_disk_mark* mark = mark_of(path, true);
 	if (mark != NULL)
 	{
 		mark->conflict = 0;
 		mark->content_conflict = false;
-		mark->saved_text = fingerprint;
 		if (reload) mark->missing = false;
 	}
 	rt_search_note_changed();
@@ -868,12 +869,12 @@ static void fill_loaded(rt_doc* doc, const dd_string path, const dd_block* resul
 			}
 		}
 	}
-	else if (active)
+	else if (active && app->flow.changes_folder.len == 0)
 	{
 		activate(doc);
 		reveal_loaded(doc, target);
 	}
-	if (rt_changes_shown() && same_path(rt_changes_path(), path)) (void)rt_changes_refresh();
+	if (rt_changes_shown() && !app->changes.automatic && same_path(rt_changes_path(), path)) (void)rt_changes_refresh();
 	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_DOCUMENT | RT_INVALID_LISTS | RT_INVALID_STATUS);
 }
 
@@ -898,16 +899,10 @@ void rt_flow_job_done(const rt_ticket ticket, const dd_block* result)
 	const bool verify = (request->flags & RT_FLOW_LOAD_VERIFY) != 0;
 	if (!f->obsolete[slot] && !file_gone(path) && !superseded(f, slot, path, ticket.generation))
 		doc = rt_docs_find(&app->docs, path);
-	uint64_t fingerprint = 0;
-	if (doc != NULL && result != NULL)
-	{
-		const dd_string text = rt_doc_read_text(result);
-		fingerprint = ((uint64_t)(text.len + 1) << 32) | txt_number_crc32c(dd_string_bytes(text));
-	}
 	if (doc != NULL && verify && result != NULL)
 	{
 		rt_disk_mark* mark = mark_of(path, false);
-		const bool same = mark != NULL && mark->saved_text == fingerprint && rt_doc_confirm_unchanged(doc, result);
+		const bool same = rt_doc_confirm_unchanged(doc, result);
 		if (mark != NULL)
 		{
 			mark->content_conflict = !same && doc_modified(doc);
@@ -939,7 +934,7 @@ void rt_flow_job_done(const rt_ticket ticket, const dd_block* result)
 		say(parts, 3);
 		rt_flow_invalidate(RT_INVALID_STATUS);
 	}
-	else if (doc != NULL) fill_loaded(doc, path, result, fingerprint, reload, discard, &target);
+	else if (doc != NULL) fill_loaded(doc, path, result, reload, discard, &target);
 	rt_block_free(result);
 	rt_input_release(input);
 	if (verify && f->verifying == ticket.generation) f->verifying = 0;
@@ -959,6 +954,7 @@ void rt_flow_free(void)
 	dd_arena_free(&f->scratch);
 	f->history_count = 0;
 	f->history_at = 0;
+	f->changes_folder = (dd_string){0};
 	f->root = (dd_string){0};
 	f->load_path = (dd_string){0};
 	f->load_doc = NULL;
@@ -967,6 +963,7 @@ void rt_flow_free(void)
 	f->pending = RT_AFTER_NONE;
 	f->question_doc = NULL;
 	f->question_path = (dd_string){0};
+	f->save_as_doc = NULL;
 }
 
 // C++ load_doc: makes the document of path the active one. A document whose file changed, or was never read, is read again
@@ -1106,6 +1103,7 @@ dd_status rt_flow_set_root(const dd_string folder)
 				dd_arena_free(&f->root_text);
 				f->root_text = fresh;
 				f->root = copy;
+				f->changes_folder = (dd_string){0};
 				rt_review_reset_workspace();
 				rt_history_reset_workspace();
 				rt_explore_reset_workspace();
@@ -1278,51 +1276,33 @@ dd_status rt_flow_start(const dd_string argument, const bool agent)
 
 // ---- Saving ----------------------------------------------------------------------------------------------------------
 
-// rt_doc_read_text normalizes line endings. Keep the same fingerprint after Save without making a second text copy.
-static uint64_t saved_fingerprint(const txt_buffer* buffer)
-{
-	const size_t lines = txt_buffer_line_count(buffer);
-	uint32_t crc = TXT_NUMBER_CRC32C_INIT;
-	uint64_t length = 0;
-	for (size_t i = 0; i < lines; ++i)
-	{
-		if (i != 0)
-		{
-			crc = txt_number_crc32c_update(crc, dd_string_bytes(dd_string_cstr("\n")));
-			++length;
-		}
-		const dd_string line = txt_buffer_line(buffer, i);
-		crc = txt_number_crc32c_update(crc, dd_string_bytes(line));
-		length += line.len;
-	}
-	crc ^= UINT32_MAX;
-	return ((length + 1) << 32) | crc;
-}
-
 // Writes doc to path (C++ save_to_file): the document has that path once the write succeeds.
-static dd_status write_document(rt_doc* doc, const dd_string path, dd_error* error)
+static dd_status write_document(rt_doc* doc, const dd_string path, const uint64_t expected, dd_error* error)
 {
+	const rt_doc* owner = rt_docs_find(&rt_state()->docs, path);
+	if (owner != NULL && owner != doc)
+		return dd_fail(error, DD_EXISTS, dd_string_cstr("Another open document owns that path."));
+	const dd_string previous = rt_doc_path(doc);
 	dd_arena scratch;
 	dd_arena_init_growable(&scratch, rt_alloc(), RT_DOC_WRITE_CHUNK);
-	dd_status status = rt_doc_save(doc, path, &scratch, error);
+	const dd_status status = rt_doc_save(doc, path, expected, &scratch, error);
 	dd_arena_free(&scratch);
 	if (status == DD_OK)
 	{
-		cancel_reads(rt_doc_path(doc));
-		if (!same_path(rt_doc_path(doc), path))
+		cancel_reads(previous);
+		if (!same_path(previous, path))
 		{
-			rt_disk_mark* old = mark_of(rt_doc_path(doc), false);
+			rt_disk_mark* old = mark_of(previous, false);
 			if (old != NULL) *old = (rt_disk_mark){0};
-			status = rt_doc_set_path(doc, path);
 		}
 		rt_disk_mark* mark = mark_of(path, true);
-		if (mark != NULL) *mark = (rt_disk_mark){.key = mark->key, .saved_text = saved_fingerprint(rt_doc_buffer(doc))};
+		if (mark != NULL) *mark = (rt_disk_mark){.key = mark->key};
 	}
 	return status;
 }
 
 // Saves doc to path and tells the places that show it (C++ save_active_doc after its checks).
-static dd_status do_save(rt_doc* doc, const dd_string path, const bool save_as)
+static dd_status do_save(rt_doc* doc, const dd_string path, const bool save_as, const uint64_t expected)
 {
 	dd_arena tmp;
 	dd_arena_init_growable(&tmp, rt_alloc(), FLOW_ARENA_CHUNK);
@@ -1330,7 +1310,7 @@ static dd_status do_save(rt_doc* doc, const dd_string path, const bool save_as)
 	dd_status status = copy_text(&tmp, path, &target);
 	dd_error error;
 	memset(&error, 0, sizeof error);
-	if (status == DD_OK) status = write_document(doc, target, &error);
+	if (status == DD_OK) status = write_document(doc, target, expected, &error);
 	if (status != DD_OK)
 	{
 		const dd_string parts[] = {dd_string_cstr("Could not save "), target, dd_string_cstr(": "),
@@ -1342,7 +1322,13 @@ static dd_status do_save(rt_doc* doc, const dd_string path, const bool save_as)
 	if (rt_docs_active(&rt_state()->docs) == doc) set_startup_document(target);
 	rt_repo repo;
 	if (rt_workspace_repo_of(target, &repo)) (void)rt_workspace_status_repo(repo.path);
-	if (save_as) (void)rt_disk_list();
+	if (save_as)
+	{
+		// The new file joins the listing, and the rebuild of the indexes that follows it.
+		rt_app* app = rt_state();
+		if (rt_job_running(&app->jobs, RT_JOB_DISK)) app->disk.list_again = true;
+		else (void)rt_disk_list();
+	}
 	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_LISTS | RT_INVALID_DOCUMENT);
 	dd_arena_free(&tmp);
 	return DD_OK;
@@ -1353,15 +1339,16 @@ static void on_discard_answer(void* ctx, const rt_answer answer);
 static void on_save_answer(void* ctx, const rt_answer answer);
 
 // C++ confirm_overwrite_external_changes: a save over a file changed on disk since it was read asks first.
-static dd_status ask_overwrite(rt_doc* doc, const dd_string path)
+static dd_status ask_overwrite(rt_doc* doc, const dd_string path, const uint64_t expected)
 {
+	if (rt_main_question_open()) return DD_LIMIT;
 	rt_flow_state* f = flow();
 	dd_string copy = dd_string_make(NULL, 0);
 	if (copy_text(&f->text, path, &copy) != DD_OK) return DD_NO_MEMORY;
 	f->question_path = copy;
+	f->question_fingerprint = expected;
 	f->question_doc = doc;
-	const dd_string text = dd_string_cstr(
-		"This file has been modified on disk since it was opened. Overwrite those changes?");
+	const dd_string text = dd_string_cstr("The target file already exists or has changed on disk. Overwrite it?");
 	if (!rt_main_ask(text, RT_ASK_YES_NO, on_overwrite_answer, NULL))
 	{
 		f->question_doc = NULL;
@@ -1380,68 +1367,83 @@ static void on_overwrite_answer(void* ctx, const rt_answer answer)
 	dd_string path = dd_string_make(NULL, 0);
 	const dd_status copied = copy_text(&tmp, f->question_path, &path);
 	f->question_doc = NULL;
-	if (copied == DD_OK && answer == RT_ANSWER_YES && is_open(doc)) (void)do_save(doc, path, false);
+	if (copied == DD_OK && answer == RT_ANSWER_YES && doc != NULL && is_open(doc))
+		(void)do_save(doc, path, !same_path(path, rt_doc_path(doc)), f->question_fingerprint);
 	dd_arena_free(&tmp);
 }
 
-static bool changed_on_disk(const rt_doc* doc, const dd_string path)
+static dd_status check_target(rt_doc* doc, const dd_string path, uint64_t* expected)
 {
-	const uint64_t disk = rt_doc_disk_time(doc);
-	if (disk <= RT_DISK_TIME_PLACEHOLDER || !same_path(path, rt_doc_path(doc))) return false;
+	if (txt_buffer_is_read_only(rt_doc_buffer(doc)) || rt_doc_disk_time(doc) == RT_DISK_TIME_PLACEHOLDER)
+	{
+		rt_flow_message(dd_string_cstr("Cannot save a loading or read-only document."));
+		return DD_ACCESS_DENIED;
+	}
+	const rt_doc* owner = rt_docs_find(&rt_state()->docs, path);
+	if (owner != NULL && owner != doc)
+	{
+		rt_flow_message(dd_string_cstr("That file is already open in another document."));
+		return DD_EXISTS;
+	}
 	const flow_file file = file_at(path);
+	if (!file.exists) return DD_OK; // the final rename never replaces an intervening create
+	dd_error error = {0};
+	const dd_status status = rt_doc_disk_fingerprint(path, expected, &error);
+	if (status != DD_OK)
+	{
+		rt_flow_message(dd_string_cstr(error.text));
+		return status;
+	}
 	const rt_disk_mark* mark = mark_of(path, false);
-	return file.exists &&
-	       ((mark != NULL && mark->content_conflict) || (file.modified != 0 && disk_time_of(file.modified) != disk));
+	if (!same_path(path, rt_doc_path(doc)) || rt_doc_saved_fingerprint(doc) != *expected ||
+	    (mark != NULL && mark->content_conflict) || disk_time_of(file.modified) != rt_doc_disk_time(doc))
+		return DD_CHANGED;
+	return DD_OK;
 }
 
 // A save over a changed file is asked about first.
 static dd_status save_active_doc(rt_doc* doc, const dd_string path, const bool save_as)
 {
-	if (changed_on_disk(doc, path)) return ask_overwrite(doc, path);
-	return do_save(doc, path, save_as);
-}
-
-static bool can_save_in_batch(const rt_doc* doc)
-{
-	const dd_string path = rt_doc_path(doc);
-	if (!changed_on_disk(doc, path)) return true;
-	const dd_string parts[] = {dd_string_cstr("Save All stopped: "), path,
-	                           dd_string_cstr(" changed on disk. Review it or save it individually.")};
-	say(parts, sizeof parts / sizeof parts[0]);
-	return false;
+	uint64_t expected = 0;
+	const dd_status status = check_target(doc, path, &expected);
+	if (status == DD_CHANGED && expected != 0) return ask_overwrite(doc, path, expected);
+	if (status != DD_OK) return status;
+	return do_save(doc, path, save_as, expected);
 }
 
 static dd_status save_all_documents(void)
 {
 	rt_docs* docs = &rt_state()->docs;
 	rt_doc* pending[RT_RESIDENT_DOCUMENTS];
+	uint64_t targets[RT_RESIDENT_DOCUMENTS] = {0};
 	size_t count = 0;
 	for (size_t i = 0; i < RT_RESIDENT_DOCUMENTS; ++i)
 	{
 		rt_doc* doc = docs->slot[i];
-		if (doc == NULL || !doc_modified(doc) || !saved_path(rt_doc_path(doc))) continue;
-		if (!can_save_in_batch(doc)) return DD_ACCESS_DENIED;
+		if (doc == NULL || !doc_modified(doc)) continue;
+		if (!saved_path(rt_doc_path(doc)) || check_target(doc, rt_doc_path(doc), &targets[count]) != DD_OK)
+		{
+			rt_flow_message(dd_string_cstr("Save All stopped. Review the file or save it individually."));
+			return DD_ACCESS_DENIED;
+		}
 		pending[count++] = doc;
 	}
 
 	bool success = true;
-	bool conflicted = false;
 	for (size_t i = 0; i < count; ++i)
 	{
 		rt_doc* doc = pending[i];
-		if (!can_save_in_batch(doc))
-		{
-			conflicted = true;
-			break;
-		}
 		dd_error error;
 		memset(&error, 0, sizeof error);
-		const dd_status status = write_document(doc, rt_doc_path(doc), &error);
-		success = success && status == DD_OK;
+		const dd_status status = write_document(doc, rt_doc_path(doc), targets[i], &error);
+		if (status != DD_OK)
+		{
+			success = false;
+			break;
+		}
 	}
 	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_LISTS | RT_INVALID_DOCUMENT);
 	(void)rt_workspace_status();
-	if (conflicted) return DD_ACCESS_DENIED;
 	if (!success)
 	{
 		rt_flow_message(dd_string_cstr("Could not save one or more files."));
@@ -1469,6 +1471,11 @@ dd_status rt_flow_save_active(const dd_string path)
 {
 	rt_doc* doc = active_doc();
 	if (doc == NULL) return DD_NOT_FOUND;
+	if (txt_buffer_is_read_only(rt_doc_buffer(doc)))
+	{
+		rt_flow_message(dd_string_cstr("Cannot save a loading or read-only document."));
+		return DD_ACCESS_DENIED;
+	}
 	dd_arena tmp;
 	dd_arena_init_growable(&tmp, rt_alloc(), FLOW_ARENA_CHUNK);
 	dd_string target = rt_doc_path(doc);
@@ -1481,7 +1488,7 @@ dd_status rt_flow_save_active(const dd_string path)
 		rt_flow_show_save_as();
 		return DD_OK;
 	}
-	if (status == DD_OK) status = save_active_doc(doc, target, false);
+	if (status == DD_OK) status = save_active_doc(doc, target, !same_path(target, rt_doc_path(doc)));
 	dd_arena_free(&tmp);
 	return status;
 }
@@ -1568,8 +1575,7 @@ void rt_flow_run_after(const rt_after after)
 	switch (after)
 	{
 	case RT_AFTER_CLOSE:
-		rt_flow_set_full_screen(false);
-		rt_state()->shell.closing = true;
+		rt_main_prepare_close();
 		(void)pf_window_close(RT_WINDOW_MAIN);
 		break;
 	case RT_AFTER_OPEN_FOLDER:
@@ -1629,7 +1635,7 @@ static void on_discard_answer(void* ctx, const rt_answer answer)
 	rt_flow_state* f = flow();
 	rt_doc* doc = f->question_doc;
 	f->question_doc = NULL;
-	if (answer != RT_ANSWER_YES || !is_open(doc)) return;
+	if (answer != RT_ANSWER_YES || doc == NULL || !is_open(doc)) return;
 	// C++ reload_from_disk: what there was to compare goes with the edits
 	if (rt_changes_shown() && rt_state()->changes.against_disk && same_path(rt_changes_path(), rt_doc_path(doc)))
 		rt_changes_close();
@@ -1639,6 +1645,7 @@ static void on_discard_answer(void* ctx, const rt_answer answer)
 // C++ reload_from_disk's question: the edits are thrown away when the user says yes.
 static dd_status ask_discard(rt_doc* doc)
 {
+	if (rt_main_question_open()) return DD_LIMIT;
 	rt_flow_state* f = flow();
 	const dd_string name = rt_path_leaf(rt_doc_path(doc));
 	dd_arena tmp;
@@ -1698,8 +1705,7 @@ static dd_status unique_path(const dd_string requested, dd_arena* arena, dd_stri
 	const flow_file file = file_at(requested);
 	if (rt_docs_find(&rt_state()->docs, requested) == NULL && !file.exists)
 	{
-		*out = requested;
-		return DD_OK;
+		return DD_LIMIT;
 	}
 	const dd_string folder = rt_path_parent(requested);
 	const dd_string leaf = rt_path_leaf(requested);
@@ -1761,42 +1767,24 @@ dd_status rt_flow_new_document(void)
 	return status;
 }
 
-// C++ show_generated_document: the content is written to path, replacing what is there, and opens as the active document. It
-// is read-only and not read from its file, so it is never read again.
-dd_status rt_flow_show_generated(const dd_string path, const dd_string content)
+dd_status rt_flow_show_generated(const dd_string content)
 {
-	dd_arena tmp;
-	dd_arena_init_growable(&tmp, rt_alloc(), FLOW_ARENA_CHUNK);
-	dd_string target = dd_string_make(NULL, 0);
-	dd_status status = normalise(path, &tmp, &target);
-	rt_doc* doc = NULL;
-	if (status == DD_OK) status = rt_doc_new(target, &doc);
+	rt_doc* doc = rt_docs_find(&rt_state()->docs, (dd_string){0});
+	if (doc != NULL)
+	{
+		if (!txt_buffer_is_read_only(rt_doc_buffer(doc))) return DD_EXISTS;
+		activate(doc);
+		return DD_OK;
+	}
+	dd_status status = rt_doc_new((dd_string){0}, &doc);
 	if (status == DD_OK) status = txt_buffer_set_text(rt_doc_buffer(doc), content);
 	if (status == DD_OK)
 	{
-		dd_error error;
-		memset(&error, 0, sizeof error);
-		status = write_document(doc, target, &error);
-		if (status != DD_OK)
-		{
-			const dd_string parts[] = {dd_string_cstr("Could not save "), target, dd_string_cstr(": "),
-			                           dd_string_cstr(error.text)};
-			say(parts, 4);
-		}
-	}
-	if (status == DD_OK)
-	{
-		rt_doc_set_disk_time(doc, 0);
-		txt_buffer_set_modified(rt_doc_buffer(doc), false);
-		txt_buffer_reset(rt_doc_buffer(doc));
 		txt_buffer_set_read_only(rt_doc_buffer(doc), true);
-		rt_doc* previous = rt_docs_find(&rt_state()->docs, target);
-		if (previous != NULL) forget_document(previous);
 		status = add_document(doc);
 		if (status == DD_OK) activate(doc);
 	}
-	if (status != DD_OK) rt_doc_free(doc); // not in the set: freed here (a null document is ignored)
-	dd_arena_free(&tmp);
+	if (status != DD_OK) rt_doc_free(doc);
 	return status;
 }
 
@@ -1838,7 +1826,9 @@ void rt_flow_show_save_as(void)
 {
 	rt_doc* doc = active_doc();
 	ui_view* title = rt_ui_title_view();
-	if (doc == NULL || !ui_view_shown(title)) return;
+	if (doc == NULL || txt_buffer_is_read_only(rt_doc_buffer(doc)) || !ui_view_shown(title) ||
+	    flow()->save_as_doc != NULL)
+		return;
 	dd_arena tmp;
 	dd_arena_init_growable(&tmp, rt_alloc(), FLOW_ARENA_CHUNK);
 	dd_string folder = dd_string_make(NULL, 0);
@@ -1859,13 +1849,20 @@ void rt_flow_show_save_as(void)
 	dialog.name = name;
 	dialog.filters.p = &filter;
 	dialog.filters.len = 1;
-	(void)pf_file_dialog_show(&dialog);
+	flow()->save_as_doc = doc;
+	if (pf_file_dialog_show(&dialog) != DD_OK)
+	{
+		flow()->save_as_doc = NULL;
+		rt_flow_message(dd_string_cstr("Could not show Save As."));
+	}
 	dd_arena_free(&tmp);
 }
 
 // The file dialogs' answers. A cancelled dialog or empty selection changes nothing.
 void rt_flow_dialog_done(const rt_post token, const pf_paths_block* block)
 {
+	rt_doc* save_as = flow()->save_as_doc;
+	if (token == RT_POST_SAVE_AS) flow()->save_as_doc = NULL;
 	if (block == NULL || (block->flags & PF_PATHS_CANCELLED) != 0 || pf_paths_count(block) == 0) return;
 	const dd_string chosen = pf_paths_at(block, 0);
 	if (chosen.len == 0) return;
@@ -1880,8 +1877,7 @@ void rt_flow_dialog_done(const rt_post token, const pf_paths_block* block)
 		case RT_POST_OPEN_FOLDER: (void)rt_flow_open_folder(path); break;
 		case RT_POST_SAVE_AS:
 		{
-			rt_doc* doc = active_doc();
-			if (doc != NULL) (void)save_active_doc(doc, path, true);
+			if (is_open(save_as)) (void)save_active_doc(save_as, path, true);
 			break;
 		}
 		case RT_POST_SYNC:
@@ -1917,7 +1913,13 @@ static bool current_place(rt_visited* out)
 		}
 		return true;
 	}
-	const bool changes = rt_changes_shown() && rt_changes_path().len > 0;
+	if (app->flow.changes_folder.len != 0)
+	{
+		out->folder = true;
+		out->path = app->flow.changes_folder;
+		return true;
+	}
+	const bool changes = rt_changes_shown() && !rt_state()->changes.automatic && rt_changes_path().len > 0;
 	rt_doc* doc = active_doc();
 	const dd_string path = changes ? rt_changes_path() : (doc != NULL ? rt_doc_path(doc) : dd_string_make(NULL, 0));
 	if (path.len == 0) return false;
@@ -1969,7 +1971,7 @@ static void compact_text(void)
 	rt_flow_state* f = flow();
 	enum
 	{
-		MOVED_MAX = 3 * RT_HISTORY_ENTRIES + 3
+		MOVED_MAX = 3 * RT_HISTORY_ENTRIES + 4
 	};
 	dd_string moved[MOVED_MAX];
 	dd_arena fresh;
@@ -1985,6 +1987,7 @@ static void compact_text(void)
 	if (status == DD_OK) status = copy_text(&fresh, f->load_path, &moved[n++]);
 	if (status == DD_OK) status = copy_text(&fresh, f->pending_folder, &moved[n++]);
 	if (status == DD_OK) status = copy_text(&fresh, f->question_path, &moved[n++]);
+	if (status == DD_OK) status = copy_text(&fresh, f->changes_folder, &moved[n++]);
 	if (status != DD_OK)
 	{
 		dd_arena_free(&fresh);
@@ -2000,6 +2003,7 @@ static void compact_text(void)
 	f->load_path = moved[k++];
 	f->pending_folder = moved[k++];
 	f->question_path = moved[k++];
+	f->changes_folder = moved[k++];
 	dd_arena_free(&f->text);
 	f->text = fresh;
 }
@@ -2021,13 +2025,43 @@ static void remove_forward_top(rt_flow_state* f)
 	f->history_count -= 1;
 }
 
+static void show_folder(dd_string path)
+{
+	rt_flow_state* f = flow();
+	dd_string copy;
+	if (copy_text(&f->text, path, &copy) != DD_OK)
+	{
+		rt_flow_message(dd_string_cstr("Could not open the folder's changes."));
+		return;
+	}
+	if (rt_state()->timeline.shown) rt_history_show(false);
+	if (rt_explore_shown()) rt_explore_show(false);
+	rt_changes_close();
+	f->changes_folder = copy;
+	rt_flow_set_focus(RT_FOCUS_LIST);
+	rt_flow_invalidate(RT_INVALID_TITLE);
+}
+
+void rt_flow_show_folder(dd_string path)
+{
+	if (path.len == 0 || same_path(flow()->changes_folder, path)) return;
+	rt_flow_record();
+	show_folder(path);
+}
+
 // C++ go_to_location: the sidebar as the place had it, the Explore view or the document at the line, or its changes.
 static void go_to_place(const rt_visited* place)
 {
 	rt_app* app = rt_state();
-	if (!place->explore && !path_known(place->path)) return;
+	if (!place->explore && !place->folder && !path_known(place->path)) return;
 	if (place->panel != (int32_t)app->sidebar.tab) rt_sidebar_select((rt_sidebar_tab)place->panel);
 	app->flow.mode.search = place->panel == (int32_t)RT_TAB_SEARCH;
+	if (place->folder)
+	{
+		show_folder(place->path);
+		rt_tree_select_path(place->path);
+		return;
+	}
 	if (place->explore)
 	{
 		const bool was = rt_explore_shown();
@@ -2060,6 +2094,7 @@ static void go_to_place(const rt_visited* place)
 static bool can_return_to(const rt_visited* place)
 {
 	if (place->explore) return flow()->root.len > 0;
+	if (place->folder) return flow()->navigating && rt_path_contains(flow()->root, place->path);
 	return path_known(place->path);
 }
 
@@ -2067,8 +2102,8 @@ void rt_flow_record(void)
 {
 	rt_flow_state* f = flow();
 	rt_visited here;
-	if (!current_place(&here)) return;
 	compact_text();
+	if (!current_place(&here)) return;
 	rt_visited stored;
 	if (store_place(&here, &stored) != DD_OK) return;
 	// Remembered twice without going anywhere between is one place (C++ record_location)
@@ -2166,6 +2201,16 @@ void rt_flow_set_navigating(const bool on)
 	rt_flow_state* f = flow();
 	rt_state()->settings.navigate = on;
 	f->navigating = on;
+	if (!on && rt_changes_shown())
+	{
+		if (rt_state()->changes.automatic) rt_changes_sync_document();
+		else rt_changes_close();
+	}
+	if (!on && f->changes_folder.len != 0)
+	{
+		f->changes_folder = (dd_string){0};
+		rt_flow_invalidate(RT_INVALID_TITLE);
+	}
 	rt_doc* doc = active_doc();
 	if (doc != NULL) f->mode.content = content_for(doc, on);
 	dd_string text;
@@ -2245,7 +2290,7 @@ void rt_flow_refresh_focused(void)
 	}
 	verify_next();
 	if (app->flow.verifying == 0) (void)rt_cparse_request();
-	if (rt_changes_shown()) (void)rt_changes_refresh();
+	(void)rt_changes_refresh();
 	rt_flow_invalidate(RT_INVALID_TITLE | RT_INVALID_DOCUMENT | RT_INVALID_LISTS | RT_INVALID_STATUS);
 }
 
@@ -2267,7 +2312,8 @@ void rt_flow_update_title(void)
 	if (doc != NULL)
 	{
 		name = rt_path_leaf(rt_doc_path(doc));
-		if (name.len > 0 && file_gone(rt_doc_path(doc)))
+		if (name.len == 0 && txt_buffer_is_read_only(rt_doc_buffer(doc))) name = dd_string_cstr("About");
+		else if (name.len > 0 && file_gone(rt_doc_path(doc)))
 		{
 			const dd_string parts[] = {name, dd_string_cstr(" (deleted)")};
 			dd_string named;

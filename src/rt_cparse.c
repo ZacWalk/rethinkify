@@ -1349,6 +1349,9 @@ dd_status rt_cparse_request(void)
 {
 	rt_app* app = rt_state();
 	rt_cparse_state* state = &app->symbols;
+	rt_doc* active = rt_docs_active(&app->docs);
+	state->asked_doc = active;
+	state->asked_revision = active != NULL ? txt_buffer_revision(rt_doc_buffer(active)) : 0;
 	rt_cparse_job* job = NULL;
 	for (size_t k = 0; k < RT_JOB_QUEUE_MAX && job == NULL; ++k)
 	{
@@ -1359,8 +1362,11 @@ dd_status rt_cparse_request(void)
 	}
 	if (job == NULL)
 	{
+		// Every job's input is still held, so a job is out: its result makes this request again.
+		state->again = true;
 		return DD_LIMIT;
 	}
+	state->again = false;
 
 	// Every open source document that is whole, as reindex_open_documents updates them
 	dd_arena arena;
@@ -1414,10 +1420,32 @@ dd_status rt_cparse_request(void)
 	if (status != DD_OK)
 	{
 		rt_input_release(&job->input);
+		// A full mailbox means jobs are out, and the next result makes this request again.
+		if (status == DD_LIMIT) state->again = true;
 		return status;
 	}
 	state->running = true;
 	return DD_OK;
+}
+
+bool rt_cparse_settled(void)
+{
+	rt_app* app = rt_state();
+	const rt_cparse_state* state = &app->symbols;
+	if (state->again || rt_job_running(&app->jobs, RT_JOB_SYMBOLS)) return false;
+	rt_doc* active = rt_docs_active(&app->docs);
+	const uint64_t revision = active != NULL ? txt_buffer_revision(rt_doc_buffer(active)) : 0;
+	return state->asked_doc == active && state->asked_revision == revision;
+}
+
+dd_status rt_cparse_refresh(void)
+{
+	rt_app* app = rt_state();
+	const rt_cparse_state* state = &app->symbols;
+	rt_doc* active = rt_docs_active(&app->docs);
+	const uint64_t revision = active != NULL ? txt_buffer_revision(rt_doc_buffer(active)) : 0;
+	if (state->asked_doc == active && state->asked_revision == revision) return DD_OK;
+	return rt_cparse_request();
 }
 
 void rt_cparse_job_done(rt_ticket ticket, const dd_block* result)
@@ -1425,17 +1453,14 @@ void rt_cparse_job_done(rt_ticket ticket, const dd_block* result)
 	rt_app* app = rt_state();
 	rt_cparse_state* state = &app->symbols;
 	state->running = rt_job_running(&app->jobs, RT_JOB_SYMBOLS);
-	if (result == NULL)
+	if (result != NULL && rt_job_is_current(&app->jobs, ticket) && ticket.generation == state->generation)
 	{
-		return;
+		replace_overlay(state, result);
+		rt_flow_invalidate(RT_INVALID_STATUS);
 	}
-	if (!rt_job_is_current(&app->jobs, ticket) || ticket.generation != state->generation)
-	{
-		rt_block_free(result);
-		return;
-	}
-	replace_overlay(state, result);
-	rt_flow_invalidate(RT_INVALID_STATUS);
+	else rt_block_free(result);
+	// A request that found no free job is made now that this job's input is free.
+	if (state->again) (void)rt_cparse_request();
 }
 
 void rt_cparse_free(void)

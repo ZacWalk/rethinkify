@@ -35,6 +35,9 @@ typedef struct rt_settings
 	int32_t list_size;              // Font/ListSize, RT_FONT_LIST_DEFAULT, 8..72
 	double panel_ratio;             // Splitter/PanelRatio, 0.2, 0.05..0.95: the sidebar's share when it is shown
 	double review_ratio;            // Splitter/ReviewRatio, 0.28, 0.05..0.95: the same for the Review queue
+	double diff_ratio;              // Splitter/DiffRatio: the baseline's share of the split diff
+	bool inline_diff;               // View/InlineDiff: removed lines above added lines
+	bool diff_markers;              // View/DiffMarkers: keep the source view in Navigate
 	bool sidebar_overview;          // View/SidebarOverview, true
 	bool projects_expanded;         // View/ProjectsExpanded, true
 	bool check_dependencies_online; // Review/CheckDependenciesOnline, false
@@ -127,8 +130,7 @@ typedef enum rt_key
 // read into session->runs.
 dd_status rt_settings_load(const sys_settings* ini, rt_settings* settings, rt_session* session, dd_error* error);
 
-// Writes every setting, recent list and project run. A startup folder or document that is empty keeps the value the store
-// holds, as the C++ program does. The store writes the file whole.
+// Writes every setting, recent list and project run, clearing the previous document when none is open.
 dd_status rt_settings_save(sys_settings* ini, const rt_settings* settings, const rt_session* session, dd_error* error);
 
 // Writes View/SpellCheck alone. The spell-check menu writes it as it changes.

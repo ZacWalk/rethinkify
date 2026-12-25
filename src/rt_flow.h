@@ -70,6 +70,7 @@ typedef struct rt_visited
 	int32_t line;   // 0-based; -1 for none
 	int32_t column; // 0-based; -1 for none
 	bool changes;
+	bool folder;
 	int32_t panel;   // the sidebar tab, as rt_sidebar_tab
 	int32_t finding; // the finding chosen; -1 for none
 	bool explore;
@@ -115,9 +116,12 @@ typedef struct rt_flow_state
 	dd_string load_path;      // the path of the newest RT_JOB_LOAD request
 	rt_doc* load_doc;         // the open document a reload refills; null for an open
 	dd_string pending_folder; // the folder an open waits for the save question to answer
+	dd_string changes_folder; // the Navigate folder list, in text; empty while viewing a file
 	rt_after pending;         // the continuation of the save question; RT_AFTER_NONE when none is asked
 	rt_doc* question_doc;     // the document an overwrite or a discard question is about; null when none is asked
 	dd_string question_path;  // the path an overwrite question saves to, in text
+	uint64_t question_fingerprint;
+	rt_doc* save_as_doc;
 	rt_view_mode mode;
 	rt_view_focus focus;
 	rt_view_focus last_focus;
@@ -142,6 +146,7 @@ dd_status rt_flow_start(dd_string argument, bool agent);
 // Opens path as the active document at a 0-based line and column (-1 for none), recording the visit in the history. A
 // document already open is made active; another is read by a RT_JOB_LOAD job and made active when the job's result arrives.
 dd_status rt_flow_open_path(dd_string path, int32_t line, int32_t column);
+void rt_flow_show_folder(dd_string path);
 
 // Opens folder as the workspace (Open Folder): the open documents are asked about first when any is modified. The folder's
 // last document is then opened, as C++ does.
@@ -189,9 +194,8 @@ void rt_flow_run_after(rt_after after);
 // Navigate (on) or Edit (off) mode, as C++'s set_navigating: the document views read the flow's navigating state.
 void rt_flow_set_navigating(bool on);
 
-// Writes content to path, replacing what is there, and opens it as the active document (C++ show_generated_document): the
-// About document.
-dd_status rt_flow_show_generated(dd_string path, dd_string content);
+// Shows About as a read-only Markdown document with no file on disk.
+dd_status rt_flow_show_generated(dd_string content);
 
 // Records the current place as a Back and Forward entry, unless a Back or Forward is running.
 void rt_flow_record(void);

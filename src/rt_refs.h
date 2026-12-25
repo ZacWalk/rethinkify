@@ -76,13 +76,16 @@ typedef struct rt_refs_result
 {
 	const rt_ref_hit* p;
 	size_t len;
-	bool limit_reached; // the cap of hits was reached, so more uses may exist
+	bool
+		limit_reached; // the cap of hits, or the bound on the files read from disk, was reached, so more uses may exist
 } rt_refs_result;
 
 // Finds every use of name in inputs, into answer. The enclosing symbols come from the input's symbols block, else from
 // index (may be null). rindex, when not null and name is two bytes or more, prunes the inputs to the posting hits and
 // the open texts, as find_references_fast does; an input the reverse index does not hold is always kept. Inputs are
-// scanned in rank order. C and C++ files are scanned; the other languages are not yet.
+// scanned in rank order. C and C++ files are scanned; the other languages are not yet. The find runs on the caller's
+// thread, so its reads from disk are bounded (1000 files, 32 MB); the inputs past the bound are skipped, and
+// limit_reached says so.
 dd_status rt_refs_find_in(dd_string name, const dd_block* index, const dd_block* rindex, rt_refs_input_view inputs,
                           dd_arena* answer, rt_refs_result* out);
 

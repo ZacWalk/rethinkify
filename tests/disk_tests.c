@@ -115,6 +115,9 @@ static void check_index_collection(rt_test_run* run, uint64_t refuse)
 	const uint32_t search_content = app->search.content_generation;
 	const uint32_t index_generation = app->index.generation;
 	const uint32_t reverse_generation = app->rindex.generation;
+	const uint32_t index_published = app->index.published;
+	const uint32_t reverse_published = app->rindex.published;
+	const uint32_t paired = app->rindex.paired_index;
 	const uint32_t projects_generation = app->projects.generation;
 	const uint32_t projects_started = app->projects.started;
 	uint32_t job_generations[RT_JOB_COUNT];
@@ -127,11 +130,23 @@ static void check_index_collection(rt_test_run* run, uint64_t refuse)
 	rt_input_init(&app->rindex.versions[0], reverse);
 	app->index.input = &app->index.versions[0];
 	app->rindex.input = &app->rindex.versions[0];
+	app->index.generation = 7;
+	app->index.published = 6;
+	app->rindex.paired_index = 7;
+	app->rindex.generation = 4;
+	app->rindex.published = 4;
+	DD_EXPECT(t, rt_rindex_input() == NULL);
+	app->index.published = 7;
+	DD_EXPECT(t, rt_rindex_input() == app->rindex.input);
+	app->rindex.generation = 5;
+	DD_EXPECT(t, rt_rindex_input() == NULL);
+	app->rindex.generation = 4;
 
 	const rt_ticket ticket = rt_job_begin(&app->jobs, RT_JOB_DISK);
 	const uint64_t refused = t->tally.refused;
 	dd_tally_refuse_nth(&t->tally, refuse);
 	rt_disk_job_done(ticket, listing);
+	DD_EXPECT(t, rt_rindex_input() == NULL);
 	DD_EXPECT(t, app->workspace.files == listing && app->workspace.files_version != files_version);
 	DD_EXPECT(t, app->index.input == &app->index.versions[0] && app->index.input->block == index &&
 	                 app->index.input->refs == 1);
@@ -164,6 +179,9 @@ static void check_index_collection(rt_test_run* run, uint64_t refuse)
 	app->rindex.building = false;
 	app->index.generation = index_generation;
 	app->rindex.generation = reverse_generation;
+	app->index.published = index_published;
+	app->rindex.published = reverse_published;
+	app->rindex.paired_index = paired;
 	app->projects.generation = projects_generation;
 	app->projects.started = projects_started;
 	memcpy(app->jobs.generation, job_generations, sizeof job_generations);

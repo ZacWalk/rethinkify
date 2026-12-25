@@ -86,6 +86,35 @@ static void should_find_lexical_references_skipping_comments_and_strings(rt_test
 	                            dd_string_cstr("the call is annotated with its enclosing function"));
 }
 
+static void should_bound_the_files_a_find_reads(rt_test_run* run)
+{
+	dd_string path;
+	dd_string missing;
+	if (!rt_test_file(run, dd_string_cstr("calc.cpp"), &path) ||
+	    !rt_test_file(run, dd_string_cstr("missing.cpp"), &missing) ||
+	    !rt_test_write_file(run, path, dd_string_bytes(refs_calc_text)))
+	{
+		return;
+	}
+	// Files that cannot be read still count against the bound; the readable file behind them is left unread.
+	enum
+	{
+		MISSING = 1000
+	};
+	rt_refs_input* inputs = dd_arena_array(rt_test_arena(run), MISSING + 1, sizeof *inputs, _Alignof(rt_refs_input));
+	if (!rt_test_expect_true(run, inputs != NULL, dd_string_cstr("the inputs are allocated")))
+	{
+		return;
+	}
+	for (size_t i = 0; i < MISSING; ++i) inputs[i] = (rt_refs_input){RT_REFS_NO_FILE, missing, {0}, 3, NULL, 0};
+	inputs[MISSING] = (rt_refs_input){RT_REFS_NO_FILE, path, {0}, 3, NULL, 0};
+	rt_refs_result result = {0};
+	const dd_status status = rt_refs_find_in(dd_string_cstr("compute_value"), NULL, NULL,
+	                                         (rt_refs_input_view){inputs, MISSING + 1}, rt_test_arena(run), &result);
+	rt_test_expect_true(run, status == DD_OK && result.len == 0 && result.limit_reached,
+	                    dd_string_cstr("a find stops reading at its bound and says its limit was reached"));
+}
+
 static void should_find_test_counterpart(rt_test_run* run)
 {
 	static const dd_string files[] = {
@@ -157,6 +186,11 @@ static void should_find_lexical_references_skipping_comments_and_strings_case(dd
 	rt_test_case(t, should_find_lexical_references_skipping_comments_and_strings);
 }
 
+static void should_bound_the_files_a_find_reads_case(dd_test* t)
+{
+	rt_test_case(t, should_bound_the_files_a_find_reads);
+}
+
 static void should_find_test_counterpart_case(dd_test* t)
 {
 	rt_test_case(t, should_find_test_counterpart);
@@ -169,6 +203,7 @@ static void should_name_the_header_and_source_counterparts_case(dd_test* t)
 
 static const dd_test_case refs_cases[] = {
 	{"should_find_lexical_references_skipping_comments_and_strings", should_find_lexical_references_skipping_comments_and_strings_case},
+	{"should_bound_the_files_a_find_reads", should_bound_the_files_a_find_reads_case},
 	{"should_find_test_counterpart", should_find_test_counterpart_case},
 	{"should_name_the_header_and_source_counterparts", should_name_the_header_and_source_counterparts_case},
 };

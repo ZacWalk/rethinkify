@@ -15,11 +15,13 @@
 #include "rt_chrome.h"
 #include "rt_cmd.h"
 #include "rt_code.h"
+#include "rt_cparse.h"
 #include "rt_explore.h"
 #include "rt_explore_view.h"
 #include "rt_explore_wire.h"
 #include "rt_flow.h"
 #include "rt_index.h"
+#include "rt_main.h"
 #include "rt_path.h"
 #include "rt_projects.h"
 #include "rt_refs.h"
@@ -319,6 +321,7 @@ static size_t rt_mcp_busy_reasons(ui_agent_list* list)
 	if (rt_mcp_job(RT_JOB_LOAD)) rt_mcp_busy_add(list, &count, dd_string_cstr("loading the document"));
 	if (rt_mcp_job(RT_JOB_FORMAT)) rt_mcp_busy_add(list, &count, dd_string_cstr("formatting the document"));
 	if (rt_mcp_index_busy()) rt_mcp_busy_add(list, &count, dd_string_cstr("indexing C/C++ symbols and reverse index"));
+	if (!rt_cparse_settled()) rt_mcp_busy_add(list, &count, dd_string_cstr("parsing the open documents' symbols"));
 	if (rt_mcp_job(RT_JOB_EXPLORE)) rt_mcp_busy_add(list, &count, dd_string_cstr("building Explore model"));
 	if (rt_mcp_job(RT_JOB_GIT)) rt_mcp_busy_add(list, &count, dd_string_cstr("reading git's status"));
 	if (rt_mcp_job(RT_JOB_HISTORY)) rt_mcp_busy_add(list, &count, dd_string_cstr("reading git commit history"));
@@ -329,7 +332,7 @@ static size_t rt_mcp_busy_reasons(ui_agent_list* list)
 	if (rt_mcp_job(RT_JOB_TRENDS)) rt_mcp_busy_add(list, &count, dd_string_cstr("reading the trends from history"));
 	if (rt_mcp_job(RT_JOB_DEPENDENCIES))
 		rt_mcp_busy_add(list, &count, dd_string_cstr("checking new dependencies online"));
-	if (rt_mcp_job(RT_JOB_CHANGES))
+	if (rt_mcp_job(RT_JOB_CHANGES) || app->changes.timer)
 		rt_mcp_busy_add(list, &count,
 		                dd_string_cstr(app->changes.against_disk ? "reading the file on disk to compare"
 		                                                         : "reading the file's changes against the baseline"));
@@ -525,6 +528,7 @@ static void rt_mcp_view_write(ui_agent_out* out)
 	dd_string view = dd_string_cstr("text");
 	if (app->timeline.shown) view = dd_string_cstr("history");
 	else if (rt_explore_shown()) view = dd_string_cstr("explore");
+	else if (app->flow.changes_folder.len != 0) view = dd_string_cstr("folder changes");
 	else if (app->changes.shown) view = dd_string_cstr(app->changes.against_disk ? "compare with disk" : "changes");
 	else if (content == RT_VIEW_MARKDOWN) view = dd_string_cstr("markdown");
 	else if (content == RT_VIEW_CSV && rt_docview_csv_preview()) view = dd_string_cstr("csv");
@@ -1234,43 +1238,24 @@ static void rt_mcp_tool_document_edit(void* ctx, ui_agent_call* call)
 		}
 	}
 
-	// One undo step, as C++'s undo_group: the group is ended whatever the edit answers.
-	txt_group group;
-	dd_status status = txt_group_begin(buffer, &group);
-	if (status != DD_OK)
-	{
-		ui_agent_result_fail(result, dd_status_name(status));
-		return;
-	}
-	txt_selection after = range;
-	status = txt_buffer_replace_text(&group, range, replacement, &after);
-	txt_group_end(&group);
-	if (status != DD_OK)
-	{
-		ui_agent_result_fail(result, dd_status_name(status));
-		return;
-	}
-	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_LISTS | RT_INVALID_TITLE);
-
-	bool saved = false;
+	// A call that fails changes nothing, so the save's target is checked before the edit. Once the edit is made the call
+	// succeeds: a save that then fails or waits for the user's answer is told in `saved` and the text, and the edit stays,
+	// so a retry need not make it again.
 	const dd_string save_as = rt_mcp_text(call, "save_as", "");
+	const bool save = save_as.len != 0 || rt_mcp_flag(call, "save", false);
 	dd_arena* scratch = rt_mcp_scratch();
 	const dd_arena_mark mark = dd_arena_save(scratch);
+	dd_string target = dd_string_make(NULL, 0);
 	if (save_as.len != 0)
 	{
-		dd_string target = save_as;
-		status = rt_path_normalize(save_as, scratch, &target);
-		if (status == DD_OK) status = rt_flow_save_active(target);
-		if (status != DD_OK)
+		if (rt_path_normalize(save_as, scratch, &target) != DD_OK || !rt_path_is_usable(target))
 		{
-			rt_mcp_fail_named(result, "Could not save to ", save_as);
+			rt_mcp_fail_named(result, "Cannot save to ", save_as);
 			dd_arena_restore(scratch, mark);
 			return;
 		}
-		saved = true;
-		rt_flow_invalidate(RT_INVALID_LISTS | RT_INVALID_TITLE);
 	}
-	else if (rt_mcp_flag(call, "save", false))
+	else if (save)
 	{
 		const dd_string path = rt_doc_path(doc);
 		if (path.len == 0 || !rt_path_is_usable(path))
@@ -1279,17 +1264,48 @@ static void rt_mcp_tool_document_edit(void* ctx, ui_agent_call* call)
 			dd_arena_restore(scratch, mark);
 			return;
 		}
-		status = rt_flow_save_active(path);
-		if (status != DD_OK)
+		target = dd_arena_string(scratch, path);
+		if (target.p == NULL)
 		{
-			rt_mcp_fail_named(result, "Could not save ", path);
+			ui_agent_result_fail(result, dd_status_name(DD_NO_MEMORY));
 			dd_arena_restore(scratch, mark);
 			return;
 		}
-		saved = true;
-		rt_flow_invalidate(RT_INVALID_LISTS | RT_INVALID_TITLE);
 	}
-	dd_arena_restore(scratch, mark);
+
+	// One undo step, as C++'s undo_group: the group is ended whatever the edit answers.
+	txt_group group;
+	dd_status status = txt_group_begin(buffer, &group);
+	if (status != DD_OK)
+	{
+		ui_agent_result_fail(result, dd_status_name(status));
+		dd_arena_restore(scratch, mark);
+		return;
+	}
+	txt_selection after = range;
+	status = txt_buffer_replace_text(&group, range, replacement, &after);
+	txt_group_end(&group);
+	if (status != DD_OK)
+	{
+		ui_agent_result_fail(result, dd_status_name(status));
+		dd_arena_restore(scratch, mark);
+		return;
+	}
+	rt_flow_invalidate(RT_INVALID_DOCUMENT | RT_INVALID_LISTS | RT_INVALID_TITLE);
+
+	bool saved = false;
+	bool asked = false;
+	dd_status save_status = DD_OK;
+	if (save)
+	{
+		const bool question_before = rt_main_question_open();
+		save_status = rt_flow_save_active(target);
+		// The save wrote the file only when the document now holds the target's path, unmodified.
+		saved = save_status == DD_OK && !txt_buffer_is_modified(rt_doc_buffer(doc)) &&
+		        rt_path_compare(rt_doc_path(doc), target) == 0;
+		asked = !saved && !question_before && rt_main_question_open();
+		if (saved) rt_flow_invalidate(RT_INVALID_LISTS | RT_INVALID_TITLE);
+	}
 
 	// The counts are read after the save, which may have moved the document to a new path.
 	buffer = rt_doc_buffer(doc);
@@ -1301,6 +1317,23 @@ static void rt_mcp_tool_document_edit(void* ctx, ui_agent_call* call)
 	if (modified) ld_string_buf_add(&result->text, dd_string_cstr(", modified"));
 	if (saved) ld_string_buf_add(&result->text, dd_string_cstr(", saved"));
 	ld_string_buf_add(&result->text, dd_string_cstr(")."));
+	if (save && !saved)
+	{
+		ld_string_buf_add(&result->text, dd_string_cstr(" The edit is made, but "));
+		ld_string_buf_add(&result->text, target);
+		if (asked)
+			ld_string_buf_add(&result->text,
+			                  dd_string_cstr(
+								  " was not saved: it changed on disk, and the window asks whether to overwrite it."));
+		else
+		{
+			ld_string_buf_add(&result->text, dd_string_cstr(" was not saved ("));
+			ld_string_buf_add(&result->text,
+			                  save_status != DD_OK ? dd_status_name(save_status) : dd_string_cstr("not written"));
+			ld_string_buf_add(&result->text, dd_string_cstr(")."));
+		}
+	}
+	dd_arena_restore(scratch, mark);
 	txt_json_writer* json = ui_agent_result_json(result);
 	txt_json_writer_object(json);
 	txt_json_writer_member_integer(json, dd_string_cstr("total_lines"), lines);
@@ -1479,14 +1512,13 @@ static void rt_mcp_tool_symbols_markdown(rt_doc* doc, dd_string query, size_t li
 	ld_string_buf_add(&result->text, ld_string_buf_text(&list_text));
 }
 
-static void rt_mcp_tool_symbols(void* ctx, ui_agent_call* call)
+// The symbols of the call's scope, once the overlay and, for the workspace, the index have settled (symbols).
+static void rt_mcp_write_symbols(const rt_mcp_wait* wait, ui_agent_result* result)
 {
-	(void)ctx;
-	ui_agent_result* result = ui_agent_call_result(call);
-	const dd_string scope = rt_mcp_text(call, "scope", "file");
-	const dd_string query = rt_mcp_text(call, "query", "");
-	const dd_string sort = rt_mcp_text(call, "sort", "default");
-	const size_t limit = (size_t)rt_mcp_int(call, "limit", 100);
+	const dd_string scope = wait->scope;
+	const dd_string query = wait->text;
+	const dd_string sort = wait->sort;
+	const size_t limit = wait->limit;
 	const bool workspace = dd_string_eq(scope, dd_string_cstr("workspace"));
 	const bool by_default = dd_string_eq(sort, dd_string_cstr("default"));
 	const bool by_complexity = dd_string_eq(sort, dd_string_cstr("complexity"));
@@ -1633,6 +1665,45 @@ static void rt_mcp_tool_symbols(void* ctx, ui_agent_call* call)
 	txt_json_writer_member_integer(json, dd_string_cstr("total"), (int64_t)total);
 	txt_json_writer_end_object(json);
 	dd_arena_restore(scratch, mark);
+}
+
+static bool rt_mcp_ready_symbols(void* ctx)
+{
+	const rt_mcp_wait* wait = ctx;
+	if (!rt_cparse_settled()) return false;
+	return !dd_string_eq(wait->scope, dd_string_cstr("workspace")) || !rt_mcp_index_busy();
+}
+
+static void rt_mcp_answer_symbols(void* ctx, bool ready, ui_agent_result* result)
+{
+	(void)ready;
+	rt_mcp_wait* wait = ctx;
+	rt_mcp_write_symbols(wait, result);
+	rt_mcp_wait_release(wait);
+}
+
+static void rt_mcp_tool_symbols(void* ctx, ui_agent_call* call)
+{
+	(void)ctx;
+	ui_agent_result* result = ui_agent_call_result(call);
+	rt_mcp_wait* wait = rt_mcp_wait_take();
+	if (wait == NULL)
+	{
+		ui_agent_result_fail(result,
+		                     dd_string_cstr("Too many of these calls are waiting: wait_until_idle, then try again."));
+		return;
+	}
+	wait->limit = (size_t)rt_mcp_int(call, "limit", 100);
+	if (!rt_mcp_wait_keep(rt_mcp_text(call, "scope", "file"), &wait->scope) ||
+	    !rt_mcp_wait_keep(rt_mcp_text(call, "query", ""), &wait->text) ||
+	    !rt_mcp_wait_keep(rt_mcp_text(call, "sort", "default"), &wait->sort))
+	{
+		rt_mcp_wait_release(wait);
+		ui_agent_result_fail(result, dd_status_name(DD_NO_MEMORY));
+		return;
+	}
+	// An edit's symbols are parsed on a job: the answer waits for them, and for the index when it reads the workspace.
+	ui_agent_call_answer_when(call, rt_mcp_ready_symbols, wait, 0, 15000, false, rt_mcp_answer_symbols, wait);
 }
 
 static void rt_mcp_tool_references(void* ctx, ui_agent_call* call)

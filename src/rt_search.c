@@ -697,8 +697,8 @@ static dd_status start_search(void)
 	if (narrow) status = previous_keys(&arena, ss, &keys, &key_count);
 
 	const dd_block* index_block = mode == RT_SEARCH_REFS && app->index.input != NULL ? app->index.input->block : NULL;
-	const dd_block* rindex_block = mode == RT_SEARCH_REFS && app->rindex.input != NULL ? app->rindex.input->block
-	                                                                                   : NULL;
+	const rt_input* reverse = mode == RT_SEARCH_REFS ? rt_rindex_input() : NULL;
+	const dd_block* rindex_block = reverse != NULL ? reverse->block : NULL;
 	rt_u32_view postings = {0};
 	const bool pruned = rindex_block != NULL && query.len >= 2;
 	if (pruned && status == DD_OK) status = rt_rindex_files_with_in(rindex_block, query, &arena, &postings);

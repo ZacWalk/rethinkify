@@ -1,6 +1,6 @@
 # Rethinkify
 
-Rethinkify is a native code reviewer, navigator and editor: C17 (`rt_`) for Windows, Linux and macOS, on libdesktop's
+Rethinkify is a native code browser with editing and review tools: C17 (`rt_`) for Windows, Linux and macOS, on libdesktop's
 views, `sys` and `web`. The workspace's shared rules are in [dd's docs](../dd/README.md).
 
 ## Commands

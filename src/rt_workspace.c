@@ -1273,13 +1273,13 @@ void rt_workspace_job_done(const rt_ticket ticket, const dd_block* result)
 		const dd_status status = merge_batch(result);
 		if (status == DD_OK)
 		{
-			// The Changes view reads its baseline again after a status run, when it is shown.
+			// HEAD may have moved even when the document only shows margin markers.
 			(void)rt_changes_refresh();
 			if (app->review.generation != 0 || app->review.due_ms != 0 || app->sidebar.tab == RT_TAB_REVIEW ||
 			    rt_explore_shown())
 				rt_review_restart();
 			rt_explore_refresh();
-			rt_flow_invalidate(RT_INVALID_LISTS | RT_INVALID_STATUS | RT_INVALID_EXPLORE);
+			rt_flow_invalidate(RT_INVALID_LISTS | RT_INVALID_STATUS | RT_INVALID_EXPLORE | RT_INVALID_DOCUMENT);
 		}
 		else sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("workspace status"), dd_status_name(status));
 	}

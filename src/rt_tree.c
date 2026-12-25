@@ -21,6 +21,7 @@
 #include "rt_flow.h"
 #include "rt_main.h"
 #include "rt_menu.h"
+#include "rt_palette.h"
 #include "rt_path.h"
 #include "rt_projects.h"
 #include "rt_sidebar.h"
@@ -143,12 +144,14 @@ static bool absolute_of(dd_string root, dd_string rel, dd_arena* arena, dd_strin
 static bool join_rel(dd_arena* arena, dd_string folder, dd_string name, dd_string* out)
 {
 	const size_t sep = folder.len != 0 ? 1 : 0;
-	uint8_t* joined = dd_arena_alloc(arena, folder.len + sep + name.len, 1);
+	size_t length;
+	if (!dd_add_size(folder.len, sep, &length) || !dd_add_size(length, name.len, &length)) return false;
+	uint8_t* joined = dd_arena_alloc(arena, length, 1);
 	if (joined == NULL) return false;
 	if (folder.len != 0) memcpy(joined, folder.p, folder.len);
 	if (sep != 0) joined[folder.len] = '/';
 	if (name.len != 0) memcpy(joined + folder.len + sep, name.p, name.len);
-	*out = dd_string_make(joined, folder.len + sep + name.len);
+	*out = dd_string_make(joined, length);
 	return true;
 }
 
@@ -222,6 +225,58 @@ static void set_open(rt_tree_state* t, uint64_t key, bool open)
 		t->expanded_cap = cap;
 	}
 	t->expanded[t->expanded_count++] = key;
+}
+
+// The first entry identifies the workspace. A dot records a collapsed project root, which otherwise starts open.
+dd_status rt_tree_save_layout(sys_settings* ini)
+{
+	const listing l = listing_now();
+	const dd_string root = rt_flow_root();
+	if (root.len == 0 || l.block == NULL) return DD_OK;
+	rt_tree_state* t = tree();
+	dd_arena_mark mark = dd_arena_save(&t->call);
+	dd_string* paths = dd_arena_array(&t->call, t->expanded_count + 2, sizeof *paths, _Alignof(dd_string));
+	if (paths == NULL) return DD_NO_MEMORY;
+	size_t n = 0;
+	paths[n++] = root;
+	if (t->collapsed_root == key_of(root)) paths[n++] = dd_string_cstr(".");
+	for (size_t i = 0; i < l.count && n < t->expanded_count + 2; ++i)
+	{
+		if ((l.recs[i].flags & RT_WORKSPACE_ENTRY_FOLDER) == 0) continue;
+		const dd_string rel = rec_path(&l, i);
+		if (is_open(t, key_of(rel))) paths[n++] = rel;
+	}
+	const bool ok = sys_settings_set_list(ini, dd_string_cstr("View"), dd_string_cstr("ExpandedFolders"),
+	                                      (dd_view_string){paths, n});
+	dd_arena_restore(&t->call, mark);
+	return ok ? DD_OK : DD_IO;
+}
+
+dd_status rt_tree_restore_layout(const sys_settings* ini, dd_string root)
+{
+	rt_disk_state* disk = &rt_state()->disk;
+	dd_view_string paths = {0};
+	const dd_status status = sys_settings_get_list(ini, dd_string_cstr("View"), dd_string_cstr("ExpandedFolders"),
+	                                               &disk->expanded_text, &paths);
+	if (status == DD_NOT_FOUND) return DD_OK;
+	if (status != DD_OK) return status;
+	if (paths.len == 0 || rt_path_compare(root, paths.p[0]) != 0) return DD_OK;
+	rt_tree_state* t = tree();
+	// Seed lazy descent before the first listing rather than requesting a new listing for each folder.
+	disk->expanded = dd_arena_array(&disk->expanded_text, paths.len, sizeof *disk->expanded, _Alignof(dd_string));
+	if (disk->expanded == NULL) return DD_NO_MEMORY;
+	disk->expanded_cap = paths.len;
+	for (size_t i = 1; i < paths.len; ++i)
+	{
+		const dd_string rel = paths.p[i];
+		if (dd_string_eq(rel, dd_string_cstr("."))) t->collapsed_root = key_of(root);
+		else if (rel.len != 0)
+		{
+			set_open(t, key_of(rel), true);
+			disk->expanded[disk->expanded_count++] = rel;
+		}
+	}
+	return DD_OK;
 }
 
 static size_t find_row(const rt_tree_state* t, uint64_t key)
@@ -403,16 +458,99 @@ static void add_count(ld_string_buf* b, const char* sign, int64_t value)
 	ld_string_buf_add_u64(b, (uint64_t)value);
 }
 
-static void add_mark(ld_string_buf* b, dd_string mark)
+static dd_string count_text(dd_arena* arena, const char* sign, int64_t count)
 {
-	if (ld_string_buf_text(b).len != 0) ld_string_buf_add(b, dd_string_cstr(" "));
-	ld_string_buf_add(b, mark);
+	if (count <= 0) return (dd_string){0};
+	ld_string_buf b = ld_string_buf_make(dd_arena_bytes(arena, 16));
+	add_count(&b, sign, count);
+	return ld_string_buf_text(&b);
 }
 
-// The git marks of an entry as one badge, as C++ row_cells gives them: a repository's branch and its counts, a folder's
-// counts (or a dot where only files new to git lie below), an untracked folder's U, and a file's counts with its letter,
-// unless it is a counted modification. In the build arena.
-static dd_string git_badge(rt_tree_state* t, const listing* l, size_t entry)
+static void git_marks(dd_arena* arena, rt_side_record* row, int64_t added, int64_t removed, uint32_t code)
+{
+	row->added = count_text(arena, "+", added);
+	row->removed = count_text(arena, "\xE2\x88\x92", removed);
+	row->tint = rt_rgb(90, 207, 146);
+	if (code == 0 || (code == 'M' && (added > 0 || removed > 0))) return;
+	const uint8_t letter = (uint8_t)code;
+	const dd_string mark = dd_arena_string(arena, dd_string_make(&letter, 1));
+	if (added > 0 || removed > 0) row->badge = mark;
+	else if (code == 'D' || code == '!') row->removed = mark;
+	else
+	{
+		row->added = mark;
+		if (code != 'U' && code != 'A') row->tint = rt_finding_colour(1);
+	}
+}
+
+dd_status rt_tree_changes(dd_string folder, dd_arena* arena, ui_binding* out, bool* incomplete)
+{
+	const size_t repos = rt_state()->workspace.repo_count;
+	*incomplete = false;
+	size_t capacity = 0;
+	for (size_t i = 0; i < repos; ++i)
+	{
+		rt_repo repo;
+		if (!rt_workspace_repo_at(i, &repo) || !repo.git ||
+		    (!is_under(repo.path, folder, NULL) && !is_under(folder, repo.path, NULL)))
+			continue;
+		rt_repo_status status;
+		if (!rt_workspace_repo_status(i, &status) || !status.known) *incomplete = true;
+		const size_t n = rt_workspace_status_count(i);
+		if (n > UINT32_MAX - capacity) return DD_LIMIT;
+		capacity += n;
+	}
+	rt_side_record* rows = capacity == 0 ? NULL
+	                                     : dd_arena_array(arena, capacity, sizeof *rows, _Alignof(rt_side_record));
+	if (capacity != 0 && rows == NULL) return DD_NO_MEMORY;
+	uint32_t count = 0;
+	for (size_t i = 0; i < repos; ++i)
+	{
+		rt_repo repo;
+		if (!rt_workspace_repo_at(i, &repo) || !repo.git) continue;
+		dd_string prefix = {0};
+		if (!is_under(repo.path, folder, &prefix) && !is_under(folder, repo.path, NULL)) continue;
+		const size_t n = rt_workspace_status_count(i);
+		for (size_t j = 0; j < n; ++j)
+		{
+			dd_string path;
+			uint32_t code;
+			if (!rt_workspace_status_at(i, j, &path, &code) || !is_under(prefix, path, NULL)) continue;
+			dd_string absolute;
+			const dd_status status = rt_path_join(arena, repo.path, path, &absolute);
+			if (status != DD_OK) return status;
+			dd_string title;
+			if (!is_under(folder, absolute, &title) || title.len == 0) continue;
+			rt_file_status file;
+			if (!rt_workspace_file_status(i, path, &file)) continue;
+			rt_side_record* row = &rows[count++];
+			*row = (rt_side_record){.key = key_of(absolute),
+			                        .title = title,
+			                        .icon = RT_ICON_DOCUMENT,
+			                        .deleted = code == 'D'};
+			git_marks(arena, row, file.added, file.removed, code);
+			if (arena->failed) return DD_NO_MEMORY;
+		}
+	}
+	*out = rt_file_binding(rows, count);
+	return DD_OK;
+}
+
+static dd_string repo_badge(rt_tree_state* t, uint32_t index, rt_side_record* row)
+{
+	rt_repo_status status;
+	if (index == RT_WORKSPACE_NO_REPO || !rt_workspace_repo_status(index, &status) || !status.known)
+		return (dd_string){0};
+	rt_folder_status total;
+	if (rt_workspace_folder_status(index, (dd_string){0}, &total))
+		git_marks(&t->build, row, total.added, total.removed, 0);
+	ld_string_buf b = ld_string_buf_make(dd_arena_bytes(&t->build, TREE_BADGE + status.branch.len));
+	ld_string_buf_add(&b, status.branch);
+	add_count(&b, "", (int64_t)status.changed + status.untracked);
+	return ld_string_buf_text(&b);
+}
+
+static dd_string git_badge(rt_tree_state* t, const listing* l, size_t entry, rt_side_record* row)
 {
 	const rt_workspace_file* rec = &l->recs[entry];
 	if (rec->repo == RT_WORKSPACE_NO_REPO) return dd_string_make(NULL, 0);
@@ -427,24 +565,7 @@ static dd_string git_badge(rt_tree_state* t, const listing* l, size_t entry)
 	if (repo_rel.len != 0 && !is_under(repo_rel, own, &own)) return dd_string_make(NULL, 0);
 
 	const bool folder = (rec->flags & RT_WORKSPACE_ENTRY_FOLDER) != 0;
-	rt_repo_status status;
-	memset(&status, 0, sizeof status);
-	const bool top = folder && own.len == 0;
-	const bool known = top && rt_workspace_repo_status(repo_index, &status) && status.known;
-	ld_string_buf b = ld_string_buf_make(dd_arena_bytes(&t->build, TREE_BADGE + (known ? status.branch.len : 0)));
-	if (top)
-	{
-		if (known) add_mark(&b, status.branch);
-		rt_folder_status total;
-		memset(&total, 0, sizeof total);
-		if (rt_workspace_folder_status(repo_index, dd_string_make(NULL, 0), &total))
-		{
-			add_count(&b, "+", total.added);
-			add_count(&b, "\xE2\x88\x92", total.removed);
-		}
-		if (known && status.changed + status.untracked > 0) add_count(&b, "", status.changed + status.untracked);
-		return ld_string_buf_text(&b);
-	}
+	if (folder && own.len == 0) return repo_badge(t, repo_index, row);
 	if (folder)
 	{
 		dd_string with_slash;
@@ -452,27 +573,22 @@ static dd_string git_badge(rt_tree_state* t, const listing* l, size_t entry)
 		memset(&untracked, 0, sizeof untracked);
 		if (join_rel(&t->build, own, dd_string_make(NULL, 0), &with_slash) &&
 		    rt_workspace_file_status(repo_index, with_slash, &untracked) && untracked.code == 'U')
-			return dd_string_cstr("U");
+		{
+			git_marks(&t->build, row, 0, 0, 'U');
+			return (dd_string){0};
+		}
 		rt_folder_status sub;
 		memset(&sub, 0, sizeof sub);
 		if (!rt_workspace_folder_status(repo_index, own, &sub)) return dd_string_make(NULL, 0);
-		add_count(&b, "+", sub.added);
-		add_count(&b, "\xE2\x88\x92", sub.removed);
-		if (sub.added + sub.removed == 0) add_mark(&b, dd_string_cstr("\xE2\x80\xA2"));
-		return ld_string_buf_text(&b);
+		git_marks(&t->build, row, sub.added, sub.removed, 0);
+		if (sub.added == 0 && sub.removed == 0) row->added = dd_string_cstr("\xE2\x80\xA2");
+		return (dd_string){0};
 	}
 	rt_file_status file;
 	memset(&file, 0, sizeof file);
 	if (!rt_workspace_file_status(repo_index, own, &file)) return dd_string_make(NULL, 0);
-	add_count(&b, "+", file.added);
-	add_count(&b, "\xE2\x88\x92", file.removed);
-	const bool counted = (int64_t)file.added + file.removed > 0;
-	if (!(file.code == 'M' && counted))
-	{
-		const uint8_t letter = (uint8_t)file.code;
-		add_mark(&b, dd_string_make(&letter, 1));
-	}
-	return ld_string_buf_text(&b);
+	git_marks(&t->build, row, file.added, file.removed, file.code);
+	return row->badge;
 }
 
 // Whether an open document with unsaved work is the file at rel: C++ draws its row in red, which a record has no field
@@ -506,6 +622,7 @@ static rt_sidebar_view* side_view(void)
 
 static dd_string project_badge(rt_tree_state* t, const rt_project* p, dd_string title, dd_string git)
 {
+	if (p->kind == RT_PROJECT_DD) return git;
 	const dd_string name = equal_bytes(title, p->name) ? (dd_string){0} : p->name;
 	const dd_slice_u8 bytes = dd_arena_bytes(&t->build, name.len + p->detail.len + git.len + 6);
 	if (bytes.p == NULL) return git;
@@ -544,7 +661,9 @@ void rt_tree_bind(void)
 		const dd_string name = row->entry < l.count ? rec_name(&l, row->entry) : dd_string_make(NULL, 0);
 		const bool folder = (row->flags & RT_TREE_ROW_FOLDER) != 0;
 		r->title = !folder && is_modified(t, rel) ? modified_title(t, name) : name;
-		r->badge = row->entry < l.count ? git_badge(t, &l, row->entry) : dd_string_make(NULL, 0);
+		if (row->entry < l.count) r->badge = git_badge(t, &l, row->entry, r);
+		else if ((row->flags & RT_TREE_ROW_ROOT) != 0)
+			r->badge = repo_badge(t, rt_workspace_repo_index_of(rt_flow_root()), r);
 		r->depth = row->depth;
 		r->icon = folder ? RT_ICON_FOLDER : RT_ICON_DOCUMENT;
 		if (row->project != 0)
@@ -618,7 +737,12 @@ static void select_row(rt_tree_state* t, const ui_event* e)
 	const size_t index = find_row(t, key);
 	if (index == SIZE_MAX) return;
 	t->cursor = key;
-	if (e->in.selection.count > 1 || (t->rows[index].flags & RT_TREE_ROW_FOLDER) != 0) return;
+	if (e->in.selection.count > 1) return;
+	if ((t->rows[index].flags & RT_TREE_ROW_FOLDER) != 0)
+	{
+		if (rt_state()->flow.navigating) rt_flow_show_folder(rt_tree_path_of(key));
+		return;
+	}
 	open_row(t, index, false);
 }
 

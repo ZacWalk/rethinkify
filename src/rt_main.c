@@ -253,6 +253,9 @@ static void settings_defaults(rt_settings* s)
 	s->list_size = RT_FONT_LIST_DEFAULT;
 	s->panel_ratio = 0.2;
 	s->review_ratio = 0.28;
+	s->diff_ratio = 0.5;
+	s->inline_diff = true;
+	s->diff_markers = true;
 	s->sidebar_overview = false;
 	s->projects_expanded = true;
 	s->check_dependencies_online = false;
@@ -280,6 +283,7 @@ static dd_status load_settings(rt_app* app)
 static void settings_to_state(rt_app* app)
 {
 	app->sidebar.projects_expanded = app->settings.projects_expanded;
+	app->docview.view.diff.split = (float)app->settings.diff_ratio;
 	rt_flow_set_navigating(app->settings.navigate);
 }
 
@@ -489,9 +493,8 @@ static void save_text_placement(sys_settings* settings, const pf_placement* plac
 }
 
 // Keeps the window's place in the store, where the next run opens it. Nothing is kept for a place the window does not have.
-static void save_placement(const pf_placement* placement)
+static void save_placement(sys_settings* settings, const pf_placement* placement)
 {
-	sys_settings* settings = pf_settings();
 	if (settings == NULL || !placement->valid) return;
 	if (rt_host_is_windows()) save_windows_placement(settings, placement);
 	else save_text_placement(settings, placement);
@@ -506,6 +509,7 @@ static void remember_startup(rt_app* app)
 	const rt_doc* active = rt_docs_active(&app->docs);
 	if (active != NULL && rt_path_is_usable(rt_doc_path(active)))
 		(void)rt_text_list_push(&app->session.startup_document, rt_doc_path(active));
+	else app->session.startup_document.count = 0;
 }
 
 // Writes the settings and the session to the platform's store. A store that refuses the write keeps the values it had, which
@@ -515,22 +519,37 @@ static void save_settings(rt_app* app)
 	if (app->ini == NULL) return;
 	dd_error error;
 	memset(&error, 0, sizeof error);
-	(void)rt_settings_save(app->ini, &app->settings, &app->session, &error);
+	const dd_status status = rt_settings_save(app->ini, &app->settings, &app->session, &error);
+	if (status != DD_OK)
+		sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("Save rethinkify.ini"), dd_status_name(status));
 }
 
 // What the window holds at its close, saved as C++'s can_exit and save_config save it: out of full screen, the place, the
 // sidebar's split and its flags, the startup folder and document, and the settings. An agent's session keeps them in memory.
-static void save_at_exit(rt_app* app)
+void rt_main_prepare_close(void)
 {
+	rt_app* app = rt_state();
+	if (app->shell.closing) return;
+	app->shell.closing = true;
 	if (app->flow.full_screen) rt_flow_set_full_screen(false);
+	if (app->ini == NULL || !app->flow.started) return;
+	sys_settings_begin(app->ini);
 	pf_window_info info;
 	memset(&info, 0, sizeof info);
-	if (pf_window_get(RT_WINDOW_MAIN, &info) == DD_OK) save_placement(&info.placement);
+	if (pf_window_get(RT_WINDOW_MAIN, &info) == DD_OK) save_placement(app->ini, &info.placement);
 	const double ratio = rt_ui_sidebar_ratio();
-	if (ratio > 0.0) rt_chrome_set_split_ratio(app->sidebar.tab == RT_TAB_REVIEW, ratio);
+	if (ratio > 0.0) rt_chrome_set_split_ratio(app->chrome.review_split_shown, ratio);
 	app->settings.projects_expanded = app->sidebar.projects_expanded;
+	if (app->docview.view.diff.split > 0.0f) app->settings.diff_ratio = (double)app->docview.view.diff.split;
 	remember_startup(app);
 	save_settings(app);
+	const dd_status tree_status = rt_tree_save_layout(app->ini);
+	if (tree_status != DD_OK)
+		sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("Save expanded folders"), dd_status_name(tree_status));
+	dd_error error = {0};
+	const dd_status status = sys_settings_commit(app->ini, &error);
+	if (status != DD_OK)
+		sys_log_write(pf_log(), SYS_LOG_MESSAGE, dd_string_cstr("Commit rethinkify.ini"), dd_status_name(status));
 }
 // Frees the open documents, which the process holds until it ends.
 static void free_documents(rt_docs* docs)
@@ -606,15 +625,15 @@ void rt_stop(void* ctx)
 		rt_main_answer(RT_ANSWER_CANCEL);
 		if (app->shell.question_open) question_finish(RT_ANSWER_CANCEL);
 	}
-	if (!app->shell.console_mode && pf_window_exists(RT_WINDOW_MAIN)) save_at_exit(app);
+	if (!app->shell.console_mode && pf_window_exists(RT_WINDOW_MAIN)) rt_main_prepare_close();
 	rt_jobs_stop(&app->jobs);
+	rt_history_free();
 	free_module_memory(app);
 	dd_arena_free(&app->updates.text);
 	dd_arena_free(&app->updates.messages);
 	if (!rt_input_is_free(&app->edit.format_input)) rt_input_release(&app->edit.format_input);
 	dd_arena_free(&app->edit.scratch);
 	rt_explore_free();
-	rt_history_free();
 	rt_explore_view_free();
 	rt_sidebar_free();
 	rt_explore_wire_free();
@@ -635,7 +654,14 @@ void rt_on_timer(const uint32_t timer)
 	switch (timer)
 	{
 	case RT_ACT_SHELL_TIMER_SEARCH: rt_search_timer(); break;
+	case RT_ACT_SHELL_TIMER_JOBS:
+		// A full platform queue can refuse the last announcement of a kind.
+		if (!rt_state()->jobs.started) break;
+		for (int k = 0; k < RT_JOB_COUNT; ++k) rt_on_job_done((rt_job_kind)k);
+		if (rt_state()->flow.invalid != 0 && !rt_state()->shell.sync_posted) rt_ui_request_sync();
+		break;
 	case RT_ACT_SHELL_TIMER_REVIEW: rt_review_timer(); break;
+	case RT_ACT_SHELL_TIMER_CHANGES: rt_changes_timer(); break;
 	default: break;
 	}
 }
@@ -681,8 +707,6 @@ void rt_on_job_done(const rt_job_kind kind)
 	while (rt_job_take(&rt_state()->jobs, kind, &ticket, &result))
 	{
 		done(ticket, result);
-		// C++ reads a shown file's changes again when the file has loaded; a read refused now is taken at the next change.
-		if (kind == RT_JOB_LOAD) (void)rt_changes_refresh();
 	}
 }
 
@@ -729,50 +753,14 @@ dd_status rt_main_about_text(dd_arena* arena, dd_string* out)
 	return DD_OK;
 }
 
-// The folder a generated document is written beside, as C++'s save_folder names it: the open document's folder, else the
-// workspace's, else the working folder.
-static dd_status save_folder(dd_arena* arena, dd_string* folder)
-{
-	const rt_doc* active = rt_docs_active(&rt_state()->docs);
-	if (active != NULL && rt_path_is_usable(rt_doc_path(active)))
-	{
-		*folder = rt_path_parent(rt_doc_path(active));
-		return DD_OK;
-	}
-	const dd_string root = rt_flow_root();
-	if (root.len != 0)
-	{
-		*folder = root;
-		return DD_OK;
-	}
-	const dd_slice_u8 storage = dd_arena_bytes(arena, RT_PATH_MAX);
-	if (storage.p == NULL) return DD_NO_MEMORY;
-	dd_string current;
-	dd_error error;
-	const dd_status status = sys_folder_path(SYS_FOLDER_CURRENT, rt_sys_storage(storage), &current, &error);
-	if (status != DD_OK) return rt_ld_status(status);
-	*folder = rt_ld_text(current);
-	return DD_OK;
-}
-
-// Shows content as the generated document name beside the save folder (C++ show_generated_document). A document whose path
-// cannot be made is not shown, as C++ shows none without one.
-static void show_generated(dd_arena* arena, const dd_string name, const dd_string content)
-{
-	dd_string folder = dd_string_make(NULL, 0);
-	dd_string path = dd_string_make(NULL, 0);
-	if (save_folder(arena, &folder) != DD_OK) return;
-	if (rt_path_join(arena, folder, name, &path) != DD_OK) return;
-	// A write the flow refuses leaves the window as it was.
-	if (rt_flow_show_generated(path, content) != DD_OK) return;
-}
-
 void rt_main_show_about(void)
 {
 	dd_arena arena;
 	dd_arena_init_growable(&arena, rt_alloc(), 4096);
 	dd_string content = dd_string_make(NULL, 0);
-	if (rt_main_about_text(&arena, &content) == DD_OK) show_generated(&arena, dd_string_cstr("about.md"), content);
+	dd_status status = rt_main_about_text(&arena, &content);
+	if (status == DD_OK) status = rt_flow_show_generated(content);
+	if (status != DD_OK) rt_flow_message(dd_string_cstr("Could not open About Rethinkify."));
 	dd_arena_free(&arena);
 }
 

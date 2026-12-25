@@ -1,11 +1,26 @@
 # Rethinkify design
 
-Rethinkify is a native reviewer, navigator and editor for code an AI agent writes: one window on libdesktop's views,
-with Navigate (Files or Search beside a document) and History (commits, changed files and a diff). It follows
+Rethinkify is a native code browser. Its design goal is to minimise the time between opening a workspace,
+finding a name and reading the code behind it, even when that path crosses repositories. It follows
 dd's [applications](../../dd/docs/apps.md#the-design-in-brief), [memory](../../dd/docs/memory.md#the-rules) and
 [threads](../../dd/docs/threads.md#the-rules) documents; this one holds what is particular to Rethinkify. The agent
 mode is in [mcp.md](mcp.md), the review's signals in [review.md](review.md), and packages, the release check and crash
 reports in [deployment.md](deployment.md).
+
+## Browsing speed
+
+Opening a file and searching take priority over building the workspace indexes. The browser keeps recently
+used documents in memory, so Back can return to an open buffer without reading it again. In large workspaces,
+the [folder listing](#files-on-disk) defers part of the walk until the user expands a folder.
+
+The browser uses different paths for different questions:
+
+- **Where is this name defined?** [Symbol lookup](#the-indexes-and-navigation) checks open documents first,
+  then the in-memory index. It recognises declarations without compiling the project or starting a language server.
+- **Where does this text occur?** [Find in Files](#search-in-files) reads the files directly. Extending a query
+  can narrow the search to files that already matched.
+- **What changed here?** The folder tree uses Git status and line counts. Only the active document needs a
+  line comparison for browsing. A [workspace review](#review-checkpoint-and-changes) runs on demand.
 
 ## The parts
 
@@ -53,8 +68,8 @@ Every file is in `src/`.
 `rt_bar_fit` budgets each row in logical units on resize and when its contents change. It starts with the full
 controls each time, then takes the compact alternatives in table order. The title keeps the address editor, Back in
 Navigate, the logo, the menu and the window buttons. Forward and update downloads remain in Go and Help. History
-is a toggle in View and on the compact bar. The status bar gives the message and Changes priority over repository
-details, zoom and wrapping. Explore's compact pickers use the same choices as its tabs; the footer drops the
+is a toggle in View and on the compact bar. The status bar keeps the three Navigate layouts together and drops
+repository details, zoom and wrapping first. Explore's compact pickers use the same choices as its tabs; the footer drops the
 shortcut hint before the readout.
 
 ## Data
@@ -86,7 +101,8 @@ shortcut hint before the readout.
   `rt_job_take` releases it, so the block outlives the run; a module that keeps the block too retains its own. A
   module keeps its runs in a ring of `RT_JOB_QUEUE_MAX` slots, run n in slot n modulo the size: the queue refuses a run
   beyond that many untaken, so a slot is free (`rt_input_is_free`) by the time it comes round.
-- **Index versions.** The symbol index and the reverse index keep their builds in a fixed table of
+- **Index versions.** Reverse postings are used only after both builds from the same ordered source list land.
+  The symbol index and the reverse index keep their builds in a fixed table of
   `RT_INDEX_VERSIONS` (64) inputs. The state holds a reference to the newest; a job that reads an index (Explore, the
   review) retains the version it started with, so a build can land while an older one is read, and the older
   block is freed with its last reference. A build that finds no free version is dropped. The checkpoint keeps its
@@ -98,7 +114,14 @@ shortcut hint before the readout.
 - **What lasts between runs.** Settings, the window's place, recent lists and the run commands set for projects
   (`[Projects]`) are in `rethinkify.ini` beside the program, or in the data folder when the program's folder cannot be
   written (`PF_DATA_BESIDE_PROGRAM`, through `pf_settings()`); libdesktop keeps an agent session's changes in memory.
+  On close, Rethinkify saves the workspace, active file, expanded folders, sidebar widths, diff layout and divider.
+  The app icon lists recent workspaces. **Recent Workspaces and Files** in the main menu also lists individual files.
   Notes, reviewed marks and the checkpoint last for the run.
+- **Navigate** remembers the status bar's display choice. **Markers** shows new and changed lines in the margin.
+  **Inline** stacks removals above additions. **Side by side** puts the baseline left of the working file with a
+  draggable divider. Unchanged files keep their usual view. **Edit** always uses margin markers.
+  The comparison includes unsaved edits and uses Git HEAD regardless of the review checkpoint, or the saved file
+  outside Git. The review queue can still compare against its checkpoint.
 
 ## Threads
 
@@ -121,15 +144,15 @@ shortcut hint before the readout.
   or null, under the kind's mailbox lock and posts `RT_POST_JOB_DONE`, with the kind as its value, through the `post`
   seam ([threads](../../dd/docs/threads.md#posting)).
 - **Taking.** `rt_on_job_done` takes every waiting result of the kind, oldest first, and hands each to the module's
-  `*_job_done`, named in `rt_main_job_done_of`. A post the window refuses leaves the result waiting for the kind's
-  next announcement. A work that returns without delivering is delivered null; a second delivery stops a debug build
+  `*_job_done`, named in `rt_main_job_done_of`. A shell timer drains the mailboxes every 500 ms in case the window
+  refused a post. A work that returns without delivering is delivered null; a second delivery stops a debug build
   and is freed in a release one.
 - **Currency.** A ticket is a kind and a generation; 0 is never issued. Each handler frees a result that is not
   current ([threads](../../dd/docs/threads.md#currency)). Most ask `rt_job_is_current`, whether the ticket is the
   newest of its kind, and a module that records the generation it started (the overlay parser, the two indexes,
   Explore, the history, trends, search and project detection) compares that too, so a detection still running when
   the folder closes is dropped. The review and the checkpoint compare only their own
-  generation; Changes keeps a result only while it is shown and its generation matches. A load is dropped when a newer
+  generation. A document comparison checks its generation, active path and buffer revision. A load is dropped when a newer
   load of its path waits (`superseded`). The dependency checks keep every verdict, whatever the ticket. The listing and
   a status run must also answer `workspace.generation`, which each scan for repositories advances.
 - **Posting from another thread.** `rt_ui_post` loads `shell.docs_generation`, the one atomic, and passes it to
@@ -151,7 +174,9 @@ shortcut hint before the readout.
   whether it is a reload, a discard, and whether the document holds edits); the job reads the file with `rt_doc_read`
   into a block of UTF-8 text with LF line breaks, at most `RT_DOCUMENT_LOAD_MAX` (2 MB), noting the encoding, the byte
   order mark, the line endings and truncation. `rt_doc_fill` puts the text into the buffer on the UI thread and clears
-  its undo. A binary or truncated document is read-only; a binary one shows as hex.
+  its undo. Until that first read succeeds the buffer is read-only. Incomplete UTF-16 and UTF-32 units in a whole file
+  fail the read. A binary or truncated document is read-only; a binary one shows as hex.
+- **About** opens read-only Markdown in memory, without creating or replacing a file.
 - **A load is dropped** when a newer load of its path waits (`superseded`), when its document has closed, or when the
   document took its first edit while the job read the file: the edits are kept. A discard reload is dropped the same way
   when the document was edited after the discard was confirmed (its revision moved on since the request), so only the
@@ -163,7 +188,9 @@ shortcut hint before the readout.
 - **Saving** runs on the UI thread (`do_save`, `rt_doc_save`). The text goes out in 64 KB chunks
   (`RT_DOC_WRITE_CHUNK`) into a new temporary file beside the target, named `.rethinkify-`, 16 hex digits and `.tmp`,
   in the document's encoding, with its byte order mark if it had one and its line endings (an automatic one becomes
-  CR LF on Windows and LF elsewhere). The file is flushed and then replaces the target (`sys_path_replace`); a failure
+  CR LF on Windows and LF elsewhere). A new file uses a no-replace rename. An existing target's byte length and CRC32C
+  are checked before saving and again after flushing the temporary file, before `sys_path_replace`. Save As refuses
+  another open document's path. A successful save marks the current undo position as clean. A failure
   deletes the temporary file and leaves the old one whole. A read-only document is never written back
   (`DD_ACCESS_DENIED`). Save All, including **Yes** when closing or switching folders, stops on a file changed
   externally. Save that file individually to review the conflict or confirm an overwrite.
@@ -175,6 +202,9 @@ shortcut hint before the readout.
   --assume-filename=<path>` on it through standard input, with a 10 s limit. An answer over 2 MB, not UTF-8, or holding
   a NUL is refused. It is applied only when the active document, its view's generation, the buffer's revision and the
   path are what they were at the start, as one undo step that keeps the caret.
+- **Minimap.** Text and source views, commit patches and both comparison layouts keep a minimap on the right,
+  even when all rows fit. Click or drag to scroll without moving the selection. Inline and side-by-side comparisons
+  share one map across both versions. Rendered Markdown, CSV tables and hex views use ordinary scrollbars.
 - **Sticky scope.** For files with a recognized code language, `rt_docview` reserves a strip above the editor.
   Only the scope button shows or hides while scrolling, so the editor, scrollbar and minimap keep their bounds.
 
@@ -225,7 +255,8 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
   open text, and from disk, at most 4 MB each, the files the postings name for a name of two characters or more, or
   every indexed file otherwise. Only C and C++ files are scanned, a use is an identifier token, and it keeps at most
   `RT_REFERENCES_MAX` (2000), the active file first, then the same language and repository, then either, then the
-  rest.
+  rest. Because it runs on the UI thread, it reads at most 1000 files and 32 MB from disk; the files past that are
+  skipped and the answer says its limit was reached.
 - **Go to Definition** (F12, `rt_resolve_definition_at_caret`) resolves a C or C++ name to a local of the enclosing
   function, a member through its object's type, a name the includes reach, or a guess, from the index, its include
   tables and the overlay. An include resolves beside its file, else to the indexed file whose path ends with the name
@@ -241,7 +272,7 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
 - **Refresh** (`F5`, `rt_flow_refresh_focused`) rediscovers repositories, requests status and a listing, and
   refreshes the visible timeline. Repeated requests coalesce. Search waits for the listing and open-file reads.
 - **Open files** are verified one at a time on the load strand, active file first. A length and CRC32C fingerprint
-  checks the text alongside the encoding, byte order mark, line endings and truncation even when timestamps match.
+  checks the raw bytes alongside the encoding, byte order mark, line endings and truncation even when timestamps match.
   Timestamp-only changes preserve the caret and undo history. A changed file reloads unless the buffer has edits, in which case
   the editor keeps them and flags the conflict. A deleted file closes only if inactive and unmodified.
 - **The listing** is `RT_JOB_DISK`, from the repository table and the folders the tree has expanded. In a workspace of
@@ -252,7 +283,9 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
   failure goes to the workspace log.
 - **The sidebar** keeps Files and Search fixed above the active page. Files shows a single workspace tree.
   Detected projects are marked on their folder rows; a project at the workspace root heads the tree.
-  Enter toggles a folder. **Open Console Here** opens the selected folder, a file's parent, or the workspace
+  Green `+` and red `−` counts show lines added and removed. In Navigate, select a folder to list its changed
+  files, then select a file to open it. A deleted file opens its diff. Back returns to the list.
+  Enter or the chevron toggles a folder. **Open Console Here** opens the selected folder, a file's parent, or the workspace
   root if there is no selection. When a page overflows, the lower part of its right divider scrolls
   and the upper part resizes; when it fits, the whole divider resizes.
 - **git status** (`RT_JOB_GIT`) is one run that reads every git repository, or one of them (`rt_workspace_status_repo`:
@@ -271,7 +304,7 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
   for git and vswhere, `sys_process_capture` for clang-format, and `sys_process_spawn` for the trends' `git cat-file
   --batch`. **Open Console Here** passes an empty command to `sys_open_terminal`.
 - **git only reads.** Every git argument list comes from an `rt_git_*_arguments` builder in `rt_git.c`: status
-  (`--porcelain=v2 --branch`), numstat (`diff HEAD --numstat --no-renames`), a file's text at a revision (`cat-file
+  (`--porcelain=v2 --branch --untracked-files=all`), numstat (`diff HEAD --numstat --no-renames`), a file's text at a revision (`cat-file
   -p rev:path`), the log, `cat-file --batch`, and the audit's `rev-list --max-parents=0 HEAD` and `ls-files`. Each
   starts with `--no-optional-locks`, `-c core.fsmonitor=false` and `-c core.quotePath=false`; all but the log add
   `-c core.autocrlf=true` for a repository under WSL on a Windows drive, and the log adds `-c diff.renames=false`.
@@ -304,12 +337,13 @@ console mode checks words and suggests corrections through `pf_spell_open`, `pf_
   take the total past `RT_CHECKPOINT_BYTES_MAX` (64 MB), and records a missing file as one that does not exist. A
   landed checkpoint replaces the last and restarts the review, which then shows the changes since it instead of since
   HEAD.
-- **Changes** (`RT_JOB_CHANGES`) diffs a file's working text, on the job, into a side-by-side model. The baseline is
-  the file on disk, the checkpoint's text of the file, or `git cat-file -p` of the file at the checkpoint's HEAD or
-  HEAD. Against git or the checkpoint, a binary or UTF-16 document is not compared: the status bar says it is not
-  UTF-8 text. A deleted text file opens from Review with an empty working side, without loading a document.
-  `rt_changes_refresh` runs after a load, a status batch or a manual refresh. A model is kept only
-  while Changes is shown and it answers the newest run for that path.
+- **Document changes** (`RT_JOB_CHANGES`). `rt_changes_sync_document` follows the active buffer. It waits for
+  a 200 ms pause between edits before requesting another comparison. The job compares a snapshot with HEAD
+  (`git cat-file -p`) or, for an edited file outside Git, the saved text. A status refresh can update the baseline
+  even when the buffer hasn't changed. The gutter and both diff layouts share the result. Switching layouts
+  doesn't add a stop to Back or Forward.
+- **Explicit comparisons** can use the file on disk or the review checkpoint. Git comparisons skip binary and
+  UTF-16 documents. A deleted text file opens with an empty working side, without loading a document.
 
 ## Explore and history
 

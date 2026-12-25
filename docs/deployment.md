@@ -74,6 +74,8 @@ The program asks GitHub's latest-release API for the newest stable release and n
   the browser.
 - **Help > Check for Updates** asks again and reports the outcome in a question: the new version, with Download and
   Later; that no newer release is available; or the error. A failed check at the start is only logged.
+- The fetch, as each registry check's, gives up on an answer over 64 MB or a transfer longer than two minutes, and
+  closing the program cancels it.
 
 ## Crash reports
 
@@ -87,8 +89,9 @@ and record delivery outcomes. The site's `diffractor` form field carries the rel
   runs left in the data folder, to diffractor.com as `Rethinkify CRASH report`
   ([libdesktop's crash sending](../../libdesktop/docs/web.md#crash-sending); a report's contents are
   [sys's crash capture](../../libdesktop/docs/sys.md#crash-capture)).
-- **The user's choice.** **Help > Send Crash Reports** (`Help/SendCrashReports`, on by default): with it off, the next
-  desktop start removes the reports unsent. A report whose run said it may not be sent is removed by any start, and one
+- **The user's choice.** **Help > Send Crash Reports** (`Help/SendCrashReports`, on by default), saved the moment it
+  changes so that a crash before the window closes still honours it: with it off, the next desktop start removes the
+  reports unsent. A report whose run said it may not be sent is removed by any start, and one
   that cannot be sent for want of a network is kept for the next.
 
 ## Where this lives

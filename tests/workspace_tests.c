@@ -164,7 +164,7 @@ static void should_read_a_repository_status_and_its_folder_totals(rt_test_run* r
 	rt_test_expect_equal_size(run, 2, (size_t)fake.calls, dd_string_cstr("the status run and the numstat run each start once"));
 	rt_test_expect_equal_string(
 	    run,
-	    dd_string_cstr("--no-optional-locks -c core.fsmonitor=false -c core.quotePath=false status --porcelain=v2 --branch"),
+	    dd_string_cstr("--no-optional-locks -c core.fsmonitor=false -c core.quotePath=false status --porcelain=v2 --branch --untracked-files=all"),
 	    fake.status_args, dd_string_cstr("the status run is asked for exactly git's list"));
 	rt_test_expect_equal_string(
 	    run,
@@ -242,6 +242,7 @@ static void check_status_batch(rt_test_run* run, dd_string good, dd_string bad)
 	const char* message = "fatal: invalid gitdir";
 	status_fake fake = {.arena = rt_test_arena(run),
 	                    .status_lines = status_sample,
+	                    .counts_lines = counts_sample,
 	                    .status_code = 128,
 	                    .status_error = message,
 	                    .fail_in = bad};
@@ -274,6 +275,22 @@ static void check_status_batch(rt_test_run* run, dd_string good, dd_string bad)
 				DD_EXPECT(t, rt_workspace_repo_status(good_index, &repo) && repo.known);
 				rt_file_status file;
 				DD_EXPECT(t, rt_workspace_file_status(good_index, dd_string_cstr("src/a.cpp"), &file) && file.code == 'M');
+				dd_string src;
+				if (DD_EXPECT_OK(t, rt_path_join(fake.arena, good, dd_string_cstr("src"), &src)))
+				{
+					ui_binding list = {0};
+					bool incomplete;
+					if (DD_EXPECT_OK(t, rt_tree_changes(src, fake.arena, &list, &incomplete)) && DD_EXPECT_EQ_U64(t, 1, list.count))
+					{
+						DD_EXPECT(t, !incomplete);
+						const rt_side_record* row = list.records;
+						DD_EXPECT(t, dd_string_eq(row->title, dd_string_cstr("a.cpp")));
+						DD_EXPECT(t, dd_string_eq(row->added, dd_string_cstr("+3")));
+						DD_EXPECT(t, dd_string_eq(row->removed, dd_string_cstr("\xE2\x88\x92" "1")));
+					}
+					DD_EXPECT_OK(t, rt_tree_changes(rt_path_parent(good), fake.arena, &list, &incomplete));
+					DD_EXPECT(t, incomplete && list.count == 3);
+				}
 				DD_EXPECT(t, rt_workspace_repo_status(bad_index, &repo) && !repo.known);
 				DD_EXPECT_EQ_U64(t, 0, rt_workspace_status_count(bad_index));
 				rt_test_expect_equal_string(run, dd_string_cstr(message), repo.error, dd_string_cstr("the status error"));

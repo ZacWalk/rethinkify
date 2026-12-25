@@ -91,6 +91,10 @@ static void should_clamp_value(rt_test_run* run)
 	rt_test_expect_equal_i64(run, RT_FONT_MIN, s.list_size, dd_string_cstr("the list size, kept to 8"));
 	rt_test_expect_true(run, s.panel_ratio == 0.95, dd_string_cstr("the panel ratio, kept to 0.95"));
 	rt_test_expect_true(run, s.review_ratio == 0.05, dd_string_cstr("the review ratio, kept to 0.05"));
+	rt_test_expect_true(run, s.diff_markers && s.inline_diff && s.diff_ratio == 0.5, dd_string_cstr("default to markers and an even split"));
+	sys_settings_set_bool(store, dd_string_cstr("View"), dd_string_cstr("InlineDiff"), false);
+	rt_settings_load(store, &s, &ses, NULL);
+	rt_test_expect_true(run, !s.diff_markers && !s.inline_diff, dd_string_cstr("retain an existing side-by-side choice"));
 	rt_session_free(&ses);
 }
 
@@ -102,6 +106,9 @@ static void should_save_and_load_every_setting(rt_test_run* run)
 		.list_size = 14,
 		.panel_ratio = 0.31,
 		.review_ratio = 0.66,
+		.diff_ratio = 0.37,
+		.inline_diff = false,
+		.diff_markers = true,
 		.sidebar_overview = false,
 		.projects_expanded = false,
 		.check_dependencies_online = true,
@@ -125,6 +132,8 @@ static void should_save_and_load_every_setting(rt_test_run* run)
 	rt_test_expect_equal_i64(run, 30, back.text_size, dd_string_cstr("text size"));
 	rt_test_expect_equal_i64(run, 14, back.list_size, dd_string_cstr("list size"));
 	rt_test_expect_true(run, back.panel_ratio == 0.31 && back.review_ratio == 0.66, dd_string_cstr("the ratios"));
+	rt_test_expect_true(run, back.diff_markers && !back.inline_diff && back.diff_ratio == 0.37,
+	                    dd_string_cstr("markers retain the previous split layout and divider"));
 	rt_test_expect_true(run, !back.sidebar_overview && !back.projects_expanded && back.check_dependencies_online,
 	                    dd_string_cstr("the view and review flags"));
 	rt_test_expect_true(run, !back.send_crash_reports && !back.word_wrap && !back.navigate,

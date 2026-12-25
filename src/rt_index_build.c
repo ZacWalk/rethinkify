@@ -14,6 +14,7 @@
 #include "rt_code.h"
 #include "rt_cparse.h"
 #include "rt_lang.h"
+#include "rt_path.h"
 #include "rt_resolve.h"
 
 #include "libdesktop/sys/file.h"
@@ -21,6 +22,8 @@
 
 #include <string.h>
 
+// The reads of a source another program is writing, before rt_index_read_source gives up on it
+#define RT_INDEX_READ_TRIES 3
 // Orders two texts by their bytes, a prefix before what extends it.
 static int32_t text_compare(const dd_string a, const dd_string b)
 {
@@ -61,10 +64,12 @@ static int32_t compare_names(const void* ctx, const uint32_t a, const uint32_t b
 	return text_compare(rt_names_text(names, a), rt_names_text(names, b));
 }
 
+// Orders the files as rt_path_compare does, so a lookup finds a path however a caller spells its case where the file
+// system ignores case (Windows and macOS).
 static int32_t compare_paths(const void* ctx, const uint32_t a, const uint32_t b)
 {
 	const rt_source_view* sources = ctx;
-	return text_compare(sources->p[a].path, sources->p[b].path);
+	return rt_path_compare(sources->p[a].path, sources->p[b].path);
 }
 
 // The overlay's bit on an id that names something; zero stays zero, the empty name and no scope.
@@ -145,39 +150,42 @@ dd_status rt_index_read_source(const dd_string path, const uint64_t max_bytes, r
 	dd_status st = sys_file_open(path, mode, &file, &se);
 	if (st != DD_OK) return st;
 
-	uint64_t size = 0;
-	st = sys_file_size(&file, &size, &se);
-	if (st != DD_OK)
-	{
-		sys_file_close(&file);
-		return st;
-	}
-	if (size == 0 || size > max_bytes)
-	{
-		sys_file_close(&file);
-		return DD_INVALID_ARGUMENT;
-	}
-	const size_t want = (size_t)size;
-	if (!worker_reserve_raw(worker, want))
-	{
-		sys_file_close(&file);
-		return DD_NO_MEMORY;
-	}
-
+	// A file another program writes as it is read can come out shorter or longer than its size: such a read is a prefix
+	// of no version of the file, so it is read again, and after RT_INDEX_READ_TRIES the read fails with DD_CHANGED.
 	size_t got = 0;
-	while (got < want)
+	st = DD_CHANGED;
+	for (int attempt = 0; attempt < RT_INDEX_READ_TRIES && st == DD_CHANGED; ++attempt)
 	{
-		size_t done = 0;
-		st = sys_file_read_at(&file, got, ld_slice_u8_make(worker->raw + got, want - got), &done, &se);
-		if (st != DD_OK)
+		uint64_t size = 0;
+		st = sys_file_size(&file, &size, &se);
+		if (st != DD_OK) break;
+		if (size == 0 || size > max_bytes)
 		{
-			sys_file_close(&file);
-			return st;
+			st = DD_INVALID_ARGUMENT;
+			break;
 		}
-		if (done == 0) break;
-		got += done;
+		const size_t want = (size_t)size;
+		if (!worker_reserve_raw(worker, want + 1))
+		{
+			st = DD_NO_MEMORY;
+			break;
+		}
+		got = 0;
+		while (got < want && st == DD_OK)
+		{
+			size_t done = 0;
+			st = sys_file_read_at(&file, got, ld_slice_u8_make(worker->raw + got, want - got), &done, &se);
+			if (st == DD_OK && done == 0) break;
+			got += done;
+		}
+		if (st != DD_OK) break;
+		// One byte past the size tells a file that grew from one that is whole.
+		size_t past = 0;
+		st = sys_file_read_at(&file, want, ld_slice_u8_make(worker->raw + want, 1), &past, &se);
+		if (st == DD_OK && (got != want || past != 0)) st = DD_CHANGED;
 	}
 	sys_file_close(&file);
+	if (st != DD_OK) return st;
 	if (got == 0) return DD_IO;
 
 	const uint8_t* b = worker->raw;

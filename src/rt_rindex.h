@@ -83,7 +83,9 @@ typedef struct rt_rindex_state
 	rt_rindex_job jobs[RT_JOB_QUEUE_MAX];
 	rt_rindex_builder builder;
 	uint32_t generation; // the newest build requested; a result with another generation is dropped
-	bool building;       // a RT_JOB_REVERSE job is out
+	uint32_t published;
+	uint32_t paired_index; // symbol ticket started from the same ordered source list
+	bool building;         // a RT_JOB_REVERSE job is out
 } rt_rindex_state;
 
 // Builds the reverse index of sources into one block, which the caller frees with rt_block_free, on builder's workers
@@ -117,8 +119,7 @@ size_t rt_rindex_file_count_in(const dd_block* rindex);
 size_t rt_rindex_ident_count_in(const dd_block* rindex);
 size_t rt_rindex_trigram_count_in(const dd_block* rindex);
 
-// The state's rt_input for the newest reverse-index block, for a job that reads it: retain it before the run. Its block is null
-// until the first build lands. UI thread.
+// Null unless both builds from the current listing have landed. Retain before handing to a job. UI thread.
 rt_input* rt_rindex_input(void);
 
 // Starts RT_JOB_REVERSE over the sources, in order, as rt_index_build starts RT_JOB_INDEX. DD_LIMIT when RT_JOB_QUEUE_MAX jobs wait.

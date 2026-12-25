@@ -97,8 +97,9 @@ dd_status rt_start(void* ctx, const pf_start* start);
 // pf_app.stop: saves the window's place and the settings and the session, stops the jobs, and frees what the
 // process holds. The settings store is the platform's, and it is not closed here.
 void rt_stop(void* ctx);
+void rt_main_prepare_close(void);
 
-// A timer fired: timer is RT_ACT_SHELL_TIMER_SEARCH, _DISK or _REVIEW. Each calls its module's timer function.
+// Dispatch a shell timer, including the fallback drain for missed job announcements.
 void rt_on_timer(uint32_t timer);
 
 // A worker delivered a result for kind (RT_POST_JOB_DONE): takes it and gives it to the module that owns the kind.

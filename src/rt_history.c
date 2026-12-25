@@ -387,13 +387,14 @@ static void start_pending(rt_history_state* s)
 
 static void request(rt_history_state* s, rt_history_step step)
 {
-	if (step != RT_HISTORY_LOG && selected_commit(s) == NULL) return;
-	if (step == RT_HISTORY_PATCH && selected_file(s) == NULL) return;
+	const rt_git_entry* entry = selected_commit(s);
+	const rt_git_file* file = selected_file(s);
+	if (step != RT_HISTORY_LOG && entry == NULL) return;
+	if (step == RT_HISTORY_PATCH && file == NULL) return;
 	s->pending = step;
 	clear_patch(&s->patch);
 	if (step != RT_HISTORY_PATCH)
 	{
-		const rt_git_file* file = selected_file(s);
 		if (step == RT_HISTORY_LOG && file != NULL)
 			s->restore_file = rt_path_key(dd_block_string(s->files.data, file->path));
 		clear_list(&s->files);
@@ -407,7 +408,6 @@ static void request(rt_history_state* s, rt_history_step step)
 	}
 	else
 	{
-		const rt_git_entry* entry = selected_commit(s);
 		const dd_string subject = dd_block_string(s->commits.data, entry->subject);
 		const dd_string hash = dd_block_string(s->commits.data, entry->hash);
 		const int hash_len = hash.len > 10 ? 10 : (int)hash.len;
@@ -417,7 +417,7 @@ static void request(rt_history_state* s, rt_history_step step)
 		show_if_open(&s->patch.view, HISTORY_HASH, hash_len > 0);
 		if (step == RT_HISTORY_PATCH)
 		{
-			const dd_string path = dd_block_string(s->files.data, selected_file(s)->path);
+			const dd_string path = dd_block_string(s->files.data, file->path);
 			(void)snprintf(s->patch.title, sizeof s->patch.title, "%.*s", (int)path.len, path.p);
 		}
 	}
@@ -784,6 +784,10 @@ void rt_history_sync(ui_window* w)
 void rt_history_free(void)
 {
 	rt_history_state* s = &rt_state()->timeline;
+	// Agent shutdown can precede window teardown. Release the controls before clearing their storage.
+	ui_view_close(&s->patch.view);
+	ui_view_close(&s->files.view);
+	ui_view_close(&s->commits.view);
 	rt_block_free(s->commits.data);
 	rt_block_free(s->files.data);
 	dd_arena_free(&s->commits.rows);

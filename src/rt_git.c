@@ -121,6 +121,7 @@ dd_status rt_git_status_arguments(const dd_string repo, dd_arena* arena, dd_slic
 	arg_lit(&a, "status");
 	arg_lit(&a, "--porcelain=v2");
 	arg_lit(&a, "--branch");
+	arg_lit(&a, "--untracked-files=all");
 	return finish_args(&a, args);
 }
 

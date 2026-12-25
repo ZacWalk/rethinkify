@@ -5,7 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Owner: WP4. The Files tab's folder tree (view_list_files.h) as the sidebar's stock UI_TREE (RT_SIDE_FILES): its rows,
+// Owner: WP4. The Files tab's folder tree (view_list_files.h) as the sidebar's stock UI_LIST (UI_LIST_TREE, RT_SIDE_FILES): its rows,
 // its category and day filters, and the file operations the tree
 // offers. The rows are rebuilt by rt_tree_populate from the workspace's listing; the tree keeps the key of the row chosen,
 // a hash of its path, which a rebuild keeps.
@@ -17,6 +17,7 @@
 
 #include "rt_sidebar.h"
 
+#include "libdesktop/sys/settings.h"
 #include "libdesktop/ui.h"
 
 #include <stdbool.h>
@@ -71,6 +72,11 @@ typedef struct rt_tree_state
 
 // Rebuilds the rows from the workspace's folder listing (the files the index and the listing hold).
 dd_status rt_tree_populate(void);
+dd_status rt_tree_save_layout(sys_settings* ini);
+dd_status rt_tree_restore_layout(const sys_settings* ini, dd_string root);
+
+// A snapshot of the changed files below folder, including paths absent from the disk listing.
+dd_status rt_tree_changes(dd_string folder, dd_arena* arena, ui_binding* out, bool* incomplete);
 
 // The rows of the last populate, valid until the next one: the key, the path relative to the root ('/' between parts), the name,
 // the depth, and whether a folder, lazy or open. The strings lie in the listing, valid while it is.

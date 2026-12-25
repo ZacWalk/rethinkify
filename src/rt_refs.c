@@ -34,6 +34,10 @@ enum
 	RT_REFERENCES_SCOPES = 32,  // the scopes a qualified name is built from, innermost first
 	RT_REFERENCES_CHUNK = 64 * 1024,
 	RT_REFS_NAME_MAX = 256, // the name at the caret a find copies
+	// A find runs on the UI thread, so the files it reads from disk are bounded: at most this many, and once this many
+	// bytes have been read it stops reading. A find that stops early reports limit_reached, as one that hits its cap.
+	RT_REFERENCES_READ_FILES = 1000,
+	RT_REFERENCES_READ_BYTES = 32 * 1024 * 1024,
 };
 
 static const uint32_t RT_REFS_OVERLAY_BIT = UINT32_C(0x80000000); // the overlay's ids carry this bit
@@ -375,6 +379,9 @@ typedef struct rt_refs_scan
 	rt_ref_hit* hits;
 	size_t count;
 	rt_source_reader* reader;
+	size_t files_read; // the files read from disk, readable or not
+	size_t bytes_read;
+	bool reads_exhausted; // a file was left unread because the reads reached their bounds
 } rt_refs_scan;
 
 static dd_status refs_fill_hit(rt_refs_scan* scan, const rt_refs_input* input, dd_string text, const rt_token* token,
@@ -458,6 +465,12 @@ static dd_status refs_scan_input(rt_refs_scan* scan, const rt_refs_input* input)
 	dd_string text = input->open_text;
 	if (text.len == 0)
 	{
+		if (scan->files_read >= RT_REFERENCES_READ_FILES || scan->bytes_read >= RT_REFERENCES_READ_BYTES)
+		{
+			scan->reads_exhausted = true;
+			return DD_OK;
+		}
+		++scan->files_read;
 		const dd_status status = rt_source_read(scan->reader, input->path, &text);
 		if (status == DD_NO_MEMORY)
 		{
@@ -468,6 +481,7 @@ static dd_status refs_scan_input(rt_refs_scan* scan, const rt_refs_input* input)
 			// An unreadable file has no uses.
 			return DD_OK;
 		}
+		scan->bytes_read += text.len;
 	}
 	if (!contains_bytes(text, scan->name))
 	{
@@ -516,7 +530,7 @@ dd_status rt_refs_find_in(dd_string name, const dd_block* index, const dd_block*
 
 	rt_source_reader reader;
 	rt_source_reader_init(&reader);
-	rt_refs_scan scan = {name, index, answer, hits, 0, &reader};
+	rt_refs_scan scan = {name, index, answer, hits, 0, &reader, 0, 0, false};
 	dd_status status = DD_OK;
 	for (size_t k = 0; k < kept && scan.count < RT_REFERENCES_MAX && status == DD_OK; ++k)
 	{
@@ -527,7 +541,7 @@ dd_status rt_refs_find_in(dd_string name, const dd_block* index, const dd_block*
 	{
 		out->p = hits;
 		out->len = scan.count;
-		out->limit_reached = scan.count >= RT_REFERENCES_MAX;
+		out->limit_reached = scan.count >= RT_REFERENCES_MAX || scan.reads_exhausted;
 	}
 	return status;
 }
@@ -660,7 +674,8 @@ dd_status rt_refs_find(dd_string name)
 	refs->limit_reached = false;
 	refs->generation += 1;
 	const dd_block* index_block = app->index.input != NULL ? app->index.input->block : NULL;
-	const dd_block* rindex_block = app->rindex.input != NULL ? app->rindex.input->block : NULL;
+	const rt_input* reverse = rt_rindex_input();
+	const dd_block* rindex_block = reverse != NULL ? reverse->block : NULL;
 	const dd_block* overlay_block = app->symbols.symbols;
 
 	rt_u32_view candidates = {0};

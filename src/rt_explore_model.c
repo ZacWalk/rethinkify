@@ -1558,7 +1558,7 @@ static void finish_timeline(builder* b, timeline* t)
 		const uint32_t d = new_of[cd[k]];
 		commits_out[sorted[d].first_commit + fill[d]++] = commits[k];
 	}
-	memcpy(days, sorted, (size_t)n * sizeof *days);
+	if (n != 0) memcpy(days, sorted, (size_t)n * sizeof *days);
 	b->day_files.p = files_out;
 	b->day_files.len = b->day_files.cap = file_at;
 	b->commits.p = commits_out;
@@ -2413,7 +2413,7 @@ static dd_string resolve_relative_import(builder* b, dd_string src_rel, dd_strin
 		{
 			out[at++] = '/';
 		}
-		memcpy(out + at, parts[i].p, parts[i].len);
+		if (parts[i].len != 0) memcpy(out + at, parts[i].p, parts[i].len);
 		at += parts[i].len;
 	}
 	out[at] = 0;
@@ -2942,7 +2942,7 @@ static void build_includes_graph(builder* b)
 	{
 		return;
 	}
-	memcpy(copy, pairs, (size_t)all * sizeof *copy);
+	if (all != 0) memcpy(copy, pairs, (size_t)all * sizeof *copy);
 	w = 0;
 	for (uint32_t i = 0; i < all; ++i)
 	{
@@ -3269,7 +3269,7 @@ static void build_change_briefing(builder* b, const vec* temporal)
 	{
 		sorted[i] = items[order[i].index];
 	}
-	memcpy(items, sorted, (size_t)count * sizeof *items);
+	if (count != 0) memcpy(items, sorted, (size_t)count * sizeof *items);
 
 	files = FILES(b);
 	for (uint32_t fid = 0; fid < n; ++fid)

@@ -73,18 +73,21 @@ typedef struct rt_changes_state
 {
 	dd_arena text; // the path the changes are of, copied; growable, restored to text_mark for a new path
 	dd_arena_mark text_mark;
-	dd_string path;      // a view into text; empty for none
-	dd_arena scratch;    // the job's scratch: used by the strand alone, and restored after each run
-	dd_arena proc;       // rt_proc_run's scratch
-	dd_arena build;      // the UI thread's scratch for a request and a message, restored after each use
-	bool shown;          // the Changes view is the document pane
-	bool against_disk;   // the baseline is the disk file (else HEAD or the checkpoint)
+	dd_string path;    // a view into text; empty for none
+	dd_arena scratch;  // the job's scratch: used by the strand alone, and restored after each run
+	dd_arena proc;     // rt_proc_run's scratch
+	dd_arena build;    // the UI thread's scratch for a request and a message, restored after each use
+	bool shown;        // the Changes view is the document pane
+	bool against_disk; // the baseline is the disk file (else HEAD or the checkpoint)
+	bool automatic;    // follows the active document, independent of the review checkpoint
+	bool timer;
+	uint64_t revision;   // buffer revision requested for the automatic comparison
 	bool pending;        // the file is not read yet: the run waits for its load
 	bool reveal_pending; // reveal_line waits for the path's changes to arrive
 	int32_t reveal_line; // the 0-based working line rt_changes_reveal asked for; -1 for the file
 	uint32_t generation; // the newest run started; zero when none is wanted (Changes is closed)
 	uint32_t started;    // runs accepted so far
-	rt_input model;      // the current result, retained while Changes is shown
+	rt_input model;      // shared by the source gutter and both diff layouts
 	rt_changes_run runs[RT_JOB_QUEUE_MAX];
 } rt_changes_state;
 
@@ -118,6 +121,10 @@ dd_status rt_changes_compute(dd_arena* scratch, dd_arena* proc, const dd_block* 
 // Shows the changes of path against HEAD, the checkpoint, or the disk when against_disk (C++ show_changes and
 // show_disk_changes). A deleted file has an empty right side; otherwise the run starts when the document is read.
 dd_status rt_changes_show(dd_string path, bool against_disk);
+bool rt_changes_can_show_git(dd_string path);
+void rt_changes_sync_document(void);
+void rt_changes_timer(void);
+void rt_changes_set_markers(bool markers);
 
 // Starts an RT_JOB_CHANGES run for the shown file: its working text and its baseline's source. It waits for the file's
 // load when the file is not read yet (rt_changes_pending), and WP2 and WP5 call it again when the file or the repository

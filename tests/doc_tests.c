@@ -325,7 +325,7 @@ static bool save_round_trip(rt_test_run* run, dd_string path, dd_view_u8* saved,
 	bool ok = rt_doc_new(path, &doc) == DD_OK && rt_doc_fill(doc, read) == DD_OK;
 	rt_block_free(read);
 	dd_arena_restore(arena, mark);
-	if (ok) ok = rt_doc_save(doc, path, arena, error) == DD_OK;
+	if (ok) ok = rt_doc_save(doc, path, rt_doc_saved_fingerprint(doc), arena, error) == DD_OK;
 	if (doc != NULL) rt_doc_free(doc);
 	return ok && rt_test_read_file(run, path, saved);
 }
@@ -388,7 +388,7 @@ static void should_write_a_new_document_with_the_systems_line_ending(rt_test_run
 	txt_buffer_set_text(rt_doc_buffer(doc), dd_string_cstr("one\ntwo"));
 	dd_error error;
 	memset(&error, 0, sizeof error);
-	const dd_status status = rt_doc_save(doc, path, rt_test_arena(run), &error);
+	const dd_status status = rt_doc_save(doc, path, 0, rt_test_arena(run), &error);
 	rt_doc_free(doc);
 	if (!rt_test_expect_true(run, status == DD_OK, dd_string_cstr("the save"))) return;
 	dd_view_u8 back;
@@ -749,7 +749,8 @@ static void should_refuse_to_save_truncated_document(rt_test_run* run)
 	rt_block_free(read);
 	rt_test_expect_true(run, rt_doc_is_truncated(doc), dd_string_cstr("document reports truncation"));
 	rt_test_expect_true(run, txt_buffer_is_read_only(rt_doc_buffer(doc)), dd_string_cstr("truncated is read only"));
-	rt_test_expect_true(run, rt_doc_save(doc, path, arena, &error) == DD_ACCESS_DENIED, dd_string_cstr("save refused"));
+	rt_test_expect_true(run, rt_doc_save(doc, path, 0, arena, &error) == DD_ACCESS_DENIED,
+	                    dd_string_cstr("save refused"));
 	dd_view_u8 back;
 	if (rt_test_read_file(run, path, &back))
 		rt_test_expect_equal_string(run, ld_string_make(bytes, size), ld_string_make(back.p, back.len),
@@ -825,7 +826,7 @@ static void should_read_a_binary_file_as_read_only_bytes(rt_test_run* run)
 		                            dd_string_cstr("the last row keeps the remaining bytes"));
 	}
 	rt_test_expect_true(run, txt_buffer_is_read_only(buffer), dd_string_cstr("the binary buffer is read-only"));
-	rt_test_expect_true(run, rt_doc_save(doc, path, rt_test_arena(run), &error) == DD_ACCESS_DENIED,
+	rt_test_expect_true(run, rt_doc_save(doc, path, 0, rt_test_arena(run), &error) == DD_ACCESS_DENIED,
 	                    dd_string_cstr("a binary file is not saved"));
 	rt_doc_free(doc);
 }
@@ -1119,7 +1120,55 @@ static void should_spell_check_prose_only_case(dd_test* t)
 	rt_test_case(t, should_spell_check_prose_only);
 }
 
+static void should_reject_incomplete_unicode(rt_test_run* run)
+{
+	dd_string path;
+	if (!rt_test_file(run, dd_string_cstr("partial.txt"), &path)) return;
+	const uint8_t utf16[] = {0xff, 0xfe, 'A', 0, 'B'};
+	const uint8_t utf32[] = {0, 0, 0xfe, 0xff, 0, 0, 0, 'A', 0, 0};
+	const uint8_t surrogate[] = {0xfe, 0xff, 0xd8, 0};
+	const dd_view_u8 inputs[] = {{utf16, sizeof utf16}, {utf32, sizeof utf32}, {surrogate, sizeof surrogate}};
+	for (size_t i = 0; i < sizeof inputs / sizeof inputs[0]; ++i)
+	{
+		if (!rt_test_write_file(run, path, inputs[i])) return;
+		dd_error error = {0};
+		const dd_block* read = NULL;
+		DD_EXPECT(rt_test_of(run), rt_doc_read(path, rt_test_arena(run), &read, &error) == DD_MALFORMED);
+		DD_EXPECT(rt_test_of(run), read == NULL);
+		rt_block_free(read);
+	}
+}
+
+static void should_reject_incomplete_unicode_case(dd_test* t)
+{
+	rt_test_case(t, should_reject_incomplete_unicode);
+}
+
+static dd_status create_with_refusals(dd_test* t, const dd_allocator* alloc, void* ctx)
+{
+	(void)alloc;
+	(void)ctx;
+	static const uint8_t long_name[4096] = {'x'};
+	rt_doc* doc = NULL;
+	const dd_status status = rt_doc_new(dd_string_make(long_name, sizeof long_name), &doc);
+	DD_EXPECT(t, (status == DD_OK) == (doc != NULL));
+	rt_doc_free(doc);
+	return status;
+}
+
+static void should_release_partial_documents(rt_test_run* run)
+{
+	dd_test_refuse_each(rt_test_of(run), create_with_refusals, NULL);
+}
+
+static void should_release_partial_documents_case(dd_test* t)
+{
+	rt_test_case(t, should_release_partial_documents);
+}
+
 static const dd_test_case cases[] = {
+	{"should_release_partial_documents", should_release_partial_documents_case},
+	{"should_reject_incomplete_unicode", should_reject_incomplete_unicode_case},
 	{"should_insert_single_chars", should_insert_single_chars_case},
 	{"should_split_line", should_split_line_case},
 	{"should_combine_line", should_combine_line_case},
@@ -1136,7 +1185,8 @@ static const dd_test_case cases[] = {
 	{"should_max_line_length_grows_on_typing", should_max_line_length_grows_on_typing_case},
 	{"should_save_preserve_bom_presence", should_save_preserve_bom_presence_case},
 	{"should_save_preserves_utf16_encoding", should_save_preserves_utf16_encoding_case},
-	{"should_write_a_new_document_with_the_systems_line_ending", should_write_a_new_document_with_the_systems_line_ending_case},
+	{"should_write_a_new_document_with_the_systems_line_ending",
+     should_write_a_new_document_with_the_systems_line_ending_case},
 	{"should_detect_utf8_bom", should_detect_utf8_bom_case},
 	{"should_detect_utf16le_bom", should_detect_utf16le_bom_case},
 	{"should_detect_utf16be_bom", should_detect_utf16be_bom_case},
@@ -1157,10 +1207,12 @@ static const dd_test_case cases[] = {
 	{"should_detect_lf_line_endings", should_detect_lf_line_endings_case},
 	{"should_detect_lfcr_line_endings", should_detect_lfcr_line_endings_case},
 	{"should_refuse_to_save_truncated_document", should_refuse_to_save_truncated_document_case},
-	{"should_read_the_first_two_mebibytes_and_trim_a_cut_character", should_read_the_first_two_mebibytes_and_trim_a_cut_character_case},
+	{"should_read_the_first_two_mebibytes_and_trim_a_cut_character",
+     should_read_the_first_two_mebibytes_and_trim_a_cut_character_case},
 	{"should_round_trip_every_encoding_line_ending_and_bom", should_round_trip_every_encoding_line_ending_and_bom_case},
 	{"should_read_a_binary_file_as_read_only_bytes", should_read_a_binary_file_as_read_only_bytes_case},
-	{"should_read_text_with_lf_line_breaks_in_scratch_or_a_block", should_read_text_with_lf_line_breaks_in_scratch_or_a_block_case},
+	{"should_read_text_with_lf_line_breaks_in_scratch_or_a_block",
+     should_read_text_with_lf_line_breaks_in_scratch_or_a_block_case},
 	{"should_round_trip_a_path_beyond_the_old_limit", should_round_trip_a_path_beyond_the_old_limit_case},
 	{"should_report_a_missing_file_and_a_folder", should_report_a_missing_file_and_a_folder_case},
 	{"should_spell_check_prose_only", should_spell_check_prose_only_case},
